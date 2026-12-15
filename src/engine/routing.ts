@@ -1,0 +1,119 @@
+import type { AgentConfig, AgentType, Job, ModelChoice, Tier } from './types';
+
+/**
+ * Which model does which step. A seat set to `auto` does not keep one model for the whole run: every
+ * step names the strength it needs, and the seat's tool supplies its model of that strength.
+ */
+
+export const TIERS: Tier[] = ['strong', 'balanced', 'cheap'];
+export const JOBS: Job[] = ['ask', 'propose', 'review', 'plan', 'merge', 'vote', 'judge', 'writeup'];
+
+/** What each step is, for people. */
+export const JOB_LABEL: Record<Job, string> = {
+  ask: 'Deciding what to ask you',
+  propose: 'Researching and solving',
+  review: 'Reviewing the others',
+  plan: 'Deciding whether to merge, and who does it',
+  merge: 'Writing the common solution',
+  vote: 'Voting on it',
+  judge: 'Judging',
+  writeup: 'Commit message and PR text',
+};
+
+/** Thinking and building get the strong model, reading and checking the middle one, clerical work the cheapest. */
+export const DEFAULT_ROUTING: Record<Job, Tier> = {
+  ask: 'balanced',
+  propose: 'strong',
+  review: 'balanced',
+  plan: 'balanced',
+  merge: 'strong',
+  vote: 'balanced',
+  judge: 'strong',
+  writeup: 'cheap',
+};
+
+export type Tiers = Partial<Record<Tier, ModelChoice>>;
+
+/**
+ * Claude Code takes a family name and runs that family's newest model. These are the newest ones
+ * when this was written; a newer release runs under the same family name without a change here.
+ */
+export const CLAUDE_NAMES: Record<string, string> = {
+  fable: 'Fable 5.2',
+  opus: 'Opus 5.5',
+  sonnet: 'Sonnet 5.5',
+  haiku: 'Haiku 5.5',
+};
+
+const CLAUDE_TIERS: Tiers = {
+  strong: { model: 'fable', effort: 'high', label: CLAUDE_NAMES.fable },
+  balanced: { model: 'sonnet', effort: 'medium', label: CLAUDE_NAMES.sonnet },
+  cheap: { model: 'haiku', effort: 'low', label: CLAUDE_NAMES.haiku },
+};
+
+/**
+ * A tool's model for each strength.
+ * Claude Code: its three model families. Codex: one model at three reasoning efforts, because its
+ * catalog does not say which of several models is the stronger or the cheaper one.
+ */
+export function tiersFor(type: AgentType, model = '', efforts: string[] = [], label?: string): Tiers | undefined {
+  if (type === 'claude') return CLAUDE_TIERS;
+  if (type === 'codex') {
+    const has = (e: string): boolean => !efforts.length || efforts.includes(e);
+    if (!has('high') || !has('low')) return undefined;
+    return {
+      strong: { model, effort: 'high', label },
+      balanced: { model, effort: has('medium') ? 'medium' : 'high', label },
+      cheap: { model, effort: 'low', label },
+    };
+  }
+  return undefined;
+}
+
+export function isAuto(a: AgentConfig): boolean {
+  return a.model === 'auto' && a.tiers !== undefined && TIERS.some((t) => a.tiers![t]);
+}
+
+export function sameChoice(a: ModelChoice, b: ModelChoice): boolean {
+  return a.model === b.model && (a.effort ?? '') === (b.effort ?? '');
+}
+
+/** `Fable 5.2 · high`, `default model · low`. */
+export function describeChoice(c: ModelChoice): string {
+  return [c.label || CLAUDE_NAMES[c.model] || c.model || 'default model', c.effort].filter(Boolean).join(' · ');
+}
+
+/**
+ * The model a seat uses for a step: the strength the step asks for, else the nearest one the seat
+ * has, cheaper before stronger. `refused` holds models the account turned down during this run.
+ * undefined: the seat is not on auto and keeps its own model.
+ */
+export function chooseFor(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: ModelChoice[] = []): { tier: Tier; choice: ModelChoice } | undefined {
+  if (!isAuto(a)) return undefined;
+  return nearest(a, job, routing, refused);
+}
+
+/**
+ * For a seat with a fixed model that the account refuses: the nearest model of the same tool that
+ * is not refused. The seat keeps the effort it was given.
+ */
+export function fallbackFor(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: ModelChoice[]): { tier: Tier; choice: ModelChoice } | undefined {
+  if (isAuto(a) || !a.tiers) return undefined;
+  const found = nearest(a, job, routing, refused);
+  return found && a.effort ? { tier: found.tier, choice: { ...found.choice, effort: a.effort } } : found;
+}
+
+function nearest(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: ModelChoice[]): { tier: Tier; choice: ModelChoice } | undefined {
+  const want = TIERS.indexOf(routing[job] ?? DEFAULT_ROUTING[job]);
+  const order = [...TIERS.slice(want), ...TIERS.slice(0, want).reverse()];
+  for (const tier of order) {
+    const choice = a.tiers![tier];
+    if (choice && !refused.some((r) => r.model === choice.model)) return { tier, choice };
+  }
+  return undefined;
+}
+
+/** A failure that means "this account cannot use this model", as opposed to the work going wrong. */
+export function modelRefused(error: string): boolean {
+  return /model/i.test(error) && /(not (found|supported|available|allowed|exist)|does not exist|invalid|unknown|no access|not have access|unsupported|permission)/i.test(error);
+}

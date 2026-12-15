@@ -1,0 +1,259 @@
+#!/usr/bin/env node
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import * as readline from 'node:readline/promises';
+import {
+  Arena, CONFIG_FILE, JOBS, SAMPLE_CONFIG, TIERS, agentFor, applyToWorkspace, autoRoster, describeChoice, detect, loadConfig, newRunId, readState,
+  removeSandboxes, scoreboardText, type ArenaEvent, type Detection, type Job, type RosterEntry, type RunState, type Tier,
+} from './engine';
+
+const HELP = `Agent Arena: several agents, one prompt, one common solution.
+
+  arena run "<prompt>" [options]     run the agents on a prompt
+  arena detect                       list the agent tools found on this machine, with their models
+  arena init [--workspace <dir>]     write a sample ${CONFIG_FILE}
+  arena clean [--runs <dir>]         delete the project copies of all recorded runs (records are kept)
+
+Options for run:
+  --workspace <dir>     project folder (default: current directory)
+  --config <file>       config file (default: <workspace>/${CONFIG_FILE})
+  --agents <list>       who takes part: tool[:model[:effort]], comma separated; the same tool may
+                        appear several times (claude:opus,claude:sonnet,codex:gpt-5.6-luna:high).
+                        The model "auto" lets the seat change model with the step (claude:auto).
+                        Default: the agents in the config, else one per tool found, on auto
+  --judge <spec>        tool[:model[:effort]] of the judge (default: the first agent's tool)
+  --ask never|start|always   when the judge may put questions to you (default: always, in a terminal)
+  --mode solve|discuss  solve: change code and score it. discuss: answer a question
+  --test "<command>"    test command, overriding the config
+  --rounds <n>          merge/vote rounds
+  --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
+                        separated (steps: ${JOBS.join(', ')})
+  --attach <paths>      files and folders for the agents to read, comma separated (images too)
+  --lead <who>          who writes the common solution: auto (the judge decides whether and who),
+                        best, judge, or an agent id
+  --no-writeup          do not write a commit message and PR text at the end
+  --no-branch           do not put the winning result on a new branch at the end
+  --no-judge            nobody asks questions; the scoreboard and votes decide
+  --runs <dir>          where run records go (default: ~/.agent-arena/runs)
+  --apply               apply the winning patch to the workspace when the run ends
+  --quiet               print phases and the result only
+`;
+
+function parse(argv: string[]): { cmd: string; rest: string[]; flags: Map<string, string | true> } {
+  const flags = new Map<string, string | true>();
+  const rest: string[] = [];
+  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'runs', 'route', 'lead', 'attach']);
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const name = a.slice(2);
+      if (valued.has(name)) {
+        const v = argv[++i];
+        if (v === undefined) throw new Error(`--${name} needs a value`);
+        flags.set(name, v);
+      } else flags.set(name, true);
+    } else rest.push(a);
+  }
+  return { cmd: argv[0] ?? 'help', rest, flags };
+}
+
+function entry(spec: string, d: Detection): RosterEntry {
+  const [provider, model = '', effort = ''] = spec.trim().split(':');
+  const p = d.providers.find((x) => x.id === provider);
+  if (!p) throw new Error(`"${provider}" was not found on this machine. Found: ${d.providers.map((x) => x.id).join(', ') || 'nothing'}`);
+  return { provider, model: model || (p.tiers ? 'auto' : p.defaultModel), effort };
+}
+
+function printDetection(d: Detection): void {
+  for (const p of d.providers) {
+    console.log(`${p.id.padEnd(10)} ${p.label} ${p.version}  (${p.source}: ${p.command})${p.verified ? '' : '  [preset from the tool\'s docs, not tested here]'}`);
+    console.log(`           models: ${p.models.map((m) => m.id || 'default').join(', ')}${p.efforts.length ? `   efforts: ${p.efforts.join(', ')}` : ''}`);
+    if (p.tiers) console.log(`           auto:   ${TIERS.filter((t) => p.tiers![t]).map((t) => `${t} = ${describeChoice(p.tiers![t]!)}`).join(', ')}`);
+    if (p.note) console.log(`           note: ${p.note}`);
+  }
+  for (const u of d.unsupported) console.log(`${'-'.padEnd(10)} ${u.label} is installed but cannot take part: ${u.reason}`);
+  if (!d.providers.length) console.log('No agent tool was found.');
+}
+
+async function main(): Promise<number> {
+  const { cmd, rest, flags } = parse(process.argv.slice(2));
+  const workspace = path.resolve(String(flags.get('workspace') ?? process.cwd()));
+
+  if (cmd === 'init') {
+    const file = path.join(workspace, CONFIG_FILE);
+    if (fs.existsSync(file)) {
+      console.error(`${file} already exists`);
+      return 1;
+    }
+    fs.writeFileSync(file, JSON.stringify(SAMPLE_CONFIG, null, 2) + '\n');
+    console.log(`Wrote ${file}`);
+    return 0;
+  }
+  if (cmd === 'detect') {
+    printDetection(await detect());
+    return 0;
+  }
+  if (cmd === 'clean') {
+    const root = path.resolve(String(flags.get('runs') ?? path.join(os.homedir(), '.agent-arena', 'runs')));
+    let n = 0;
+    for (const name of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+      const state = readState(path.join(root, name));
+      if (state && fs.existsSync(state.sandboxRoot)) {
+        await removeSandboxes(state.sandboxRoot);
+        n++;
+      }
+    }
+    console.log(`Deleted the copies of ${n} run(s) under ${root}`);
+    return 0;
+  }
+  if (cmd !== 'run') {
+    console.log(HELP);
+    return cmd === 'help' || cmd === '--help' ? 0 : 1;
+  }
+
+  const prompt = rest.join(' ').trim() || (process.stdin.isTTY ? '' : fs.readFileSync(0, 'utf8').trim());
+  if (!prompt) throw new Error('Give the prompt as an argument or on stdin');
+  const config = loadConfig(workspace, flags.has('config') ? path.resolve(String(flags.get('config'))) : undefined);
+  // Who takes part: --agents, else the config, else one agent per tool found on this machine.
+  const needDetection = flags.has('agents') || flags.has('judge') || !config.agents.length || config.judge === undefined;
+  const found = needDetection ? await detect() : { providers: [], unsupported: [] };
+  const taken = new Set<string>();
+  if (flags.has('agents') || !config.agents.length) {
+    const entries = flags.has('agents')
+      ? String(flags.get('agents')).split(',').filter((s) => s.trim()).map((s) => entry(s, found))
+      : autoRoster(found).agents;
+    if (!entries.length) throw new Error('No agent tool was found on this machine. Install Claude Code or Codex, or list agents in the config.');
+    config.agents = entries.map((e) => agentFor(found.providers.find((p) => p.id === e.provider)!, e, taken));
+  }
+  for (const a of config.agents) taken.add(a.id);
+  if (flags.has('judge') || config.judge === undefined) {
+    const e = flags.has('judge') ? entry(String(flags.get('judge')), found) : autoRoster(found).judge;
+    config.judge = e ? agentFor(found.providers.find((p) => p.id === e.provider)!, e, taken, 'judge') : null;
+  }
+  if (flags.has('ask')) {
+    const a = String(flags.get('ask'));
+    if (a !== 'never' && a !== 'start' && a !== 'always') throw new Error('--ask must be never, start or always');
+    config.ask = a;
+  }
+  if (flags.has('mode')) {
+    const m = String(flags.get('mode'));
+    if (m !== 'solve' && m !== 'discuss') throw new Error('--mode must be solve or discuss');
+    config.mode = m;
+  }
+  if (flags.has('test')) config.test.command = String(flags.get('test'));
+  if (flags.has('rounds')) config.maxRounds = Math.max(0, Number(flags.get('rounds')) || 0);
+  if (flags.has('no-judge')) config.judge = null;
+  if (flags.has('no-writeup')) config.writeup = false;
+  if (flags.has('no-branch')) config.branch = false;
+  if (flags.has('lead')) config.lead = String(flags.get('lead'));
+  if (flags.has('route')) {
+    for (const pair of String(flags.get('route')).split(',').filter((x) => x.trim())) {
+      const [job, tier] = pair.split('=').map((x) => x.trim());
+      if (!JOBS.includes(job as Job) || !TIERS.includes(tier as Tier)) throw new Error(`--route takes step=strength pairs (steps: ${JOBS.join(', ')}; strengths: ${TIERS.join(', ')}), not "${pair}"`);
+      config.routing[job as Job] = tier as Tier;
+    }
+  }
+
+  const runId = newRunId();
+  const runDir = path.join(path.resolve(String(flags.get('runs') ?? path.join(os.homedir(), '.agent-arena', 'runs'))), runId);
+  const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
+  // --attach a.png,notes/ : files and folders given to every agent along with the prompt.
+  const attachments = String(flags.get('attach') ?? '').split(',').map((s) => s.trim()).filter(Boolean).map((p) => {
+    const full = path.resolve(p);
+    if (!fs.existsSync(full)) throw new Error(`--attach: ${p} does not exist`);
+    return { name: path.basename(full), path: full };
+  });
+  const arena = new Arena({ workspace, runDir, config, prompt, runId, interactive, attachments });
+  const quiet = flags.has('quiet');
+  const seen = new Set<string>();
+  let asking = 0;
+  // In a terminal, a line typed while the agents work is a message to them: `text`, or `@agent-id text`.
+  let notes: readline.Interface | undefined;
+  const listen = (): void => {
+    if (!interactive || notes) return;
+    notes = readline.createInterface({ input: process.stdin });
+    notes.on('line', (line) => {
+      const m = /^@(\S+)\s+([\s\S]+)$/.exec(line.trim());
+      const note = m ? arena.say(m[2], m[1]) : arena.say(line);
+      if (note) console.log(`(sent to ${note.to === 'all' ? 'every agent' : note.to})`);
+    });
+  };
+  listen();
+  arena.on('event', (e: ArenaEvent) => {
+    if (e.type === 'state' && e.state.pending && e.state.pending.askedAt !== asking) {
+      asking = e.state.pending.askedAt;
+      const pending = e.state.pending;
+      void (async () => {
+        notes?.close();
+        notes = undefined;
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const answers: Record<string, string> = {};
+        console.log('\nThe judge has questions for you (press Enter to leave one to the agents):');
+        for (const q of pending.questions) {
+          console.log(`\n  ${q.question}${q.why ? `\n  (${q.why})` : ''}`);
+          q.options.forEach((o, i) => console.log(`    ${i + 1}. ${o}${o === q.recommended ? '  (recommended)' : ''}`));
+          const raw = (await rl.question('  > ')).trim();
+          const n = Number(raw);
+          answers[q.id] = Number.isInteger(n) && n >= 1 && n <= q.options.length ? q.options[n - 1] : raw;
+        }
+        rl.close();
+        arena.answer(answers);
+        listen();
+      })();
+    }
+    if (e.type === 'stream') {
+      if (quiet && e.item.kind !== 'phase' && e.item.kind !== 'error') return;
+      const text = e.item.kind === 'text' ? e.item.text : e.item.text.split('\n')[0].slice(0, 220);
+      console.log(`[${e.agentId}] ${e.item.kind === 'text' ? '' : e.item.kind + ': '}${text}`);
+      return;
+    }
+    for (const p of e.state.phases) {
+      const key = `${p.name}/${p.round}/${p.status}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      console.log(`== ${p.name}${p.round ? ' (round ' + p.round + ')' : ''}: ${p.status}${p.note ? ' - ' + p.note : ''}`);
+    }
+  });
+  process.on('SIGINT', () => arena.stop());
+
+  console.log(`Run ${runId}\nRecord: ${runDir}\n`);
+  if (interactive) console.log('Type a line and press Enter at any time to tell the agents something (start it with @agent-id for one agent).\n');
+  const state: RunState = await arena.run();
+  notes?.close();
+  console.log('\n' + '='.repeat(60));
+  console.log(`Status: ${state.status}${state.error ? ' - ' + state.error : ''}`);
+  if (state.candidates.some((c) => c.test)) console.log('\n' + scoreboardText(state.candidates) + '\n');
+  for (const c of state.candidates) {
+    console.log(`${c.id} (${c.author}, ${c.status}): ${c.changedFiles.length} files, +${c.insertions} -${c.deletions}${c.patchFile ? '  ' + c.patchFile : ''}`);
+  }
+  if (state.reply) console.log(`\n${state.reply.text}`);
+  const v = state.verdict;
+  if (v) {
+    console.log(`\nWinner: ${v.winner} (decided by ${v.decidedBy}${v.consensus ? ', agents agreed' : ''})\n${v.reasons}`);
+    if (v.risks.length) console.log('Risks:\n' + v.risks.map((r) => '  - ' + r).join('\n'));
+    if (v.followups.length) console.log('Next:\n' + v.followups.map((r) => '  - ' + r).join('\n'));
+    const winner = state.candidates.find((c) => c.id === v.winner);
+    if (state.mode === 'discuss' && winner) console.log('\n' + winner.summary);
+    const w = state.writeup;
+    if (w) console.log(`\nCommit message (written by ${w.by} with ${w.model}):\n${w.commit}\n\nPull request: ${w.title}\n${w.body}`);
+    if (state.branch) console.log(`\nThe result is on the new branch ${state.branch.name}${state.branch.withUncommitted ? ' (its first commit holds what was uncommitted when the run began)' : ''}. Your files and your current branch are unchanged.`);
+    if ((flags.has('apply') || config.apply === 'auto') && winner?.patchFile) {
+      const r = await applyToWorkspace(workspace, winner.patchFile);
+      console.log(r.ok ? `\nApplied ${winner.id} to ${workspace}: ${r.how}` : `\nCould not apply ${winner.id}: ${r.error}`);
+      if (!r.ok) return 1;
+    }
+  }
+  const used = state.agents.flatMap((a) => (a.models ?? []).map((m) => `  ${a.id.padEnd(24)} ${m.model.padEnd(24)} ${m.jobs.join(', ')}: ${m.usage.turns} turn${m.usage.turns === 1 ? '' : 's'}${m.usage.costUsd ? `, $${m.usage.costUsd.toFixed(2)}` : ''}`));
+  if (used.length) console.log(`\nModels used:\n${used.join('\n')}`);
+  console.log(`\nSandboxes: ${state.sandboxRoot}`);
+  return state.status === 'done' ? 0 : 1;
+}
+
+main().then(
+  (code) => process.exit(code),
+  (e: Error) => {
+    console.error(e.message);
+    process.exit(2);
+  },
+);

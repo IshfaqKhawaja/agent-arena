@@ -1,0 +1,1013 @@
+// Agent Arena panel. Plain DOM, no framework; everything from the host is set as text, never as HTML.
+(function () {
+  const vscode = acquireVsCodeApi();
+  const app = document.getElementById('app');
+  const saved = vscode.getState() || {};
+
+  let host = { providers: [], unsupported: [], roster: null, config: null, workspace: '', state: null, busy: false, history: [], followUp: null, jobs: [] };
+  let transcripts = {};
+  /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, lead: null, attachments: [] }, saved.draft || {});
+  let notice = null;
+  let showAllCases = false;
+  let menu = null; // which popover is open: 'add', 'judge', 'seat:<n>'
+  const expanded = new Set(); // agents whose activity is shown in the list
+  let answers = {}; // question id -> answer being composed
+  let answersFor = 0;
+  const openKeys = new Set(saved.open || []);
+  const lanes = new Map();
+  const FEED = '*'; // the lane that holds every agent's items in the order they happened
+  let laneView = saved.view2 || 'list'; // list: one row per agent, all: side by side, feed: one timeline
+  let sayText = '';
+  let sayTo = 'all';
+  let sayAttachments = []; // what is attached to the message being written under a run
+  const latest = {}; // agent id -> the last thing it thought, did or said
+
+  const TIERS = ['strong', 'balanced', 'cheap'];
+  const choiceText = (c) => [c.label || c.model || 'default model', c.effort].filter(Boolean).join(' · ');
+  const COLORS = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6'];
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+      else if (k === 'checked' || k === 'disabled' || k === 'value' || k === 'selected') node[k] = v;
+      else node.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of children.flat(3)) {
+      if (c === undefined || c === null || c === false) continue;
+      node.append(c.nodeType ? c : document.createTextNode(String(c)));
+    }
+    return node;
+  }
+
+  function persist() {
+    vscode.setState({ draft, open: [...openKeys], view2: laneView });
+  }
+
+  /** A <details> that stays open or closed across re-renders. */
+  function fold(key, summary, attrs, ...children) {
+    const d = el('details', attrs || {}, el('summary', {}, summary), ...children);
+    d.open = openKeys.has(key);
+    d.addEventListener('toggle', () => { d.open ? openKeys.add(key) : openKeys.delete(key); persist(); });
+    return d;
+  }
+
+  function duration(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + ' s';
+    const m = Math.floor(s / 60);
+    return m < 60 ? `${m} min ${s % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
+  }
+
+  function tokens(n) {
+    return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1000 ? Math.round(n / 1000) + 'k' : String(n);
+  }
+
+  function agentOf(id) {
+    return host.state && host.state.agents.find((x) => x.id === id);
+  }
+  function labelOf(id) {
+    const a = agentOf(id);
+    return a ? a.label : id;
+  }
+  /** Each contestant keeps one colour everywhere: lane, candidate, scoreboard column. */
+  function colorOf(agentId) {
+    const list = host.state ? host.state.agents.filter((a) => a.role === 'contestant') : [];
+    const i = list.findIndex((a) => a.id === agentId);
+    return i < 0 ? 'cj' : COLORS[i % COLORS.length];
+  }
+  function dot(agentId) {
+    return el('span', { class: 'swatch ' + colorOf(agentId) });
+  }
+
+  // ---------------------------------------------------------------- text
+
+  /** Markdown-ish text as DOM: headings, lists, fenced code, inline code, bold. No HTML is ever parsed. */
+  function prose(text) {
+    const root = el('div', { class: 'prose' });
+    String(text).split(/```/).forEach((part, i) => {
+      if (i % 2 === 1) {
+        root.append(el('pre', { class: 'code', text: part.replace(/^[a-zA-Z0-9_-]*\n/, '').replace(/\n$/, '') }));
+        return;
+      }
+      for (const line of part.split('\n')) {
+        const h = /^(#{1,4})\s+(.*)$/.exec(line);
+        const li = /^\s*[-*]\s+(.*)$/.exec(line);
+        const row = el('div', { class: h ? 'h h' + h[1].length : li ? 'line li' : line.trim() ? 'line' : 'gap' });
+        const src = h ? h[2] : li ? li[1] : line;
+        const re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+        let last = 0;
+        let m;
+        while ((m = re.exec(src))) {
+          if (m.index > last) row.append(src.slice(last, m.index));
+          row.append(m[0][0] === '`' ? el('code', { text: m[0].slice(1, -1) }) : el('strong', { text: m[0].slice(2, -2) }));
+          last = m.index + m[0].length;
+        }
+        if (last < src.length) row.append(src.slice(last));
+        root.append(row);
+      }
+    });
+    return root;
+  }
+
+  // ------------------------------------------------------------ composer
+
+  function provider(id) {
+    return host.providers.find((p) => p.id === id);
+  }
+
+  function ensureRoster() {
+    const usable = (e) => e && provider(e.provider);
+    if (!draft.agents || !draft.agents.length || !draft.agents.every(usable)) draft.agents = host.roster ? host.roster.agents.map((e) => ({ ...e })) : [];
+    if (draft.judge === undefined || (draft.judge && !usable(draft.judge))) draft.judge = host.roster && host.roster.judge ? { ...host.roster.judge } : null;
+  }
+
+  const toolName = (p) => p.label.replace(/ (Code|CLI|Agent)$/, '');
+
+  /** The seat as it will run: a choice that cannot work here is replaced by the tool's working one. */
+  function seatOf(entry) {
+    const p = provider(entry.provider);
+    if (entry.model === 'auto' && !p.tiers) entry.model = p.defaultModel;
+    const auto = entry.model === 'auto';
+    if (!auto && !entry.custom && (p.models.find((m) => m.id === entry.model) || {}).unusable && p.defaultModel !== entry.model) { entry.model = p.defaultModel; entry.effort = ''; }
+    const model = auto ? null : p.models.find((m) => m.id === entry.model);
+    const efforts = auto ? [] : ((model && model.efforts && model.efforts.length ? model.efforts : p.efforts) || []);
+    return { p, auto, model, efforts };
+  }
+
+  /** A seat in a few words: "Claude · Auto", "Codex · GPT-5.6-Luna · high". */
+  function seatName(entry) {
+    const { p, auto, model } = seatOf(entry);
+    const m = auto ? 'Auto' : model ? (model.id ? model.label : 'Default') : entry.model || 'Default';
+    return [toolName(p), m, auto ? '' : entry.effort].filter(Boolean).join(' · ');
+  }
+
+  /** What opens under a seat: which tool, which model, how hard it thinks. */
+  function seatMenu(entry, isJudge, onRemove) {
+    const { p, auto, efforts } = seatOf(entry);
+    const set = (patch) => { Object.assign(entry, patch); persist(); render(); };
+    const pick = (on, title, sub, onclick, disabled) => el('button', { class: 'pick' + (on ? ' on' : ''), role: 'menuitemradio', 'aria-checked': String(on), disabled, onclick },
+      el('span', { class: 'tick', text: on ? '✓' : '' }),
+      el('span', { class: 'pick-text' }, el('span', { text: title }), sub ? el('span', { class: 'muted small', text: sub }) : null));
+    const typed = !!entry.custom || (!auto && !p.models.some((m) => m.id === entry.model));
+    return el('div', { class: 'menu seatmenu', role: 'menu', onclick: (e) => e.stopPropagation() },
+      host.providers.length > 1 ? [
+        el('div', { class: 'menu-label', text: isJudge ? 'Who judges' : 'Agent' }),
+        el('div', { class: 'picks-row' }, host.providers.map((x) => el('button', {
+          class: 'seg' + (x.id === p.id ? ' on' : ''), 'aria-pressed': String(x.id === p.id), text: toolName(x),
+          title: `${x.label}${x.version ? ' ' + x.version : ''}${x.verified ? '' : ' (not tested with the real tool yet)'}`,
+          onclick: () => set({ provider: x.id, model: x.tiers ? 'auto' : x.defaultModel, effort: '', custom: false }),
+        }))),
+      ] : null,
+      el('div', { class: 'menu-label', text: 'Model' }),
+      p.tiers ? pick(auto && !typed, 'Auto', 'Picks the right model for each step. Recommended.', () => set({ model: 'auto', effort: '', custom: false })) : null,
+      p.models.map((m) => pick(!auto && !typed && m.id === entry.model, m.id ? m.label : 'Default', m.note || (m.id ? '' : 'whatever the tool is set to'), () => set({ model: m.id, effort: '', custom: false }), !!m.unusable)),
+      p.type !== 'custom' || p.source !== '.arena.json' ? pick(typed, 'Another model', 'Type its exact name', () => set({ custom: true, model: '', effort: '' })) : null,
+      typed ? el('input', {
+        type: 'text', value: entry.model, 'aria-label': 'Exact model name', placeholder: p.type === 'claude' ? 'for example claude-opus-5-5' : 'as the tool expects it',
+        oninput: (e) => { entry.model = e.target.value.trim(); persist(); }, onchange: () => render(),
+      }) : null,
+      efforts.length ? [
+        el('div', { class: 'menu-label', text: 'How hard it thinks' }),
+        el('div', { class: 'picks-row' }, [''].concat(efforts).map((x) => el('button', { class: 'seg' + ((entry.effort || '') === x ? ' on' : ''), 'aria-pressed': String((entry.effort || '') === x), text: x || 'default', onclick: () => set({ effort: x }) }))),
+      ] : null,
+      auto ? el('div', { class: 'muted small menu-note', text: TIERS.filter((t) => p.tiers[t]).map((t) => `${{ strong: 'Hard steps', balanced: 'Everyday steps', cheap: 'Simple steps' }[t]}: ${choiceText(p.tiers[t])}`).join('\n') }) : null,
+      onRemove ? el('button', { class: 'pick remove', onclick: onRemove }, el('span', { class: 'tick', text: '×' }), el('span', { class: 'pick-text', text: isJudge ? 'Run without a judge' : 'Remove this agent' })) : null);
+  }
+
+  function seatChip(key, entry, color, isJudge, onRemove) {
+    const open = menu === key;
+    return el('div', { class: 'menuwrap' },
+      el('button', {
+        class: 'chip seatchip' + (open ? ' on' : ''), 'aria-haspopup': 'menu', 'aria-expanded': String(open),
+        title: isJudge ? 'The judge asks you what the agents need to know, and picks the best result. Click to change.' : 'Click to change the model, or to remove this agent',
+        onclick: (e) => { e.stopPropagation(); menu = open ? null : key; render(); },
+      },
+        el('span', { class: 'swatch ' + color }), isJudge ? el('span', { class: 'muted', text: 'Judge:' }) : null, el('span', { text: seatName(entry) }), el('span', { class: 'caret', text: '▾' })),
+      open ? seatMenu(entry, isJudge, onRemove) : null);
+  }
+
+  /** Pictures and files that come without a path (pasted, or dropped from outside the editor). */
+  function sendFiles(files) {
+    for (const f of files) {
+      if (f.size > 25 * 1024 * 1024) { flash('error', `${f.name} is larger than 25 MB, so it was not attached.`); continue; }
+      const reader = new FileReader();
+      reader.onload = () => vscode.postMessage({ type: 'attachData', name: f.name || 'pasted', data: String(reader.result).replace(/^data:[^,]*,/, '') });
+      reader.readAsDataURL(f);
+    }
+  }
+
+  /** The button that adds something to what is being written, and what it offers. */
+  function attachMenu(key, label) {
+    const open = menu === key;
+    return el('div', { class: 'menuwrap' },
+      el('button', { class: 'chip attach', title: 'Attach files, a folder, the file you have open, or the text you selected', 'aria-label': 'Attach', 'aria-haspopup': 'menu', 'aria-expanded': String(open), onclick: (e) => { e.stopPropagation(); menu = open ? null : key; render(); } }, label ? '📎 ' + label : '📎'),
+      open ? el('div', { class: 'menu seatmenu', role: 'menu' },
+        [['files', 'Files…', 'Code, documents, images'], ['folder', 'A folder…', 'Everything in it'], ['active', 'The file open in the editor', ''], ['selection', 'The text selected in the editor', '']].map(([what, title, sub]) =>
+          el('button', { class: 'pick', role: 'menuitem', onclick: () => { menu = null; render(); vscode.postMessage({ type: 'attach', what }); } },
+            el('span', { class: 'tick' }), el('span', { class: 'pick-text' }, el('span', { text: title }), sub ? el('span', { class: 'muted small', text: sub }) : null))),
+        el('div', { class: 'muted small menu-note', text: 'You can also paste a picture into the box, or hold Shift and drop files on it.' })) : null);
+  }
+
+  /** What is attached so far, each with a way to take it off again. */
+  function attachChips(list) {
+    if (!list.length) return null;
+    return el('div', { class: 'row attached' }, list.map((a, i) => el('span', { class: 'attchip', title: a.path || a.from || a.name },
+      el('span', { class: 'what', text: a.name }),
+      el('button', { class: 'icon', title: 'Remove', 'aria-label': 'Remove ' + a.name, text: '×', onclick: () => { list.splice(i, 1); persist(); render(); } }))));
+  }
+
+  function dropped(e) {
+    e.preventDefault();
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const list = dt.getData('application/vnd.code.uri-list') || dt.getData('text/uri-list') || '';
+    const uris = list.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#'));
+    if (uris.length) vscode.postMessage({ type: 'attachUris', uris });
+    else if (dt.files && dt.files.length) sendFiles([...dt.files]);
+  }
+
+  function composer() {
+    const cfg = host.config;
+    if (!cfg) {
+      return el('div', { class: 'center' }, el('section', { class: 'card' },
+        el('h2', { text: 'Agent Arena' }),
+        el('p', { class: 'error', text: host.configError || 'No configuration.' }),
+        el('button', { text: 'Open config', onclick: () => vscode.postMessage({ type: 'openConfig' }) })));
+    }
+    ensureRoster();
+    const mode = draft.mode || cfg.mode;
+    const rounds = draft.rounds ?? cfg.maxRounds;
+    const test = draft.test ?? cfg.test;
+    const ask = draft.ask || cfg.ask;
+    const noTools = !host.providers.length;
+    const routing = Object.assign({}, cfg.routing, draft.routing || {});
+    const writeup = draft.writeup === null || draft.writeup === undefined ? cfg.writeup : draft.writeup;
+    const branch = draft.branch === null || draft.branch === undefined ? cfg.branch !== false : draft.branch;
+    const apply = draft.apply || cfg.apply || 'approve';
+    const anyAuto = draft.agents.concat(draft.judge ? [draft.judge] : []).some((e) => e.model === 'auto');
+    // In the panel the judge decides unless you say otherwise here; a config file that names one agent is offered too.
+    const named = !['auto', 'best', 'judge'].includes(cfg.lead) ? cfg.lead : null;
+    const lead = draft.lead || named || 'auto';
+
+    function start() {
+      if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
+      if (!draft.agents.length) return flash('error', 'Add at least one agent.');
+      const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      draft.prompt = '';
+      draft.attachments = [];
+      persist();
+    }
+
+    const promptBox = el('textarea', {
+      class: 'prompt', rows: 3, value: draft.prompt, 'aria-label': 'Task',
+      placeholder: 'Describe what you want done, or ask a question…',
+      oninput: (e) => { draft.prompt = e.target.value; persist(); e.target.style.height = 'auto'; e.target.style.height = Math.min(420, e.target.scrollHeight + 2) + 'px'; },
+      onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); start(); } },
+      // A picture on the clipboard is attached; pasted text goes into the box as usual.
+      onpaste: (e) => { const files = [...((e.clipboardData && e.clipboardData.files) || [])]; if (files.length) { e.preventDefault(); sendFiles(files); } },
+    });
+
+    const attached = draft.attachments || [];
+
+    const fresh = (p) => ({ provider: p.id, model: p.tiers ? 'auto' : p.defaultModel, effort: '' });
+    const team = el('div', { class: 'row team' },
+      draft.agents.map((e, i) => seatChip('seat:' + i, e, COLORS[i % COLORS.length], false, draft.agents.length > 1 ? () => { draft.agents.splice(i, 1); menu = null; persist(); render(); } : null)),
+      el('div', { class: 'menuwrap' },
+        el('button', { class: 'chip add', title: 'Add another agent', disabled: noTools, 'aria-haspopup': 'menu', 'aria-expanded': String(menu === 'add'), onclick: (e) => { e.stopPropagation(); menu = menu === 'add' ? null : 'add'; render(); } }, '+ Agent'),
+        menu === 'add' ? el('div', { class: 'menu seatmenu', role: 'menu' }, host.providers.map((p) => el('button', { class: 'pick', role: 'menuitem', onclick: () => { draft.agents.push(fresh(p)); menu = null; persist(); render(); } },
+          el('span', { class: 'tick' }), el('span', { class: 'pick-text' }, el('span', { text: p.label }), el('span', { class: 'muted small', text: p.verified ? 'Found on this machine' : 'Found on this machine, not tested with the real tool yet' }))))) : null),
+      el('span', { class: 'sep' }),
+      draft.judge
+        ? seatChip('judge', draft.judge, 'cj', true, () => { draft.judge = null; menu = null; persist(); render(); })
+        : el('button', { class: 'chip add', disabled: noTools, title: 'A judge asks you what the agents need to know, and picks the best result', onclick: () => { draft.judge = fresh(host.providers[0]); persist(); render(); } }, '+ Judge'));
+
+    const found = host.providers.filter((p) => p.source !== '.arena.json');
+    const untested = [...new Set(draft.agents.concat(draft.judge ? [draft.judge] : []).map((e) => provider(e.provider)).filter((p) => p && !p.verified).map((p) => p.label))];
+    const field = (label, control, help) => el('label', { class: 'field' }, el('span', { class: 'field-label', text: label }), control, help ? el('span', { class: 'muted small', text: help }) : null);
+
+    return el('div', { class: 'center' },
+      el('header', { class: 'hero' },
+        el('h1', { text: host.followUp ? 'What next?' : 'What should the agents work on?' }),
+        el('p', { class: 'muted', text: 'Each agent works in its own private copy. Your files change only when you apply a result.' })),
+
+      el('section', { class: 'card promptcard', ondragover: (e) => { e.preventDefault(); }, ondrop: dropped },
+        host.followUp ? el('div', { class: 'row followup' },
+          el('span', { class: 'tag live', text: 'Continues' }),
+          el('span', { class: 'muted small what', title: (host.followUp.attached || []).length ? 'Still attached from before: ' + host.followUp.attached.join(', ') : '', text: host.followUp.prompt + ((host.followUp.attached || []).length ? `  ·  📎 ${host.followUp.attached.length} from before` : '') }),
+          el('button', { class: 'icon', title: 'Start a fresh task instead', 'aria-label': 'Start a fresh task instead', text: '×', onclick: () => vscode.postMessage({ type: 'newRun' }) })) : null,
+        promptBox,
+        attachChips(attached),
+        el('div', { class: 'row promptbar' },
+          attachMenu('attach', 'Attach'),
+          team,
+          el('span', { class: 'spacer' }),
+          el('button', { class: 'primary send', text: host.busy ? 'A run is in progress' : 'Start', title: 'Enter to start, Shift+Enter for a new line', disabled: host.busy || noTools, onclick: start }))),
+
+      noTools ? el('p', { class: 'error', text: 'No agent tool was found on this machine. Install Claude Code or Codex, then press "Look again".' }) : null,
+      untested.length ? el('p', { class: 'muted small', text: `${untested.join(', ')}: set up from the tool's documentation and not yet tested with the real tool.` }) : null,
+
+      fold('options', 'Settings', { class: 'card settings' },
+        el('div', { class: 'grid2' },
+          field('Should the agents change code?',
+            el('select', { 'aria-label': 'Should the agents change code', onchange: (e) => { draft.mode = e.target.value; persist(); render(); } },
+              el('option', { value: 'solve', text: 'Yes, each in its own private copy', selected: mode === 'solve' }),
+              el('option', { value: 'discuss', text: 'No, only answer', selected: mode === 'discuss' }))),
+          field('May the agents ask you questions?',
+            el('select', { 'aria-label': 'May the agents ask you questions', disabled: !draft.judge, onchange: (e) => { draft.ask = e.target.value; persist(); } },
+              el('option', { value: 'always', text: 'Yes, when something is unclear', selected: ask === 'always' }),
+              el('option', { value: 'start', text: 'Only before they start', selected: ask === 'start' }),
+              el('option', { value: 'never', text: 'No, let them decide', selected: ask === 'never' })),
+            draft.judge ? '' : 'Needs a judge: the judge decides what is worth asking.'),
+          mode === 'solve' ? el('label', { class: 'field wide' }, el('span', { class: 'field-label', text: 'Check every result with a command (optional)' }),
+            el('input', { type: 'text', value: test, 'aria-label': 'Command that checks a result', placeholder: 'for example: npm test', oninput: (e) => { draft.test = e.target.value; persist(); } }),
+            el('span', { class: 'muted small', text: 'With one, every result is run and scored. Without one, the agents and the judge decide by reading.' })) : null,
+          field('What may the agents use?',
+            el('select', { 'aria-label': 'What may the agents use', onchange: (e) => { draft.access = e.target.value; persist(); } },
+              el('option', { value: 'full', text: 'Everything they normally can', selected: draft.access === 'full' }),
+              el('option', { value: 'restricted', text: 'Only the files in their copy', selected: draft.access === 'restricted' })),
+            'Everything: the web and the tools you have connected to them.'),
+          mode === 'solve' ? field('When a result is picked',
+            el('select', { 'aria-label': 'When a result is picked', onchange: (e) => { draft.apply = e.target.value; persist(); render(); } },
+              el('option', { value: 'approve', text: 'Approve: ask me before it goes into my project', selected: apply === 'approve' }),
+              el('option', { value: 'auto', text: 'Auto: put it into my project by itself', selected: apply === 'auto' }),
+              el('option', { value: 'manual', text: 'Manual: nobody picks, I choose the result', selected: apply === 'manual' })),
+            { approve: 'The judge picks a result and you press Apply.', auto: 'The judge\'s pick is applied as soon as the run ends. Undo takes it out again.', manual: 'The run ends with every result side by side. The judge does not pick one.' }[apply]) : null,
+          mode === 'solve' ? el('label', { class: 'field check' },
+            el('input', { type: 'checkbox', checked: writeup, onchange: (e) => { draft.writeup = e.target.checked; persist(); } }),
+            el('span', {}, el('span', { class: 'field-label', text: 'Draft a commit message and PR description' }), el('span', { class: 'muted small', text: 'Text only. Nothing is pushed.' }))) : null,
+          mode === 'solve' ? el('label', { class: 'field check' },
+            el('input', { type: 'checkbox', checked: branch, onchange: (e) => { draft.branch = e.target.checked; persist(); } }),
+            el('span', {}, el('span', { class: 'field-label', text: 'Save the result on a new branch' }), el('span', { class: 'muted small', text: 'Done by itself when the run ends, in a git project. Your files and your current branch stay as they are.' }))) : null,
+          fold('advanced', 'Advanced', { class: 'advanced' },
+            el('div', { class: 'grid2' },
+              field('Combining the results into one',
+                el('select', { 'aria-label': 'Combining the results into one', onchange: (e) => { draft.lead = e.target.value; persist(); render(); } },
+                  el('option', { value: 'auto', text: draft.judge ? 'Let the judge decide' : 'Always, by the leading agent', selected: lead === 'auto' }),
+                  draft.judge ? el('option', { value: 'best', text: 'Always, by the leading agent', selected: lead === 'best' }) : null,
+                  draft.judge ? el('option', { value: 'judge', text: 'Always, by the judge', selected: lead === 'judge' }) : null,
+                  named ? el('option', { value: named, text: `Always, by ${named}`, selected: lead === named }) : null),
+                lead === 'auto' && draft.judge ? 'You can also just say it in the task: "combine them using Claude", "do not combine".' : ''),
+              field('Rounds of changes before deciding',
+                el('input', { type: 'number', min: 0, max: 10, value: rounds, 'aria-label': 'Rounds of changes before deciding', oninput: (e) => { draft.rounds = e.target.value; persist(); } })),
+              el('div', { class: 'field wide' },
+                el('span', { class: 'field-label', text: 'How strong a model each step gets' }),
+                el('span', { class: 'muted small', text: anyAuto ? 'For agents on Auto. Each uses its own model of that strength.' : 'No agent is on Auto right now, so this has no effect.' }),
+                el('div', { class: 'routing' }, (host.jobs || []).filter((j) => mode === 'solve' || j.id !== 'writeup').map((j) => el('label', { class: 'route' },
+                  el('span', { text: j.label }),
+                  el('select', { 'aria-label': 'Model strength for: ' + j.label, onchange: (e) => { draft.routing = Object.assign({}, draft.routing, { [j.id]: e.target.value }); persist(); } },
+                    TIERS.map((t) => el('option', { value: t, text: t, selected: routing[j.id] === t }))))))))))),
+
+      history(),
+
+      el('footer', { class: 'foot muted small' },
+        el('span', { text: found.length ? 'Agents found: ' + found.map((p) => p.label).join(', ') + '.' : '' }),
+        host.unsupported.length ? el('span', { text: ` Cannot take part (no command line): ${host.unsupported.map((u) => u.label).join(', ')}.` }) : null,
+        el('button', { class: 'link', text: 'Look again', onclick: () => vscode.postMessage({ type: 'rescan' }) }),
+        el('button', { class: 'link', text: 'Config file', onclick: () => vscode.postMessage({ type: 'openConfig' }) })));
+  }
+
+  function when(t) {
+    const d = new Date(t);
+    const today = new Date().toDateString() === d.toDateString();
+    return today ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  }
+
+  /** Every run is kept: its prompt, each agent's whole transcript, the results and the pick. */
+  function history() {
+    const runs = host.history || [];
+    if (!runs.length) return null;
+    const word = { done: 'Finished', failed: 'Could not finish', stopped: 'Stopped', running: 'Running' };
+    return el('section', { class: 'recent' },
+      el('h3', { class: 'sectiontitle', text: 'Recent' }),
+      el('div', { class: 'history' }, runs.map((r) => el('div', { class: 'row' },
+        el('button', { class: 'hist', title: r.prompt, onclick: () => vscode.postMessage({ type: 'openRun', id: r.id }) },
+          r.status === 'running' ? el('span', { class: 'spinner' }) : el('span', { class: 'dot ' + (r.status === 'done' ? 'done' : r.status === 'failed' ? 'failed' : '') }),
+          el('span', { class: 'what', text: (r.parent ? '↳ ' : '') + r.prompt }),
+          el('span', { class: 'muted small when', text: `${word[r.status] || r.status} · ${when(r.startedAt)}` })),
+        r.status !== 'running' ? el('button', { class: 'icon', title: 'Delete this run and its copies', 'aria-label': 'Delete run', text: '×', onclick: () => vscode.postMessage({ type: 'deleteRun', id: r.id }) }) : null))));
+  }
+
+  // ----------------------------------------------------------------- run
+
+  const STEP = { setup: 'Getting ready', ask: 'Questions', propose: 'Working', test: 'Checking', review: 'Reviewing', plan: 'Deciding', merge: 'Combining', vote: 'Agreeing', judge: 'Picking the best', writeup: 'Writing it up' };
+
+  /** The steps so far, in plain words. Steps that were not needed are left out. */
+  function stepper(state) {
+    const icon = { done: '✓', failed: '!', running: '' };
+    return el('ol', { class: 'steps' }, state.phases.filter((p) => p.status !== 'skipped').map((p) =>
+      el('li', { class: 'step ' + p.status, title: p.note || '' },
+        el('span', { class: 'bullet' }, p.status === 'running' ? el('span', { class: 'spinner' }) : icon[p.status]),
+        el('span', { class: 'step-label', text: (STEP[p.name] || p.name) + (p.round > 1 && p.name !== 'ask' ? `, round ${p.round}` : '') }))));
+  }
+
+  /** One sentence for what is happening right now. */
+  function nowLine(state) {
+    if (state.pending) return 'Waiting for your answer below.';
+    const p = [...state.phases].reverse().find((x) => x.status === 'running');
+    if (!p) return 'Working…';
+    const n = state.agents.filter((a) => a.role === 'contestant' && a.status !== 'failed').length;
+    const who = state.agents.filter((a) => a.status === 'working').map((a) => a.label);
+    return {
+      setup: state.parent && p.round === 0 ? 'Getting your message to the judge…' : 'Making a private copy of the project for each agent…',
+      ask: state.parent ? 'The judge is reading your message…' : 'The judge is checking whether anything needs asking first…',
+      propose: n === 1 ? 'The agent is working on it…' : `${n} agents are working on it, each on its own…`,
+      test: 'Checking each result…',
+      review: 'The agents are reading each other\'s work…',
+      plan: 'The judge is deciding whether to combine the results…',
+      merge: `${who.length === 1 ? who[0] + ' is' : 'The agents are'} combining the best parts into one result…`,
+      vote: 'The others are checking the combined result…',
+      judge: 'The judge is picking the best result…',
+      writeup: 'Drafting the commit message and PR description…',
+    }[p.name] || 'Working…';
+  }
+
+  /** A result in words: whose it is, never its internal id. */
+  function shortOf(c) {
+    return c.kind === 'merged' ? 'Combined' + (c.round > 1 ? ' ' + c.round : '') : labelOf(c.author);
+  }
+  function nameOf(c) {
+    return c.kind === 'merged' ? `the combined result (written by ${labelOf(c.author)})` : `${labelOf(c.author)}'s result`;
+  }
+
+  function questionCard(state) {
+    const pending = state.pending;
+    if (!pending) return null;
+    if (answersFor !== pending.askedAt) { answers = {}; answersFor = pending.askedAt; }
+    const send = (skip) => vscode.postMessage({ type: 'answer', answers: skip ? null : answers });
+    return el('section', { class: 'card ask' },
+      el('h3', { text: pending.questions.length === 1 ? 'The judge has a question for you' : `The judge has ${pending.questions.length} questions for you` }),
+      el('p', { class: 'muted', text: pending.stage === 'start' ? 'The agents start once you answer. Leave any question empty to let them decide.' : 'The agents could not settle this themselves. The common solution is written once you answer.' }),
+      pending.questions.map((q) => el('div', { class: 'question' },
+        el('div', { class: 'q-text' }, prose(q.question)),
+        q.why ? el('div', { class: 'muted small', text: q.why }) : null,
+        q.options.length ? el('div', { class: 'row options' }, q.options.map((o) => el('button', { class: 'option' + (answers[q.id] === o ? ' on' : ''), 'aria-pressed': String(answers[q.id] === o), onclick: () => { answers[q.id] = answers[q.id] === o ? '' : o; render(); } }, o, o === q.recommended ? el('span', { class: 'tag good', text: 'suggested' }) : null))) : null,
+        el('input', { type: 'text', class: 'wide', 'aria-label': 'Your answer', placeholder: q.options.length ? 'Or answer in your own words' : 'Your answer', value: q.options.includes(answers[q.id]) ? '' : (answers[q.id] || ''), oninput: (e) => { answers[q.id] = e.target.value; } }))),
+      el('div', { class: 'row end' },
+        el('button', { class: 'secondary', text: 'Let the agents decide', onclick: () => send(true) }),
+        el('button', { class: 'primary', text: 'Send answers', onclick: () => send(false) })));
+  }
+
+  function verdictCard(state) {
+    const v = state.verdict;
+    if (!v) {
+      if (state.status === 'failed') return el('section', { class: 'card bad' }, el('h3', { text: 'This run could not finish' }), el('p', { text: state.error || '' }));
+      if (state.status === 'stopped') return el('section', { class: 'card' }, el('h3', { text: 'Stopped' }), el('p', { class: 'muted', text: state.error || 'The run was stopped before there was a result.' }));
+      return null;
+    }
+    const winner = state.candidates.find((c) => c.id === v.winner);
+    const name = winner ? nameOf(winner) : v.winner;
+    const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+    const headline = {
+      judge: `The judge picked ${name}`,
+      user: `You picked ${name}`,
+      consensus: `Everyone agreed on ${name}`,
+      scoreboard: `${cap(name)} scored best`,
+      'peer-review': `Most agents preferred ${name}`,
+      'only-candidate': `${cap(name)} is the only one that finished`,
+    }[v.decidedBy] || `Picked: ${name}`;
+    const changed = winner && winner.patchFile && winner.changedFiles.length;
+    const facts = [
+      winner && winner.test ? `${winner.test.passed} of ${winner.test.total} checks passed` : '',
+      changed ? `${winner.changedFiles.length} file${winner.changedFiles.length === 1 ? '' : 's'} changed` : '',
+      v.decidedBy === 'judge' && v.consensus ? 'the agents agreed too' : '',
+      v.confidence !== undefined ? `confidence ${Math.round(v.confidence * 100)}%` : '',
+    ].filter(Boolean);
+    const act = (type) => () => vscode.postMessage({ type, candidateId: v.winner });
+    // A question gets an answer, not a patch: show what the picked agent said.
+    const answer = winner && winner.summary && (state.mode === 'discuss' || !changed);
+    return el('section', { class: 'card verdict' },
+      el('div', { class: 'row' }, el('span', { class: 'check', text: '✓' }), el('h2', { text: headline })),
+      facts.length ? el('div', { class: 'muted small facts', text: facts.join(' · ') }) : null,
+      prose(v.reasons),
+      answer ? el('div', { class: 'answer' }, el('h4', { text: 'The answer' }), prose(winner.summary)) : null,
+      v.risks.length || v.followups.length ? el('div', { class: 'grid2' },
+        v.risks.length ? el('div', {}, el('h4', { text: 'Things to watch' }), el('ul', {}, v.risks.map((r) => el('li', { text: r })))) : null,
+        v.followups.length ? el('div', {}, el('h4', { text: 'Worth doing next' }), el('ul', {}, v.followups.map((r) => el('li', { text: r })))) : null) : null,
+      changed || state.applied ? el('div', { class: 'row actions' },
+        changed && !state.applied ? el('button', { class: 'primary', text: 'Apply to my project', onclick: act('apply') }) : null,
+        state.applied ? el('span', { class: 'tag good', text: state.applied === v.winner ? 'In your project' : 'Another result is in your project' }) : null,
+        state.applied === v.winner ? el('button', { class: 'secondary', text: 'Undo', title: 'Take these changes out of your project again', onclick: act('undo') }) : null,
+        changed ? el('button', { class: 'secondary', text: 'See the changes', onclick: act('diff') }) : null) : null,
+      state.branch ? el('div', { class: 'row branchline' },
+        el('span', { class: 'small', text: 'Also saved on a new branch:' }),
+        el('code', { class: 'branchname', text: state.branch.name }),
+        el('button', { class: 'secondary tiny', text: 'Copy', onclick: () => vscode.postMessage({ type: 'copy', text: state.branch.name, what: 'Branch name' }) }),
+        el('span', { class: 'muted small', text: state.branch.withUncommitted
+          ? 'Its first commit holds what you had not committed when the run began, because the result builds on it. Your files and your current branch are unchanged.'
+          : 'Your files and your current branch are unchanged.' })) : null,
+      state.writeup ? fold('writeup', 'Commit message and PR description', { class: 'writeup' },
+        [['Commit message', state.writeup.commit], ['Pull request title', state.writeup.title], ['Pull request description', state.writeup.body]].map(([what, text]) => el('div', { class: 'piece' },
+          el('div', { class: 'row' }, el('h4', { text: what }), el('span', { class: 'spacer' }), el('button', { class: 'secondary', text: 'Copy', onclick: () => vscode.postMessage({ type: 'copy', text, what }) })),
+          el('pre', { class: 'code', text }))),
+        el('p', { class: 'muted small', text: `Written by ${labelOf(state.writeup.by)}${state.writeup.model ? ' with ' + state.writeup.model : ''}. ${state.branch ? 'The commit on the new branch carries this message. Nothing was pushed or opened.' : 'Text only: nothing was committed, pushed or opened.'}` })) : null);
+  }
+
+  /** Which model did which steps, and what each cost. */
+  function modelsUsed(state) {
+    const rows = state.agents.flatMap((a) => (a.models || []).map((m) => ({ a, m })));
+    if (!rows.length) return null;
+    const jobName = (id) => ((host.jobs || []).find((j) => j.id === id) || { label: id }).label;
+    return fold('models', 'Models and cost', { class: 'card' },
+      el('div', { class: 'scroll-x' }, el('table', { class: 'score models' },
+        el('thead', {}, el('tr', {}, ['Agent', 'Model', 'What it did', 'Turns', 'Tokens in / out', 'Cost'].map((h) => el('th', { text: h })))),
+        el('tbody', {}, rows.map(({ a, m }) => el('tr', {},
+          el('td', {}, a.role === 'judge' ? el('span', { class: 'swatch cj' }) : dot(a.id), ' ' + a.label),
+          el('td', { class: 'case', text: m.model }),
+          el('td', { text: m.jobs.map(jobName).join(', ') }),
+          el('td', { text: String(m.usage.turns) }),
+          el('td', { text: `${tokens(m.usage.inputTokens)} / ${tokens(m.usage.outputTokens)}` }),
+          el('td', { text: m.usage.costUsd ? '$' + m.usage.costUsd.toFixed(2) : '–' })))))));
+  }
+
+  function scoreboard(state) {
+    const tested = state.candidates.filter((c) => c.status === 'ready' && c.test);
+    if (!tested.length) return null;
+    const ids = [];
+    const seen = new Set();
+    for (const c of tested) for (const k of c.test.cases) if (!seen.has(k.id)) { seen.add(k.id); ids.push(k.id); }
+    const cellOf = (c, id) => c.test.cases.find((k) => k.id === id);
+    const differs = (id) => new Set(tested.map((c) => { const k = cellOf(c, id); return k ? k.pass : null; })).size > 1 || tested.some((c) => { const k = cellOf(c, id); return k && !k.pass; });
+    const many = ids.length > 40;
+    const shown = many && !showAllCases ? ids.filter(differs) : ids;
+    const winner = state.verdict && state.verdict.winner;
+    return fold('d:scores', 'Scores', { class: 'card' },
+      el('div', { class: 'muted small', text: 'Checked with: ' + state.testCommand }),
+      el('div', { class: 'scroll-x' }, el('table', { class: 'score' },
+        el('thead', {}, el('tr', {}, el('th', { text: 'Check' }), tested.map((c) => el('th', { class: c.id === winner ? 'win' : '', title: c.id }, dot(c.author), ' ' + shortOf(c))))),
+        el('tbody', {},
+          shown.map((id) => el('tr', {}, el('td', { class: 'case', text: id }), tested.map((c) => {
+            const k = cellOf(c, id);
+            if (!k) return el('td', { class: 'none', text: '–' });
+            return el('td', { class: (k.pass ? 'pass' : 'fail') + (c.id === winner ? ' win' : ''), title: k.detail || '' }, k.pass ? '✓' : '✗', k.score !== undefined ? el('span', { class: 'num', text: ' ' + Number(k.score.toFixed(3)) }) : null);
+          }))),
+          el('tr', { class: 'total' }, el('td', { text: 'Passed' }), tested.map((c) => el('td', { class: c.id === winner ? 'win' : '', text: `${c.test.passed}/${c.test.total}` })))))),
+      many ? el('button', { class: 'link', text: showAllCases ? 'Show only checks that fail or differ' : `Show all ${ids.length} checks (${shown.length} fail or differ)`, onclick: () => { showAllCases = !showAllCases; render(); } }) : null);
+  }
+
+  function candidates(state) {
+    if (!state.candidates.length) return null;
+    const winner = state.verdict && state.verdict.winner;
+    const act = (type, c) => () => vscode.postMessage({ type, candidateId: c.id });
+    return fold('d:results', state.mode === 'solve' ? 'Each result' : 'Each answer', { class: 'card' },
+      el('div', { class: 'cands' }, state.candidates.map((c) => el('div', { class: 'cand ' + colorOf(c.author) + (c.id === winner ? ' win' : '') + (c.status === 'failed' ? ' failed' : '') },
+        el('div', { class: 'row' },
+          dot(c.author), el('strong', { text: shortOf(c), title: c.id }),
+          c.id === winner ? el('span', { class: 'tag good', text: 'picked' }) : null,
+          state.applied === c.id ? el('span', { class: 'tag good', text: 'applied' }) : null,
+          c.status === 'building' ? el('span', { class: 'tag', text: 'in progress' }) : null,
+          c.status === 'failed' ? el('span', { class: 'tag bad', text: 'failed' }) : null),
+        c.kind === 'merged' ? el('div', { class: 'muted small', text: `The best parts of each, written by ${labelOf(c.author)}` }) : null,
+        c.status === 'ready' && (c.test || state.mode === 'solve') ? el('div', { class: 'row stats' },
+          c.test ? el('span', { class: 'tag ' + (c.test.passed === c.test.total ? 'good' : 'warn'), text: `${c.test.passed}/${c.test.total} checks passed` }) : null,
+          state.mode === 'solve' ? el('span', { class: 'muted small', text: `${c.changedFiles.length} file${c.changedFiles.length === 1 ? '' : 's'} · +${c.insertions} −${c.deletions}` }) : null) : null,
+        c.error ? el('p', { class: 'error small', text: c.error }) : null,
+        c.status === 'ready' ? el('div', { class: 'row actions' },
+          c.patchFile ? el('button', { class: 'secondary', text: 'Changes', onclick: act('diff', c) }) : null,
+          c.test ? el('button', { class: 'secondary', text: 'Test output', onclick: act('testLog', c) }) : null,
+          c.patchFile ? el('button', { class: 'secondary', text: 'Patch file', onclick: act('patch', c) }) : null,
+          el('button', { class: 'secondary', text: 'Open its copy', onclick: act('openCopy', c) }),
+          c.patchFile && state.status !== 'running' && c.id !== winner ? el('button', { class: 'secondary', text: 'Apply this one', onclick: act('apply', c) }) : null) : null,
+        c.summary ? fold('report:' + c.id, state.mode === 'solve' ? 'What it says' : 'Answer', {}, prose(c.summary)) : null))));
+  }
+
+  function discussion(state) {
+    const said = state.notes || [];
+    const plan = state.plan;
+    if (!state.reviews.length && !state.votes.length && !state.clarifications.length && !said.length && !plan) return null;
+    return fold('d:talk', 'Reviews and discussion', { class: 'card' }, [
+      plan ? el('div', { class: 'block' }, el('h4', { text: 'Combining the results' }),
+        el('div', {}, el('span', { class: 'tag ' + (plan.merge ? 'live' : ''), text: plan.merge ? `${labelOf(plan.lead)} combines them` : 'not needed' }), ' ' + plan.why)) : null,
+      said.length ? el('div', { class: 'block' }, el('h4', { text: 'What you told the agents' }),
+        said.map((n) => el('div', { class: 'vote' },
+          el('div', { class: 'row' }, el('span', { class: 'tag', text: n.to === 'all' ? 'to everyone' : 'to ' + labelOf(n.to) }), el('span', { class: 'muted small', text: clock(n.t) }),
+            el('span', { class: 'muted small', text: n.seenBy.length ? 'given to ' + n.seenBy.map(labelOf).join(', ') : state.status === 'running' ? 'not given to anyone yet' : 'the run ended before anyone was given it' })),
+          el('div', { class: 'said', text: n.text }),
+          (n.attached || []).length ? el('div', { class: 'row attached' }, n.attached.map((a) => el('span', { class: 'attchip', title: a.where || 'in the message', text: '📎 ' + a.name }))) : null))) : null,
+      state.clarifications.length ? el('div', { class: 'block' }, el('h4', { text: 'Settled along the way' }),
+        state.clarifications.map((c) => el('div', { class: 'vote' }, el('div', { class: 'q-text', text: c.question }), el('div', {}, el('span', { class: 'tag', text: c.by === 'user' ? 'you' : 'judge' }), ' ' + c.answer)))) : null,
+      state.votes.length ? el('div', { class: 'block' }, el('h4', { text: 'Votes on the combined result' }),
+        state.votes.map((v) => el('div', { class: 'vote' },
+          el('div', { class: 'row' }, dot(v.agentId), el('strong', { text: labelOf(v.agentId) }), el('span', { class: 'tag ' + (v.approve ? 'good' : 'bad'), text: v.approve ? 'approved' : 'not approved' }), ),
+          v.blocking.length ? el('ul', {}, v.blocking.map((b) => el('li', { text: b }))) : null,
+          v.comments ? el('p', { text: v.comments }) : null))) : null,
+      state.reviews.length ? el('div', { class: 'block' }, el('h4', { text: 'Reviews' }),
+        state.reviews.map((r) => fold('review:' + r.agentId, el('span', {}, dot(r.agentId), ' ' + labelOf(r.agentId), r.best ? el('span', { class: 'muted small', text: `  would build on ${r.best}` }) : null), {}, prose(r.text)))) : null,
+    ]);
+  }
+
+  // ---------------------------------------------------------------- lanes
+
+  function laneItem(item) {
+    if (item.kind === 'phase') return el('div', { class: 'item phase-mark', text: item.text });
+    if (item.kind === 'text') return el('div', { class: 'item text' }, prose(item.text));
+    if (item.kind === 'user') return el('div', { class: 'item user' }, el('span', { class: 'label', text: 'You' }), el('div', { text: item.text }));
+    if (item.kind === 'thinking') {
+      // Long thinking is cut to a few lines; a click shows all of it.
+      const long = item.text.length > 420 || item.text.split('\n').length > 6;
+      const box = el('div', { class: 'item thinking' + (long ? ' clamp' : '') }, el('span', { class: 'label', text: 'Thinking' }), prose(item.text));
+      if (long) {
+        box.setAttribute('role', 'button');
+        box.setAttribute('tabindex', '0');
+        box.title = 'Show all of it';
+        const toggle = () => box.classList.toggle('clamp');
+        box.addEventListener('click', toggle);
+        box.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+      }
+      return box;
+    }
+    return el('div', { class: 'item ' + item.kind, text: item.text });
+  }
+
+  function clock(t) {
+    return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  /** Tool calls are folded into one line per burst, as in a chat with an agent. */
+  function addToLane(lane, item, agentId) {
+    if (lane.feed) {
+      if (item.kind === 'user') {
+        // A message to everyone arrives once per agent; the timeline shows it once.
+        if (lane.lastUser && lane.lastUser.text === item.text && Math.abs(item.t - lane.lastUser.t) < 3000) return;
+        lane.lastUser = item;
+        lane.lastAgent = null;
+        lane.body.append(laneItem(item));
+        return;
+      }
+      if (lane.lastAgent !== agentId) {
+        lane.lastAgent = agentId;
+        const a = agentOf(agentId);
+        lane.body.append(el('div', { class: 'speaker' }, a && a.role === 'judge' ? el('span', { class: 'swatch cj' }) : dot(agentId), el('strong', { text: labelOf(agentId) }), el('span', { class: 'muted small', text: clock(item.t) })));
+      }
+    }
+    if (item.kind === 'tool' || item.kind === 'result') {
+      let group = lane.body.lastElementChild;
+      if (!group || !group.classList.contains('tools')) {
+        group = el('details', { class: 'tools' }, el('summary', {}), el('div', { class: 'tool-list' }));
+        group.dataset.n = '0';
+        lane.body.append(group);
+      }
+      group.lastElementChild.append(el('div', { class: 'item ' + item.kind, text: item.text }));
+      if (item.kind === 'tool') group.dataset.n = String(Number(group.dataset.n) + 1);
+      const n = Number(group.dataset.n);
+      group.firstElementChild.textContent = `${n} action${n === 1 ? '' : 's'} · ${item.text.split('\n')[0].slice(0, 90)}`;
+      return;
+    }
+    lane.body.append(laneItem(item));
+  }
+
+  /** One line for "what is this agent doing right now". */
+  function note(item) {
+    // The last line a person would read: not a line of the JSON an agent ends its reply with.
+    const lines = item.text.replace(/```[a-z]*/g, '').replace(/[#*`]/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
+    const line = lines.filter((l) => !/^[{}\[\]"]/.test(l)).pop() || (lines.length ? 'gave its reply' : '');
+    const lead = { thinking: 'thinking: ', tool: 'running: ', result: '', error: '', info: '', phase: '', user: 'you: ', text: '' }[item.kind] || '';
+    return (lead + line).slice(0, 160);
+  }
+
+  function remember(agentId, items) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].kind === 'phase' || items[i].kind === 'user') continue;
+      latest[agentId] = note(items[i]);
+      return;
+    }
+  }
+
+  function appendToLane(agentId, items) {
+    remember(agentId, items);
+    for (const node of app.querySelectorAll('[data-latest]')) if (node.dataset.latest === agentId) node.textContent = latest[agentId] || '';
+    for (const lane of [lanes.get(agentId), lanes.get(FEED)]) {
+      if (!lane) continue;
+      const atBottom = lane.body.scrollHeight - lane.body.scrollTop - lane.body.clientHeight < 80;
+      for (const item of items) addToLane(lane, item, agentId);
+      while (lane.body.childElementCount > (lane.feed ? 1500 : 600)) lane.body.firstElementChild.remove();
+      if (atBottom) lane.body.scrollTop = lane.body.scrollHeight;
+    }
+  }
+
+  function laneHead(a) {
+    const u = a.usage;
+    const use = [u.turns ? `${u.turns} turn${u.turns === 1 ? '' : 's'}` : '', u.inputTokens || u.outputTokens ? `${tokens(u.inputTokens)} in · ${tokens(u.outputTokens)} out` : '', u.costUsd ? `$${u.costUsd.toFixed(2)}` : ''].filter(Boolean).join(' · ');
+    const state = { idle: 'waiting', working: a.activity || 'working', done: 'done', failed: a.activity || 'failed' }[a.status];
+    return [
+      el('div', { class: 'row' },
+        a.role === 'judge' ? el('span', { class: 'swatch cj' }) : dot(a.id),
+        el('strong', { text: a.label }),
+        el('span', { class: 'spacer' }),
+        el('span', { class: 'muted small', text: use })),
+      el('div', { class: 'row lane-state ' + a.status },
+        a.status === 'working' ? el('span', { class: 'spinner' }) : el('span', { class: 'dot ' + a.status }),
+        el('span', { class: a.status === 'failed' ? 'error small' : 'muted small', text: a.status === 'idle' && a.activity ? a.activity : state }),
+        a.using && a.status === 'working' ? el('span', { class: 'tag using', title: 'The model this seat is using for the current step', text: a.using }) : null),
+    ];
+  }
+
+  function agentLane(a) {
+    let lane = lanes.get(a.id);
+    if (!lane) {
+      lane = { head: el('div', { class: 'lane-head' }), body: el('div', { class: 'lane-body' }), root: null, keep: { bottom: true, top: 0 } };
+      lane.root = el('div', { class: 'lane ' + (a.role === 'judge' ? 'cj' : colorOf(a.id)) }, lane.head, lane.body);
+      lanes.set(a.id, lane);
+      for (const item of transcripts[a.id] || []) addToLane(lane, item, a.id);
+    }
+    lane.head.replaceChildren(...laneHead(a));
+    return lane;
+  }
+
+  function feedLane(state) {
+    let lane = lanes.get(FEED);
+    if (!lane) {
+      lane = { head: el('div', { class: 'lane-head' }), body: el('div', { class: 'lane-body' }), root: null, feed: true, lastAgent: null, lastUser: null, keep: { bottom: true, top: 0 } };
+      lane.root = el('div', { class: 'lane feed' }, lane.head, lane.body);
+      lanes.set(FEED, lane);
+      const all = [];
+      for (const a of state.agents) for (const item of transcripts[a.id] || []) all.push({ id: a.id, item });
+      all.sort((x, y) => x.item.t - y.item.t);
+      for (const x of all.slice(-1500)) addToLane(lane, x.item, x.id);
+    }
+    const working = state.agents.filter((a) => a.status === 'working');
+    lane.head.replaceChildren(el('div', { class: 'row' },
+      el('strong', { text: 'Everything, in the order it happened' }),
+      el('span', { class: 'spacer' }),
+      el('span', { class: 'muted small', text: working.length ? `working now: ${working.map((a) => a.label).join(', ')}` : '' })));
+    return lane;
+  }
+
+  function statusWords(a) {
+    const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+    if (a.status === 'working') return cap(a.activity || 'working') + '…';
+    if (a.status === 'failed') return 'Ran into a problem';
+    if (a.status === 'done') return 'Finished';
+    return a.activity ? cap(a.activity) : 'Waiting for its turn';
+  }
+
+  /** One agent as a row: who, what it is doing, what it has produced. A click shows what it thought and did. */
+  function agentCard(a, state) {
+    const lane = agentLane(a);
+    const open = expanded.has(a.id);
+    const mine = state.candidates.filter((c) => c.author === a.id && c.status !== 'building');
+    const tagOf = (c) => el('span', {
+      class: 'tag ' + (c.status === 'failed' ? 'bad' : c.test ? (c.test.passed === c.test.total ? 'good' : 'warn') : ''),
+      text: (c.kind === 'merged' ? 'combined: ' : '') + (c.status === 'failed' ? 'no result' : c.test ? `${c.test.passed}/${c.test.total} checks` : state.mode === 'solve' ? `${c.changedFiles.length} file${c.changedFiles.length === 1 ? '' : 's'} changed` : 'answered'),
+    });
+    const head = el('button', {
+      class: 'agenthead', 'aria-expanded': String(open), title: open ? 'Hide what it did' : 'Show what it thought and did',
+      onclick: () => { open ? expanded.delete(a.id) : expanded.add(a.id); render(); },
+    },
+      el('span', { class: 'row' },
+        a.role === 'judge' ? el('span', { class: 'swatch cj' }) : dot(a.id),
+        el('strong', { text: a.label }),
+        a.status === 'working' ? el('span', { class: 'spinner' }) : el('span', { class: 'dot ' + a.status }),
+        el('span', { class: a.status === 'failed' ? 'error small' : 'muted small', text: statusWords(a) }),
+        a.using && a.status === 'working' ? el('span', { class: 'tag using', title: 'The model it is using for this step', text: a.using }) : null,
+        el('span', { class: 'spacer' }),
+        mine.map(tagOf),
+        el('span', { class: 'caret', text: open ? '▴' : '▾' })),
+      a.status === 'failed'
+        ? el('span', { class: 'error small detail', text: (a.activity || '').replace(/^.*? failed: /, '') })
+        : open ? null : el('span', { class: 'latest muted small', 'data-latest': a.id, text: latest[a.id] || '' }));
+    return el('div', { class: 'agentcard ' + (a.role === 'judge' ? 'cj' : colorOf(a.id)) }, head, open ? lane.body : null);
+  }
+
+  function agentsSection(state) {
+    const view = (id, label, hint) => el('button', { class: 'seg' + (laneView === id ? ' on' : ''), title: hint, 'aria-pressed': String(laneView === id), text: label, onclick: () => { laneView = id; persist(); render(); } });
+    const allOpen = state.agents.every((a) => expanded.has(a.id));
+    const bar = el('div', { class: 'row sectionbar' },
+      el('h3', { class: 'sectiontitle', text: 'Agents' }),
+      el('span', { class: 'spacer' }),
+      laneView === 'list' ? el('button', { class: 'link', text: allOpen ? 'Hide all activity' : 'Show all activity', onclick: () => { for (const a of state.agents) allOpen ? expanded.delete(a.id) : expanded.add(a.id); render(); } }) : null,
+      el('div', { class: 'segs', role: 'group', 'aria-label': 'How the agents are shown' },
+        view('list', 'List', 'One agent per row. Click one to see what it thought and did.'),
+        view('all', 'Side by side', 'Every agent in its own column'),
+        view('feed', 'Timeline', 'Everything every agent thought, did and said, in the order it happened')));
+    // Agents the judge did not call on for a follow-up are named in one line, not listed.
+    const used = state.agents.filter((a) => !a.skipped);
+    const unused = state.agents.filter((a) => a.skipped);
+    const rest = unused.length ? el('div', { class: 'muted small unused', text: 'Not needed this time: ' + unused.map((a) => a.label).join(', ') + '.' }) : null;
+    if (laneView === 'list') return [bar, el('div', { class: 'agentlist' }, used.map((a) => agentCard(a, state))), rest];
+    const grid = el('div', { class: 'lanes' + (laneView === 'all' ? '' : ' solo') });
+    if (laneView === 'feed') grid.append(feedLane(state).root);
+    else for (const a of used) { const lane = agentLane(a); lane.root.append(lane.body); grid.append(lane.root); }
+    return [bar, grid, rest];
+  }
+
+  /** Talk to the agents while they work; after the run, the same box asks a follow-up. */
+  function sayBox(state) {
+    const live = state.status === 'running';
+    const send = () => {
+      const text = sayText.trim();
+      const files = sayAttachments;
+      if (!text && !files.length) return;
+      if (!live && host.busy) return flash('error', 'Another run is still going. Wait for it, or stop it, then send this.');
+      sayText = '';
+      sayAttachments = [];
+      if (live) {
+        vscode.postMessage({ type: 'say', text, to: sayTo, attachments: files });
+        render();
+      } else {
+        // A follow-up goes out from here, to the same team, and stays in this conversation.
+        vscode.postMessage({ type: 'continue', id: state.id, text: text || 'See what I attached.', attachments: files });
+        render();
+      }
+    };
+    // The same follow-up, but with the team and settings picked again on the start screen.
+    const elsewhere = () => {
+      draft.prompt = sayText.trim();
+      draft.attachments = (draft.attachments || []).concat(sayAttachments);
+      sayText = '';
+      sayAttachments = [];
+      persist();
+      vscode.postMessage({ type: 'followUp', id: state.id });
+    };
+    const hasJudge = state.agents.some((a) => a.role === 'judge');
+    if (sayTo !== 'all' && !agentOf(sayTo)) sayTo = 'all';
+    return el('section', { class: 'card saybox', ondragover: (e) => { e.preventDefault(); }, ondrop: dropped },
+      attachChips(sayAttachments),
+      el('div', { class: 'row' },
+        attachMenu('sayattach', ''),
+        live && state.agents.length > 1 ? el('select', { 'aria-label': 'Send to', onchange: (e) => { sayTo = e.target.value; } },
+          el('option', { value: 'all', text: 'Everyone', selected: sayTo === 'all' }),
+          state.agents.map((a) => el('option', { value: a.id, text: a.label, selected: sayTo === a.id }))) : null,
+        el('textarea', {
+          class: 'grow', rows: 1, value: sayText, 'aria-label': live ? 'Message to the agents' : 'Follow-up',
+          placeholder: live ? 'Message the agents…' : 'Ask a follow-up…',
+          oninput: (e) => { sayText = e.target.value; e.target.style.height = 'auto'; e.target.style.height = Math.min(160, e.target.scrollHeight + 2) + 'px'; },
+          onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } },
+          onpaste: (e) => { const files = [...((e.clipboardData && e.clipboardData.files) || [])]; if (files.length) { e.preventDefault(); sendFiles(files); } },
+        }),
+        el('button', { class: 'primary send', text: 'Send', onclick: send })),
+      live ? el('div', { class: 'muted small', text: 'They read it as soon as their current step ends.' })
+        : el('div', { class: 'row muted small' },
+          el('span', { text: hasJudge ? 'Stays in this conversation. The judge reads it first: it answers a question itself, or puts the agents to work.' : 'Stays in this conversation. The same agents work on it.' }),
+          el('span', { class: 'spacer' }),
+          el('button', { class: 'link', text: 'Change agents first', title: 'Pick the agents and settings for this follow-up on the start screen', onclick: elsewhere })));
+  }
+
+  /** An earlier exchange of the conversation: what you asked and what came of it. Click the outcome to open that run. */
+  function exchangeView(x) {
+    const open = () => vscode.postMessage({ type: 'openRun', id: x.id });
+    return [
+      el('div', { class: 'bubble you past' }, el('span', { class: 'label', text: 'You' }), prose(x.prompt),
+        (x.attached || []).length ? el('div', { class: 'row attached' }, x.attached.map((n) => el('span', { class: 'attchip', text: '📎 ' + n }))) : null),
+      el('div', { class: 'bubble them past', role: 'button', tabindex: 0, title: 'Open this part of the conversation', onclick: open, onkeydown: (e) => { if (e.key === 'Enter') open(); } },
+        el('span', { class: 'label', text: x.kind === 'reply' ? x.by : x.kind === 'result' ? 'Result · ' + x.by : 'No result' }),
+        x.facts ? el('div', { class: 'muted small', text: x.facts }) : null,
+        prose(x.text)),
+    ];
+  }
+
+  /** Picking by hand: the run ended with nobody naming a winner, so every result is offered. */
+  function pickCard(state) {
+    if (state.verdict || state.reply || state.status !== 'done' || state.mode !== 'solve') return null;
+    const ready = state.candidates.filter((c) => c.status === 'ready' && c.patchFile && c.changedFiles.length);
+    if (!ready.length) return null;
+    // The combined result first, then whoever passed the most checks.
+    ready.sort((a, b) => (b.kind === 'merged') - (a.kind === 'merged') || ((b.test ? b.test.passed : 0) - (a.test ? a.test.passed : 0)));
+    const act = (type, c) => () => vscode.postMessage({ type, candidateId: c.id });
+    return el('section', { class: 'card verdict pick' },
+      el('h2', { text: ready.length === 1 ? 'One result is ready' : `${ready.length} results are ready. Pick one.` }),
+      el('p', { class: 'muted small', text: 'You chose to pick yourself, so nobody picked for you. Nothing is in your project yet.' }),
+      ready.map((c) => el('div', { class: 'row pickrow ' + colorOf(c.author) },
+        dot(c.author), el('strong', { text: shortOf(c) }),
+        c.kind === 'merged' ? el('span', { class: 'muted small', text: `the best parts of each, written by ${labelOf(c.author)}` }) : null,
+        c.test ? el('span', { class: 'tag ' + (c.test.passed === c.test.total ? 'good' : 'warn'), text: `${c.test.passed}/${c.test.total} checks passed` }) : null,
+        el('span', { class: 'muted small', text: `${c.changedFiles.length} file${c.changedFiles.length === 1 ? '' : 's'} · +${c.insertions} −${c.deletions}` }),
+        el('span', { class: 'spacer' }),
+        el('button', { class: 'secondary', text: 'See the changes', onclick: act('diff', c) }),
+        el('button', { class: 'primary', text: 'Use this one', title: 'Makes it the result of this run and applies it to your project (you are asked first)', onclick: act('choose', c) }))));
+  }
+
+  /** A follow-up the judge answered itself: the answer, as in a chat. */
+  function replyCard(state) {
+    if (!state.reply) return null;
+    return el('div', { class: 'bubble them' },
+      el('div', { class: 'row' }, el('span', { class: 'label', text: labelOf(state.reply.by) }), el('span', { class: 'spacer' }),
+        el('button', { class: 'link', text: 'Copy', onclick: () => vscode.postMessage({ type: 'copy', text: state.reply.text, what: 'The answer' }) })),
+      prose(state.reply.text));
+  }
+
+  function runView(state) {
+    const live = state.status === 'running';
+    const end = state.endedAt || Date.now();
+    const pill = state.pending ? ['warn', 'Needs your answer'] : { done: ['good', 'Done'], failed: ['bad', 'Could not finish'], stopped: ['warn', 'Stopped'], running: ['live', 'Working'] }[state.status] || ['', state.status];
+    const details = [
+      scoreboard(state), candidates(state), discussion(state), modelsUsed(state),
+      state.log.length ? fold('log', `Notes from the run (${state.log.length})`, { class: 'card' }, state.log.map((l) => el('div', { class: 'item ' + (l.level === 'info' ? 'info' : 'error'), text: l.text }))) : null,
+    ].filter(Boolean);
+    return [
+      el('div', { class: 'row topbar' },
+        el('button', { class: 'secondary', text: '← New task', onclick: () => vscode.postMessage({ type: 'newRun' }) }),
+        el('span', { class: 'spacer' }),
+        el('span', { class: 'tag big ' + pill[0] }, live && !state.pending ? el('span', { class: 'spinner' }) : null, pill[1]),
+        el('span', { class: 'muted small', id: 'elapsed', text: duration(end - state.startedAt) }),
+        live ? el('button', { class: 'danger', text: 'Stop', onclick: () => vscode.postMessage({ type: 'stop' }) }) : null),
+      (host.thread || []).map(exchangeView),
+      el('div', { class: 'bubble you' }, el('span', { class: 'label', text: 'You' }), prose(state.prompt.trim()),
+        (state.attachments || []).length ? el('div', { class: 'row attached' }, state.attachments.map((a) => el('span', { class: 'attchip', title: a.where || 'in the task', text: '📎 ' + a.name }))) : null),
+      live ? el('div', { class: 'now' }, el('div', { class: 'nowline', text: nowLine(state) }), stepper(state)) : null,
+      questionCard(state),
+      replyCard(state),
+      pickCard(state),
+      verdictCard(state),
+      state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
+      agentsSection(state),
+      details.length ? el('h3', { class: 'sectiontitle', text: 'Details' }) : null,
+      details,
+      sayBox(state),
+    ];
+  }
+
+  // -------------------------------------------------------------- render
+
+  function flash(level, text) {
+    notice = { level, text };
+    render();
+    setTimeout(() => { if (notice && notice.text === text) { notice = null; render(); } }, 8000);
+  }
+
+  function render() {
+    const scroll = document.scrollingElement ? document.scrollingElement.scrollTop : 0;
+    const active = document.activeElement;
+    const focusKey = active && active.getAttribute ? active.getAttribute('aria-label') : null;
+    const caret = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
+    for (const lane of lanes.values()) {
+      if (lane.body.isConnected) lane.keep = { bottom: lane.body.scrollHeight - lane.body.scrollTop - lane.body.clientHeight < 80, top: lane.body.scrollTop };
+    }
+    const body = host.state ? runView(host.state) : [composer()];
+    app.className = host.state ? 'run' + (laneView === 'all' ? ' wide' : '') : 'compose';
+    app.replaceChildren(...[notice ? el('div', { class: 'notice ' + notice.level, role: 'status', text: notice.text }) : null, ...body].flat(3).filter(Boolean));
+    // Taking a lane out of the page and putting it back resets its scroll; put it where it was.
+    for (const lane of lanes.values()) {
+      if (lane.body.isConnected) lane.body.scrollTop = lane.keep.bottom ? lane.body.scrollHeight : lane.keep.top;
+    }
+    if (document.scrollingElement) document.scrollingElement.scrollTop = scroll;
+    // A re-render must not take the keyboard away from the field being typed in.
+    if (focusKey) {
+      const again = [...app.querySelectorAll('[aria-label]')].find((n) => n.getAttribute('aria-label') === focusKey && n.tagName === active.tagName && n.value === active.value);
+      if (again) {
+        again.focus();
+        if (caret !== null && again.setSelectionRange) { try { again.setSelectionRange(caret, caret); } catch (e) { /* not a text field */ } }
+      }
+    }
+  }
+
+  document.addEventListener('click', () => { if (menu) { menu = null; render(); } });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menu) { menu = null; render(); } });
+
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    if (m.type === 'init') {
+      const sameRun = host.state && m.state && host.state.id === m.state.id;
+      host = m;
+      if (!sameRun) {
+        lanes.clear();
+        transcripts = m.transcripts || {};
+        for (const k of Object.keys(latest)) delete latest[k];
+        for (const [id, items] of Object.entries(transcripts)) remember(id, items);
+        showAllCases = false;
+        expanded.clear();
+        menu = null;
+        sayText = '';
+        sayTo = 'all';
+        sayAttachments = [];
+      }
+      render();
+    } else if (m.type === 'state') {
+      if (!host.state || host.state.id !== m.state.id) return;
+      host.state = m.state;
+      render();
+    } else if (m.type === 'streams') {
+      const by = {};
+      for (const s of m.items) (by[s.agentId] = by[s.agentId] || []).push(s.item);
+      for (const [id, items] of Object.entries(by)) {
+        (transcripts[id] = transcripts[id] || []).push(...items);
+        appendToLane(id, items);
+      }
+    } else if (m.type === 'attached') {
+      // Under a run it belongs to the message being written there; otherwise to the task.
+      draft.attachments = draft.attachments || [];
+      const list = host.state ? sayAttachments : draft.attachments;
+      for (const a of m.items) {
+        if (!list.some((x) => (a.path && x.path === a.path) || (a.text !== undefined && x.text === a.text && x.from === a.from))) list.push(a);
+      }
+      persist();
+      render();
+    } else if (m.type === 'notice') {
+      flash(m.level, m.text);
+    }
+  });
+
+  // Only the clock moves between events; the rest of the page is left alone.
+  setInterval(() => {
+    const s = host.state;
+    const node = document.getElementById('elapsed');
+    if (s && s.status === 'running' && node) node.textContent = duration(Date.now() - s.startedAt);
+  }, 1000);
+
+  vscode.postMessage({ type: 'ready' });
+})();

@@ -1,0 +1,175 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { DEFAULT_ROUTING, JOBS, TIERS, tiersFor } from './routing';
+import type { AgentConfig, ArenaConfig, Job, Tier } from './types';
+
+export const CONFIG_FILE = '.arena.json';
+
+export const DEFAULT_CONFIG: ArenaConfig = {
+  agents: [],
+  judge: undefined,
+  ask: 'always',
+  mode: 'solve',
+  maxRounds: 2,
+  lead: 'auto',
+  routing: { ...DEFAULT_ROUTING },
+  writeup: true,
+  branch: true,
+  apply: 'approve',
+  test: { command: '', timeoutSec: 1800, passScore: 0.5, parallel: false },
+  sandbox: { base: 'working', link: ['node_modules', '.venv', 'venv'], setupTimeoutSec: 900 },
+  limits: { agentTimeoutSec: 3600, retries: 1, diffChars: 40000 },
+};
+
+/** What `Agent Arena: Create Config` writes. Every key is optional in a real file. */
+export const SAMPLE_CONFIG = {
+  '//': 'Every key is optional. Leave "agents" out to use every agent tool found on this machine; the panel lets you pick models per run.',
+  ask: 'always',
+  mode: 'solve',
+  maxRounds: 2,
+  '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
+  lead: 'auto',
+  '// routing': 'For seats whose model is "auto": how strong a model each step gets (strong, balanced, cheap).',
+  routing: { ...DEFAULT_ROUTING },
+  writeup: true,
+  '// branch': 'Put the winning result on a new branch (arena/...) when the run ends. Your files and your current branch are not touched.',
+  branch: true,
+  '// apply': 'Once a result is picked: approve (you are asked before it goes into your project), auto (it is applied by itself), manual (nobody picks; you choose among the results).',
+  apply: 'approve',
+  test: { command: '', timeoutSec: 1800, report: '', junit: '', passScore: 0.5, parallel: false },
+  sandbox: { base: 'working', link: ['node_modules', '.venv', 'venv'], setup: '', setupTimeoutSec: 900 },
+  limits: { agentTimeoutSec: 3600, retries: 1, diffChars: 40000 },
+};
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function checkAgent(raw: unknown, where: string): AgentConfig {
+  if (!isObject(raw)) throw new Error(`${where}: must be an object`);
+  const id = raw.id;
+  if (typeof id !== 'string' || !ID.test(id)) {
+    throw new Error(`${where}: "id" must be letters, digits, "-" or "_" (at most 32)`);
+  }
+  const type = raw.type;
+  if (type !== 'claude' && type !== 'codex' && type !== 'custom') {
+    throw new Error(`${where} (${id}): "type" must be "claude", "codex" or "custom"`);
+  }
+  if (type === 'custom' && (typeof raw.command !== 'string' || !raw.command)) {
+    throw new Error(`${where} (${id}): a custom agent needs "command"`);
+  }
+  if (raw.args !== undefined && !(Array.isArray(raw.args) && raw.args.every((a) => typeof a === 'string'))) {
+    throw new Error(`${where} (${id}): "args" must be a list of strings`);
+  }
+  if (raw.env !== undefined && !isObject(raw.env)) throw new Error(`${where} (${id}): "env" must be an object`);
+  if (raw.access !== undefined && raw.access !== 'full' && raw.access !== 'restricted') {
+    throw new Error(`${where} (${id}): "access" must be "full" or "restricted"`);
+  }
+  const agent = { ...(raw as unknown as AgentConfig) };
+  if (raw.tiers !== undefined) {
+    if (!isObject(raw.tiers)) throw new Error(`${where} (${id}): "tiers" must be an object`);
+    for (const [k, v] of Object.entries(raw.tiers)) {
+      if (!TIERS.includes(k as Tier)) throw new Error(`${where} (${id}): "tiers" may hold strong, balanced and cheap, not "${k}"`);
+      if (!isObject(v) || typeof v.model !== 'string') throw new Error(`${where} (${id}): tiers.${k} needs a "model"`);
+    }
+  }
+  if (agent.model === 'auto' && !agent.tiers) {
+    agent.tiers = tiersFor(type);
+    if (!agent.tiers) throw new Error(`${where} (${id}): "model": "auto" needs "tiers" (a model for strong, balanced and cheap) for this kind of agent`);
+  }
+  return agent;
+}
+
+/** Fill a partial config with defaults and reject what cannot run. */
+export function resolveConfig(raw: unknown): ArenaConfig {
+  if (raw !== undefined && !isObject(raw)) throw new Error('The config must be a JSON object');
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const d = DEFAULT_CONFIG;
+
+  const agents = r.agents === undefined ? d.agents : r.agents;
+  if (!Array.isArray(agents)) throw new Error('"agents" must be a list (leave it out to use every agent tool found)');
+  const checked = agents.map((a, i) => checkAgent(a, `agents[${i}]`));
+  const judge =
+    r.judge === undefined ? d.judge : r.judge === null || r.judge === false ? null : checkAgent(r.judge, 'judge');
+  const ask = r.ask ?? d.ask;
+  if (ask !== 'never' && ask !== 'start' && ask !== 'always') throw new Error('"ask" must be "never", "start" or "always"');
+  const ids = new Set<string>();
+  for (const a of [...checked, ...(judge ? [judge] : [])]) {
+    if (ids.has(a.id)) throw new Error(`Agent id "${a.id}" is used twice`);
+    ids.add(a.id);
+  }
+
+  const mode = r.mode ?? d.mode;
+  if (mode !== 'solve' && mode !== 'discuss') throw new Error('"mode" must be "solve" or "discuss"');
+  const maxRounds = r.maxRounds ?? d.maxRounds;
+  if (typeof maxRounds !== 'number' || !Number.isInteger(maxRounds) || maxRounds < 0 || maxRounds > 10) {
+    throw new Error('"maxRounds" must be a whole number from 0 to 10');
+  }
+  const lead = r.lead ?? d.lead;
+  if (typeof lead !== 'string') throw new Error('"lead" must be "auto", "best", "judge" or an agent id');
+  if (!['auto', 'best', 'judge'].includes(lead) && checked.length > 0 && !checked.some((a) => a.id === lead)) {
+    throw new Error(`"lead" names "${lead}", which is not one of the agents`);
+  }
+
+  const routing: Record<Job, Tier> = { ...d.routing };
+  if (r.routing !== undefined) {
+    if (!isObject(r.routing)) throw new Error('"routing" must be an object');
+    for (const [k, v] of Object.entries(r.routing)) {
+      if (!JOBS.includes(k as Job)) throw new Error(`"routing" has no step "${k}" (steps: ${JOBS.join(', ')})`);
+      if (!TIERS.includes(v as Tier)) throw new Error(`"routing.${k}" must be strong, balanced or cheap`);
+      routing[k as Job] = v as Tier;
+    }
+  }
+  const writeup = r.writeup ?? d.writeup;
+  if (typeof writeup !== 'boolean') throw new Error('"writeup" must be true or false');
+  const branch = r.branch ?? d.branch;
+  if (typeof branch !== 'boolean') throw new Error('"branch" must be true or false');
+  const apply = r.apply ?? d.apply;
+  if (apply !== 'auto' && apply !== 'approve' && apply !== 'manual') throw new Error('"apply" must be auto, approve or manual');
+
+  const section = <T extends object>(key: string, def: T): T => {
+    const v = r[key];
+    if (v === undefined) return { ...def };
+    if (!isObject(v)) throw new Error(`"${key}" must be an object`);
+    const clean = Object.fromEntries(Object.entries(v).filter(([, x]) => x !== '' && x !== null));
+    return { ...def, ...clean } as T;
+  };
+  const test = section('test', d.test);
+  test.command = typeof test.command === 'string' ? test.command.trim() : '';
+  const sandbox = section('sandbox', d.sandbox);
+  if (!Array.isArray(sandbox.link)) throw new Error('"sandbox.link" must be a list of paths');
+  const limits = section('limits', d.limits);
+  for (const [name, v] of [
+    ['test.timeoutSec', test.timeoutSec],
+    ['sandbox.setupTimeoutSec', sandbox.setupTimeoutSec],
+    ['limits.agentTimeoutSec', limits.agentTimeoutSec],
+    ['limits.diffChars', limits.diffChars],
+  ] as const) {
+    if (typeof v !== 'number' || !(v > 0)) throw new Error(`"${name}" must be a positive number`);
+  }
+  if (typeof limits.retries !== 'number' || limits.retries < 0) throw new Error('"limits.retries" must be 0 or more');
+
+  return { agents: checked, judge, ask, mode, maxRounds, lead, routing, writeup, branch, apply, test, sandbox, limits };
+}
+
+/** Read `<workspace>/.arena.json`; a missing file means defaults. */
+export function loadConfig(workspace: string, file?: string): ArenaConfig {
+  const p = file ?? path.join(workspace, CONFIG_FILE);
+  if (!fs.existsSync(p)) {
+    if (file) throw new Error(`Config file not found: ${file}`);
+    return resolveConfig(undefined);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (e) {
+    throw new Error(`${p} is not valid JSON: ${(e as Error).message}`);
+  }
+  return resolveConfig(raw);
+}
+
+export function agentLabel(a: AgentConfig): string {
+  return a.label || a.id;
+}

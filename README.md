@@ -1,0 +1,340 @@
+# Agent Arena
+
+Give several coding agents the same prompt. Each works in its own private copy of the project, the
+harness scores every result case by case, the agents review each other, one of them writes a common
+solution, the others vote on it, and a judge names the winner. You look at the scoreboard and the
+diffs and decide what is applied to your workspace.
+
+It is a VS Code extension with a headless engine underneath (also usable as a CLI).
+
+## Who can take part
+
+The extension finds the agent tools on your machine: command-line agents on `PATH`, and the ones
+that installed VS Code extensions carry with them (the Claude Code and Codex extensions both ship
+their CLI).
+
+| Tool | Found as | Models offered | Status |
+|---|---|---|---|
+| Claude Code | `claude`, or the `anthropic.claude-code` extension | default, Fable, Opus, Sonnet, Haiku; effort low to max | tested |
+| Codex | `codex`, or the `openai.chatgpt` extension | your account's model list (`codex debug models`); effort per model | tested |
+| Gemini CLI, Cursor Agent, OpenCode, GitHub Copilot CLI, Aider | `gemini`, `cursor-agent`, `opencode`, `copilot`, `aider` | default, or any model id you type | set up from each tool's documentation, not yet run against the real tool |
+| Anything else with a command line | described in `.arena.json` | as you configure it | yours to test |
+
+A team can be any mix: three different tools, or the same tool three times with different models or
+effort levels. Any of them can be the judge. Extensions that have no command line (Copilot Chat,
+Cline, Roo Code, Continue, ...) are listed as found but cannot take part: nothing outside such an
+extension can hand it a task.
+
+## A run, step by step
+
+| Step | What happens |
+|---|---|
+| Copy | Every agent (and the judge) gets a private copy of the project outside the workspace. In a git project the copy is built on your history, so it stores nothing twice. |
+| Questions | The judge reads the task and decides whether you must be asked anything first. The run waits for your answer; the answers go to every agent. |
+| Propose | All agents work at the same time, without seeing each other. |
+| Test | The test command runs in every copy. Results are recorded per case. |
+| Review | Each agent reads the others' diffs, reports and the scoreboard, says what the common solution should keep, and may raise a question only you can decide. |
+| Questions | The judge answers the agents' questions where the evidence settles them, and puts only the rest to you. |
+| Plan | The judge decides whether a common solution is worth writing at all, and who writes it: one of the agents, or the judge itself. Tell it in the prompt or in a message if you want it a certain way ("merge using Claude", "judge, merge it yourself", "do not merge"). |
+| Common solution | The chosen writer edits the candidates into one solution that takes the best of each. Without a judge: always, by the author of the leading candidate. |
+| Vote | The other agents approve it or name exact changes they require. Tests run again. Repeats up to the number of rounds you set. |
+| Judge | The judge reads everything and names the winner. Without a judge, agreement or the scoreboard decides. |
+| Write-up | Solve mode: the cheapest model writes a commit message and pull-request text for the winner. |
+| Branch | Solve mode, git projects: the winner is put on a new branch `arena/...` by itself, as one commit in your name. Your files and your current branch are not touched; nothing is pushed or opened. |
+
+Two modes: **Solve** (agents change code; candidates are patches, scored by your test command) and
+**Discuss** (agents answer a question; no files change).
+
+Your files do not change until a result is applied: when you press **Apply to my project** (it asks
+first), or by itself if you set that. Applying commits nothing.
+
+### When a result is picked: Approve, Auto or Manual
+
+**Settings → When a result is picked** says what happens at the end of a run that changes code.
+
+| Setting | What happens |
+|---|---|
+| **Approve** (default) | The judge picks a result. It goes into your project when you press **Apply to my project**, in the panel or on the notification. |
+| **Auto** | The judge's pick is applied to your project as soon as the run ends. If it does not fit any more, it is left for you to apply. |
+| **Manual** | Nobody picks. The run ends with every result listed, and **Use this one** makes one the result of the run, puts it on its branch and applies it (you are asked first). |
+
+An applied result has an **Undo** button that takes its changes out of your project again. Only one
+result of a run can be in the project at a time. Applying never commits anything. In a config file
+the setting is `"apply": "approve" | "auto" | "manual"`.
+
+### Copies and the result branch
+
+In a git project a copy has its own small repository built on your history: it borrows your
+repository's stored objects and starts from the commit you are on, with whatever you have not
+committed on top. It has no remote, and it is not a worktree or a branch of your project, so an
+agent cannot push or move anything of yours from it. A plain copy with its own history is used for
+a folder that is not a git repository, a folder inside a larger repository, and repositories with
+submodules or a sparse or partial checkout.
+
+While the agents work your repository is only read. When the run ends, the winner is saved on a new
+branch named after its commit message (`arena/fix-median-for-even-lists`; a number is added when the
+name is taken). It is one commit, in your name, on the commit you were on when the run began, with
+the write-up's commit message. Nothing is checked out, so your files and your current branch stay as
+they are; switch to the branch, or apply the result to your files, when you want it.
+
+When the result changes a file you had edited and not committed, the branch gets two commits: first
+"Work in progress when the agents started" with everything that was uncommitted then, and the
+result on top. The panel says so. Git will then ask you to commit or stash those files before you
+switch.
+
+The branch is not made for the three kinds of project above, in Discuss mode, or when you turn it
+off (**Settings → Save the result on a new branch**, `"branch": false`, `--no-branch`).
+
+## Use it in VS Code
+
+1. Open a folder. Click the Agent Arena button at the top right of the editor, the icon in the
+   activity bar, or run **Agent Arena: New Run**.
+2. Write what you want done, or ask a question. The agents that will work on it are the chips
+   under the box: click one to change its model, **+ Agent** to add one, the **Judge** chip to
+   change or drop the judge.
+3. Press **Start** (Enter; Shift+Enter for a new line). If the judge has questions, a card appears
+   and the status bar says the run needs your answer.
+4. When the run ends, the result is at the top in plain words: read it, press **See the changes**,
+   then **Apply to my project**. A question gets its answer there instead.
+
+**Settings** under the box holds the rest: whether the agents may change code, a command that
+checks every result, whether they may ask you questions, what they may use, and under **Advanced**
+how results are combined and how strong a model each step gets.
+
+### Attaching files
+
+**📎 Attach** in the box adds to the task: files (code, documents, images), a folder, the file open
+in the editor, or the text selected in it. You can also paste a picture into the box, or hold Shift
+and drop files on it. What is attached shows as chips above the team; × removes one.
+
+Every agent finds the attachments in its own copy, and the task names them. A file of the project
+is named by its path. Anything else (a file from outside the project, an ignored file, a pasted
+picture) is copied into `.arena/attachments/` of each copy, which is never part of an agent's
+changes. Something over 200 MB is not copied; the agents read it where it is.
+
+### Models
+
+Click an agent's chip to pick its tool, its model, and how hard it thinks.
+
+- **Auto** (the default for Claude Code and Codex): the seat changes model with the step. Each step
+  asks for a strength and the seat answers with its own model of that strength.
+
+  | Step | Strength |
+  |---|---|
+  | Researching and solving, writing the common solution, judging | strong |
+  | Deciding what to ask you, reviewing, deciding on the merge, voting | balanced |
+  | Commit message and PR text | cheap |
+
+  | Tool | strong | balanced | cheap |
+  |---|---|---|---|
+  | Claude Code | Fable, high effort | Sonnet, medium effort | Haiku, low effort |
+  | Codex | its model at high effort | at medium effort | at low effort |
+
+  Codex changes effort and not model because its catalog does not say which of several models is the
+  stronger or the cheaper. **Settings → Advanced** changes which strength a step gets. **Models and cost**
+  under a run's details shows which model did which steps, with turns, tokens and cost.
+- **A named model** (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, the Codex models of your account):
+  the seat keeps it for the whole run, with the thinking effort you pick. Claude Code takes a family
+  name and runs that family's newest model.
+- **Default**: no model is passed, so the tool uses whatever it is set to on this machine. Where
+  that setting is known not to work for your account (a Codex default that a ChatGPT login cannot
+  use), the choice is greyed out and a working model is used.
+- **Another model**: type the exact name of one that is not in the list.
+
+If the account refuses a model in the middle of a run, the agent switches to a model of the same
+tool that works, says so, and the step goes on. A refused model never fails an agent on its own.
+
+A seat on Auto starts a new session when the model changes, so a step never depends on what another
+model remembered: every step is given everything it needs.
+
+### Watching a run
+
+- One sentence at the top says what is happening now, with the steps done so far.
+- **Agents** has one row per agent: what it is doing, the last thing it thought or did, and what it
+  has produced. Click a row to see everything it thought, did and said. **Side by side** puts every
+  agent in its own column; **Timeline** shows everything from every agent in the order it happened.
+- **Details** holds the rest, folded: the scores, each result, the reviews and votes, and the models
+  used with their cost.
+- Thinking appears as soon as the tool reports it. Claude gives a summary of its thinking; Codex
+  gives a short summary line per reasoning step. Long thinking is cut to a few lines; click it for
+  the rest. A custom agent shows thinking only if its command prints it as ordinary output.
+
+### Saying something while they work
+
+The box at the bottom of a run sends a message to every agent or to one of them. An agent that is in
+the middle of a step gets the message when that step ends, in the same session, and redoes the step
+with it; an agent that is waiting gets it with its next step. Every later step, and the judge, carry
+it too. **Reviews and discussion** lists what you said and who has been given it.
+
+After the run the same box takes a follow-up, and the conversation stays on screen: what you asked
+before and what came of it are above, and a click on an earlier result opens it. The follow-up goes
+to the same team with the same settings, and it is told everything asked, said and decided so far.
+
+With a judge, the judge reads the follow-up first, alone, and decides how much work it needs:
+
+| The follow-up is | What happens |
+|---|---|
+| A question ("where is my PDF?", "why this way?") | The judge answers it itself. No other agent runs and no other copy is made. |
+| A small or clear change | The judge gives it to one agent, usually the author of the result. The others sit it out. |
+| A new piece of work | Everyone works on it, as in a first run. |
+
+Without a judge every agent works on it. **Change agents first** under the box takes the follow-up
+to the start screen instead, where you can pick another team or other settings.
+
+The 📎 in that box attaches to the message, the same ways as on the start screen (files, a folder,
+the open file, the selected text, a pasted picture, files dropped with Shift held). The files are put
+in every copy before any agent is told about the message, and the message names them. A follow-up
+keeps everything the earlier run was given, on its task and on its messages, and takes what you add
+now; the start screen says how many came from before.
+
+Every run is kept: the prompt, your answers and messages, each agent's whole transcript, every
+candidate, review, vote and the verdict. **Recent** on the start screen and the Runs list in the
+side bar reopen any of them.
+
+## What the agents may use
+
+| Setting | Claude Code | Codex |
+|---|---|---|
+| Everything they normally have (default) | Auto permission mode: all tools, your MCP servers, skills, subagents and web, each action checked by Claude Code's own safety classifier | Its own sandbox with writes limited to its copy, network on, your MCP servers |
+| Files and shell in their copy only | Edits auto-accepted in the copy, shell allowed, no MCP tools | Same sandbox, network off |
+
+In review, vote and judge turns the agents may not edit files, and anything they change anyway is
+discarded. Every prompt tells them not to reach other people or shared systems (messages, tickets,
+pull requests, deployments, flags, production data). That is an instruction, not a wall: with full
+tools an agent has the same connectors you have.
+
+## Configuration: `.arena.json` in the project root
+
+Optional. Without it, the team is whatever the panel shows. **Agent Arena: Create or Open Config**
+writes a sample.
+
+```json
+{
+  "ask": "always",
+  "mode": "solve",
+  "maxRounds": 2,
+  "lead": "auto",
+  "writeup": true,
+  "branch": true,
+  "apply": "approve",
+  "routing": { "review": "cheap" },
+  "test": { "command": "pytest --junitxml=report.xml", "junit": "report.xml", "timeoutSec": 1800 },
+  "sandbox": { "base": "working", "link": ["node_modules", ".venv"], "setup": "" },
+  "limits": { "agentTimeoutSec": 3600, "retries": 1, "diffChars": 40000 },
+  "agents": [
+    { "id": "mine", "type": "custom", "label": "My agent", "command": "my-agent",
+      "args": ["--prompt-file", "{promptFile}"], "promptVia": "file" }
+  ]
+}
+```
+
+Agents written here appear in the panel's **Add agent** list next to the detected tools.
+
+| Agent key | Meaning |
+|---|---|
+| `type` | `claude`, `codex` or `custom` (any command). |
+| `model`, `effort` | Passed to the CLI. Empty: its own default. `"model": "auto"` changes model with the step. |
+| `tiers` | For `auto`: the seat's own `strong`, `balanced` and `cheap` models, each `{ "model": ..., "effort": ... }`. Claude Code and Codex have built-in ones; a `custom` agent on `auto` must give them, and takes them as `{model}` and `{effort}` in `args`. |
+| `access` | `full` (default) or `restricted`, as in the table above. |
+| `command` | The executable. Required for `custom`. |
+| `args` | `claude`/`codex`: extra arguments, appended. `custom`: the whole argument list. |
+| `env` | Extra environment variables. `null` removes one, e.g. `{"ANTHROPIC_API_KEY": null}`. |
+| `promptVia` | `custom` only: `stdin` (default), `arg` (`{prompt}`), or `file` (`{promptFile}`). |
+
+A custom agent runs with its copy of the project as working directory and prints its answer on
+stdout. `{prompt}`, `{promptFile}`, `{cwd}` and `{workspace}` are replaced in `args`. The prompt file
+is written inside the copy (`.arena/`), so tools that only read under their working directory can
+open it. It needs no memory between turns: every prompt is complete on its own.
+
+`ask` is `never`, `start` or `always`. `judge` takes the agent keys, or `null` for no judge. `lead`
+says who writes the common solution: `auto` (the judge decides whether one is written and by whom),
+`best` (always, by the author of the leading candidate), `judge` (always, by the judge), or an agent
+id. `routing` changes the strength a step asks of seats on `auto`: the steps are `ask`, `propose`,
+`review`, `plan`, `merge`, `vote`, `judge` and `writeup`; the strengths `strong`, `balanced` and
+`cheap`. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+branch the result is saved on.
+
+### Tests
+
+The test command runs in each candidate's copy with `ARENA_WORKSPACE`, `ARENA_SANDBOX`,
+`ARENA_CANDIDATE` and `ARENA_RUN_DIR` set. Cases are read from the first of these that exists:
+
+1. `test.report`: a JSON file the command writes.
+2. `test.junit`: a JUnit XML file or folder (pytest `--junitxml`, jest-junit, go-junit-report, ...).
+3. A JSON object with a `cases` key on stdout.
+4. The exit code, as a single case.
+
+```json
+{"cases": [{"id": "clip-1", "pass": true, "score": 0.91, "detail": "..."}]}
+{"cases": {"clip-1": true, "clip-2": 0.4, "clip-3": {"pass": false, "detail": "..."}}}
+```
+
+A case that only reports a number passes at or above `test.passScore` (default 0.5). Tests run one
+candidate at a time unless `test.parallel` is true.
+
+### Copies of the project
+
+| Key | Meaning |
+|---|---|
+| `sandbox.base` | `working` (default): tracked and untracked files as they are now, minus ignored files. `head` or any git ref: that commit. |
+| `sandbox.link` | Paths symlinked into each copy instead of copied: dependencies, caches, data. Ignored files are not copied, so list here what the tests need. |
+| `sandbox.setup` | A shell command run once in every new copy (install, build). |
+| `sandbox.root` | Where copies go. Default: `<system temp>/agent-arena/<run id>/`. Must be outside the workspace. |
+
+## CLI
+
+```
+npm run build
+node out/cli.js detect
+node out/cli.js run "Fix the flaky date parsing" --test "npm test" \
+    --agents claude:opus:high,claude:sonnet,codex:gpt-5.6-luna --judge claude:fable
+node out/cli.js run "Why is startup slow?" --mode discuss --no-judge
+node out/cli.js clean
+```
+
+Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `--apply`, `--quiet`,
+`--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--no-writeup`, `--no-branch` and
+`--attach file.png,notes/` (files and folders for the agents to read). A seat written
+`claude:auto` (the default) changes model with the step; `claude:opus:high` keeps one.
+In a terminal the judge's questions are asked on the command line, and a line you type while the
+agents work is sent to them (`@agent-id text` for one agent). Run records go to
+`~/.agent-arena/runs/<run id>/`: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt
+and reply in `turns/`.
+
+## What to know before relying on it
+
+- **Cost.** A run is roughly 3 turns per agent, plus one per extra round, plus 2 to 4 judge turns.
+  Each turn is a full agent session.
+- **Overfitting.** Agents see the test cases they are scored on. Keep a second set they never see
+  for the final check.
+- **Codex records every folder it runs in** as trusted in `~/.codex/config.toml`. Deleting a run or
+  its sandboxes removes exactly those entries again.
+- **An exported `ANTHROPIC_API_KEY` overrides the claude.ai login.** If the key is refused, the
+  Claude adapter retries with the login and says so in the agent's lane.
+- **A message sent mid-run costs a turn** for every agent that was working when you sent it, because
+  each redoes its step with it.
+- **A run does not survive a window reload.** It is marked interrupted; its finished candidates and
+  transcripts stay readable.
+
+## Not built yet
+
+- **Opening the pull request.** The run puts the result on a branch and writes the PR text; pushing
+  the branch and opening the PR stay with you.
+- **A branch per agent.** Only the winner gets a branch; the other results stay as patches in the run.
+- **Choosing across tools by price** (say, one tool for research and another for the write-up).
+  Auto picks within each seat's own tool.
+- **Extensions without a command line** (Copilot Chat, Cline, ...). They would need an agent loop
+  written on VS Code's language-model API.
+- **Interrupting an agent mid-step.** A message waits for the step in progress to end; it does not
+  cut it short.
+- **Windows** is untested.
+
+## Develop
+
+```
+npm install
+npm test          # engine tests with scripted agents (no model calls)
+npm run package   # builds agent-arena-<version>.vsix
+```
+
+`src/engine/` has no dependency on VS Code. `src/extension.ts` is the panel host, `media/` the panel.

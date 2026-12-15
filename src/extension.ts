@@ -1,0 +1,938 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import {
+  Arena, CONFIG_FILE, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, killAll, loadConfig,
+  branchSlug, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
+  type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
+  JOBS, JOB_LABEL, TIERS, type Job, type Tier,
+  type Attachment,
+} from './engine';
+
+const FILE_SCHEME = 'arena-file';
+
+interface StartMessage {
+  type: 'start';
+  prompt: string;
+  agents: RosterEntry[];
+  judge: RosterEntry | null;
+  mode: 'solve' | 'discuss';
+  rounds: number;
+  test: string;
+  ask: 'never' | 'start' | 'always';
+  access: 'full' | 'restricted';
+  /** For seats on auto: the strength of model per kind of step. */
+  routing?: Partial<Record<Job, Tier>>;
+  writeup?: boolean;
+  branch?: boolean;
+  /** Once a result is picked: ask first, apply by itself, or let the user pick. */
+  apply?: 'auto' | 'approve' | 'manual';
+  /** Who writes the common solution: auto, best, judge or an agent id from the config file. */
+  lead?: string;
+  /** Run id this one follows up on. */
+  followUp?: string;
+  /** Files, folders and text attached to the task. */
+  attachments?: Attachment[];
+}
+
+function clip(text: string, n: number): string {
+  return text.length > n ? text.slice(0, n) + ' …' : text;
+}
+
+/** Attachments as the panel sent them, with nothing else let through. */
+function attachmentsOf(raw: unknown): Attachment[] {
+  return (Array.isArray(raw) ? (raw as Attachment[]) : [])
+    .filter((a) => a && typeof a.name === 'string' && (typeof a.path === 'string' || typeof a.text === 'string'))
+    .map((a) => ({ name: a.name, path: a.path, text: a.text, from: a.from }));
+}
+
+/** What a run was given, on its task and on the messages sent during it, for the run that follows up on it. */
+function carried(run: RunState): Attachment[] {
+  const all = [...(run.attachments ?? []), ...(run.notes ?? []).flatMap((n) => n.attached ?? [])];
+  return all.filter((a) => a.path || a.text !== undefined).map((a) => ({ name: a.name, path: a.path, text: a.text, from: a.from }));
+}
+
+/**
+ * What came before in the conversation, for the agents of a follow-up run: every earlier message
+ * of the user and what became of it, oldest first. `chain` ends with the run being followed up.
+ */
+function earlier(chain: RunState[]): string {
+  const lines = ['# Earlier in this conversation', ''];
+  chain.forEach((run, i) => {
+    const last = i === chain.length - 1;
+    const v = run.verdict;
+    const winner = v && run.candidates.find((c) => c.id === v.winner);
+    lines.push(chain.length > 1 ? `## ${i + 1}. The user asked` : 'The user first asked:', '', clip(run.prompt.trim(), last ? 4000 : 1500), '');
+    for (const c of run.clarifications) lines.push(`- ${c.question} ${c.by === 'user' ? 'The user' : 'The judge'}: ${c.answer}`);
+    for (const n of run.notes ?? []) lines.push(`- The user said during that run: ${n.text}`);
+    if (run.reply) {
+      lines.push('The judge answered it directly:', '', clip(run.reply.text.trim(), last ? 4000 : 1200), '');
+      return;
+    }
+    if (!v || !winner) {
+      lines.push(`That ended as "${run.status}" without a result.`, '');
+      return;
+    }
+    lines.push(`Outcome: candidate "${winner.id}" was chosen (${v.decidedBy}). ${clip(v.reasons, last ? 1500 : 500)}`, '');
+    if (winner.patchFile && winner.changedFiles.length) {
+      lines.push(
+        run.applied === winner.id
+          ? `Its changes (${winner.changedFiles.slice(0, 12).join(', ')}) were applied to the project, so your copy already contains them.`
+          : `Its changes (${winner.changedFiles.slice(0, 12).join(', ')}) were NOT applied to the project, so your copy does not contain them. The patch is at ${winner.patchFile}.${run.branch ? ` They are also on the project's branch ${run.branch.name} (commit ${run.branch.commit}).` : ''}`,
+        '',
+      );
+    }
+    lines.push('Its report:', '', clip(winner.summary.trim(), last ? 6000 : 1200), '');
+  });
+  return lines.join('\n').trimEnd();
+}
+
+/** One earlier exchange of a conversation, as the panel shows it above the run on screen. */
+function exchange(run: RunState): { id: string; prompt: string; attached: string[]; kind: 'reply' | 'result' | 'none'; by: string; text: string; facts: string } {
+  const label = (id: string): string => run.agents.find((a) => a.id === id)?.label ?? id;
+  const base = { id: run.id, prompt: clip(run.prompt.trim(), 1200), attached: [...(run.attachments ?? []), ...(run.notes ?? []).flatMap((n) => n.attached ?? [])].map((a) => a.name) };
+  if (run.reply) return { ...base, kind: 'reply', by: label(run.reply.by), text: clip(run.reply.text.trim(), 3000), facts: '' };
+  const v = run.verdict;
+  const winner = v && run.candidates.find((c) => c.id === v.winner);
+  if (!v || !winner) return { ...base, kind: 'none', by: '', text: run.status === 'stopped' ? 'Stopped before there was a result.' : run.error || 'Ended without a result.', facts: '' };
+  const n = winner.changedFiles.length;
+  const facts = [
+    n ? `${n} file${n === 1 ? '' : 's'} changed` : '',
+    n ? (run.applied === winner.id ? 'applied to your project' : 'not applied') : '',
+    run.branch ? `on branch ${run.branch.name}` : '',
+  ].filter(Boolean).join(' · ');
+  return { ...base, kind: 'result', by: winner.kind === 'merged' ? 'Combined result' : label(winner.author), text: clip((n ? v.reasons : winner.summary || v.reasons).trim(), 1500), facts };
+}
+
+const ROSTER_KEY = 'agentArena.roster';
+
+type FromView =
+  | { type: 'ready' }
+  | StartMessage
+  | { type: 'stop' }
+  | { type: 'newRun' }
+  | { type: 'openConfig' }
+  | { type: 'rescan' }
+  | { type: 'openRun' | 'deleteRun' | 'followUp'; id: string }
+  | { type: 'continue'; id: string; text: string; attachments?: Attachment[] }
+  | { type: 'answer'; answers: Record<string, string> | null }
+  | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
+  | { type: 'copy'; text: string; what?: string }
+  | { type: 'attach'; what: 'files' | 'folder' | 'active' | 'selection' }
+  | { type: 'attachUris'; uris: string[] }
+  | { type: 'attachData'; name: string; data: string }
+  | { type: 'diff' | 'patch' | 'testLog' | 'openCopy' | 'apply' | 'choose' | 'undo'; candidateId: string };
+
+/** Shows a file as it was in a sandbox's base or in a candidate's commit. */
+class SnapshotFiles implements vscode.TextDocumentContentProvider {
+  provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+    const q = JSON.parse(uri.query) as { sandbox: string; ref?: string };
+    return fileAt(q.sandbox, uri.path.replace(/^\//, ''), q.ref);
+  }
+}
+
+function snapshotUri(sandbox: string, file: string, ref: string | undefined, tag: string): vscode.Uri {
+  return vscode.Uri.from({ scheme: FILE_SCHEME, path: '/' + file, query: JSON.stringify({ sandbox, ref, tag }) });
+}
+
+class RunsTree implements vscode.TreeDataProvider<RunState> {
+  private readonly changed = new vscode.EventEmitter<void>();
+  readonly onDidChangeTreeData = this.changed.event;
+  constructor(private readonly list: () => RunState[]) {}
+  refresh(): void {
+    this.changed.fire();
+  }
+  getChildren(): RunState[] {
+    return this.list();
+  }
+  getTreeItem(run: RunState): vscode.TreeItem {
+    const item = new vscode.TreeItem(run.prompt.replace(/\s+/g, ' ').slice(0, 80));
+    const when = new Date(run.startedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+    item.description = `${run.status}${run.verdict ? ' · ' + run.verdict.winner : ''} · ${when}`;
+    item.tooltip = run.prompt;
+    item.contextValue = 'run';
+    const icon = { running: 'sync~spin', done: 'pass', failed: 'error', stopped: 'circle-slash' }[run.status];
+    item.iconPath = new vscode.ThemeIcon(icon);
+    item.command = { command: 'agentArena.openRun', title: 'Open Run', arguments: [run.id] };
+    return item;
+  }
+}
+
+class Controller {
+  private panel: vscode.WebviewPanel | undefined;
+  private arena: Arena | undefined;
+  /** The run on screen: the live one, or one loaded from disk. */
+  private shown: RunState | undefined;
+  private pendingStreams: { agentId: string; item: StreamItem }[] = [];
+  private pendingState: RunState | undefined;
+  private flushTimer: NodeJS.Timeout | undefined;
+  readonly tree = new RunsTree(() => this.listRuns());
+  private readonly status: vscode.StatusBarItem;
+  private detection: Promise<Detection> | undefined;
+  /** The run the next prompt follows up on. */
+  private followUp: RunState | undefined;
+  private notifiedQuestion = 0;
+  /** The text editor last in use: once the panel has the focus, VS Code reports no active editor. */
+  private lastEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
+
+  constructor(private readonly context: vscode.ExtensionContext) {
+    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((e) => {
+      if (e && e.document.uri.scheme === 'file') this.lastEditor = e;
+    }));
+    this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
+    this.status.command = 'agentArena.open';
+    this.setStatus();
+    this.status.show();
+    context.subscriptions.push(this.status);
+  }
+
+  // ------------------------------------------------------------------ storage
+
+  private runsRoot(): string {
+    const root = path.join((this.context.storageUri ?? this.context.globalStorageUri).fsPath, 'runs');
+    fs.mkdirSync(root, { recursive: true });
+    return root;
+  }
+
+  private workspace(): string | undefined {
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  }
+
+  private listRuns(): RunState[] {
+    const root = this.runsRoot();
+    const runs: RunState[] = [];
+    for (const name of fs.readdirSync(root)) {
+      const state = this.load(path.join(root, name));
+      if (state) runs.push(state);
+    }
+    return runs.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  /** A stored run. One still marked running that this window does not own was cut off by a reload or a crash. */
+  private load(runDir: string): RunState | undefined {
+    if (this.arena && this.arena.state.runDir === runDir) return this.arena.state;
+    const state = readState(runDir);
+    if (!state) return undefined;
+    if (state.status === 'running') {
+      state.status = 'stopped';
+      state.error = 'Interrupted: the window was closed or reloaded while this run was going.';
+      state.endedAt ??= state.phases.at(-1)?.endedAt ?? state.startedAt;
+      for (const a of state.agents) if (a.status === 'working') a.status = 'idle';
+      for (const p of state.phases) if (p.status === 'running') p.status = 'failed';
+      fs.writeFileSync(path.join(runDir, 'state.json'), JSON.stringify(state, null, 1));
+    }
+    return state;
+  }
+
+  private config(): { config?: ArenaConfig; error?: string } {
+    const ws = this.workspace();
+    if (!ws) return { error: 'Open a folder first: the agents work on copies of it.' };
+    try {
+      return { config: loadConfig(ws) };
+    } catch (e) {
+      return { error: (e as Error).message };
+    }
+  }
+
+  // --------------------------------------------------------------------- view
+
+  private setStatus(): void {
+    const state = this.arena?.state;
+    const running = state?.status === 'running';
+    const waiting = running && state?.pending !== undefined;
+    this.status.text = waiting ? '$(question) Arena: needs your answer' : running ? '$(sync~spin) Arena: running' : '$(organization) Arena';
+    this.status.tooltip = waiting ? 'Agent Arena: the judge has a question for you' : running ? 'Agent Arena: a run is in progress' : 'Open Agent Arena';
+    this.status.backgroundColor = waiting ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+  }
+
+  /** Agent tools on this machine: on PATH, or carried by an installed VS Code extension. Found once, then kept. */
+  private detected(fresh = false): Promise<Detection> {
+    if (fresh || !this.detection) {
+      const installed = vscode.extensions.all.map((e) => ({ id: e.id.toLowerCase(), dir: e.extensionPath }));
+      this.detection = detect(installed).catch(() => ({ providers: [], unsupported: [] }));
+    }
+    return this.detection;
+  }
+
+  /** Detected tools, plus every agent written out in .arena.json as a provider of its own. */
+  private providers(d: Detection, config: ArenaConfig | undefined): { providers: Provider[]; configured: Map<string, AgentConfig> } {
+    const configured = new Map<string, AgentConfig>();
+    const providers = [...d.providers];
+    for (const a of [...(config?.agents ?? []), ...(config?.judge ? [config.judge] : [])]) {
+      const id = `config:${a.id}`;
+      configured.set(id, a);
+      // An agent written in the config file runs a tool found here: it offers that tool's models and
+      // efforts, so a model can still be chosen per run.
+      const like = a.type === 'custom' ? undefined : d.providers.find((p) => p.type === a.type);
+      const own = a.model && a.model !== 'auto' ? a.model : '';
+      const models = like ? [...like.models] : [{ id: own, label: own || 'Default' }];
+      if (own && !models.some((m) => m.id === own)) models.push({ id: own, label: own });
+      providers.push({
+        id, label: agentLabel(a), type: a.type, command: a.command ?? like?.command ?? a.type, version: like?.version ?? '', source: CONFIG_FILE,
+        models, defaultModel: a.model === 'auto' ? 'auto' : own || like?.defaultModel || '', efforts: like?.efforts ?? [], verified: a.type !== 'custom',
+        tiers: a.tiers ?? like?.tiers, note: like?.note,
+      });
+    }
+    return { providers, configured };
+  }
+
+  open(): void {
+    if (this.panel) {
+      this.panel.reveal();
+      return;
+    }
+    const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
+    this.panel = vscode.window.createWebviewPanel('agentArena', 'Agent Arena', vscode.ViewColumn.Active, {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [media],
+    });
+    this.panel.iconPath = vscode.Uri.joinPath(media, 'icon.svg');
+    const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
+    const src = (f: string): string => this.panel!.webview.asWebviewUri(vscode.Uri.joinPath(media, f)).toString();
+    const csp = `default-src 'none'; style-src ${this.panel.webview.cspSource}; script-src 'nonce-${nonce}'; font-src ${this.panel.webview.cspSource};`;
+    this.panel.webview.html = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${src('style.css')}">
+<title>Agent Arena</title></head>
+<body><div id="app"></div><script nonce="${nonce}" src="${src('main.js')}"></script></body></html>`;
+    this.panel.webview.onDidReceiveMessage((m: FromView) => {
+      this.receive(m).catch((e: Error) => this.notice('error', e.message));
+    });
+    this.panel.onDidDispose(() => {
+      this.panel = undefined;
+    });
+  }
+
+  private post(message: unknown): void {
+    void this.panel?.webview.postMessage(message);
+  }
+
+  private notice(level: 'info' | 'error', text: string): void {
+    this.post({ type: 'notice', level, text });
+    if (level === 'error') void vscode.window.showErrorMessage(`Agent Arena: ${text}`);
+  }
+
+  private sendInit(): void {
+    void this.sendInitAsync();
+  }
+
+  private async sendInitAsync(): Promise<void> {
+    const { config, error } = this.config();
+    const transcripts: Record<string, StreamItem[]> = {};
+    if (this.shown) for (const a of this.shown.agents) transcripts[a.id] = readTranscript(this.shown.runDir, a.id);
+    const d = await this.detected();
+    const { providers } = this.providers(d, config);
+    // Who took part last time in this workspace; else the config's agents; else one per tool found.
+    const stored = this.context.workspaceState.get<{ agents: RosterEntry[]; judge: RosterEntry | null }>(ROSTER_KEY);
+    const known = (e: RosterEntry | null): boolean => e !== null && providers.some((p) => p.id === e.provider);
+    let roster = stored && stored.agents.every(known) && (stored.judge === null || known(stored.judge)) && stored.agents.length ? stored : undefined;
+    if (!roster && config?.agents.length) {
+      roster = {
+        agents: config.agents.filter((a) => a.enabled !== false).map((a) => ({ provider: `config:${a.id}`, model: providers.find((p) => p.id === `config:${a.id}`)?.defaultModel ?? '', effort: a.effort ?? '' })),
+        judge: config.judge ? { provider: `config:${config.judge.id}`, model: providers.find((p) => p.id === `config:${config.judge!.id}`)?.defaultModel ?? '', effort: config.judge.effort ?? '' } : config.judge === null ? null : autoRoster(d).judge,
+      };
+    }
+    roster ??= autoRoster(d);
+    this.post({
+      type: 'init',
+      workspace: this.workspace() ?? '',
+      configError: error,
+      providers,
+      unsupported: d.unsupported,
+      roster,
+      history: this.listRuns().slice(0, 40).map((r) => ({
+        id: r.id, prompt: r.prompt.replace(/\s+/g, ' ').slice(0, 200), status: r.status, mode: r.mode, startedAt: r.startedAt,
+        winner: r.verdict?.winner ?? '', agents: r.agents.filter((a) => a.role === 'contestant').map((a) => a.label), parent: r.parent ?? '',
+      })),
+      followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
+      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, lead: config.lead },
+      jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
+      state: this.shown ?? null,
+      // The earlier exchanges of the conversation the run on screen belongs to.
+      thread: this.shown?.parent ? this.chain(this.shown).slice(0, -1).map(exchange) : [],
+      transcripts,
+      live: this.arena?.state.status === 'running' && this.shown === this.arena.state,
+      busy: this.arena?.state.status === 'running',
+    });
+  }
+
+  /** Stream items arrive in bursts; the view gets them in batches. */
+  private queue(e: ArenaEvent): void {
+    if (e.type === 'stream') this.pendingStreams.push({ agentId: e.agentId, item: e.item });
+    else this.pendingState = e.state;
+
+    this.flushTimer ??= setTimeout(() => this.flush(), 120);
+  }
+
+  /** Things to do on a run's events whether or not its page is open. */
+  private watch(e: ArenaEvent): void {
+    if (e.type !== 'state') return;
+    this.setStatus();
+    // The run is waiting on the user: say so once, wherever they are looking.
+    if (e.state.pending && e.state.pending.askedAt !== this.notifiedQuestion) {
+      this.notifiedQuestion = e.state.pending.askedAt;
+      const n = e.state.pending.questions.length;
+      void vscode.window.showInformationMessage(`Agent Arena: the judge has ${n === 1 ? 'a question' : n + ' questions'} for you. The run waits for your answer.`, 'Answer').then((pick) => {
+        if (pick) this.openRun(e.state.id);
+      });
+    }
+  }
+
+  private flush(): void {
+    this.flushTimer = undefined;
+    if (this.pendingStreams.length) {
+      this.post({ type: 'streams', items: this.pendingStreams });
+      this.pendingStreams = [];
+    }
+    if (this.pendingState) {
+      this.post({ type: 'state', state: this.pendingState });
+      this.pendingState = undefined;
+    }
+  }
+
+  // ------------------------------------------------------------------ actions
+
+  private async receive(m: FromView): Promise<void> {
+    switch (m.type) {
+      case 'ready':
+        this.sendInit();
+        return;
+      case 'start':
+        await this.start(m);
+        return;
+      case 'stop':
+        this.stop();
+        return;
+      case 'newRun':
+        this.shown = undefined;
+        this.followUp = undefined;
+        this.sendInit();
+        return;
+      case 'openConfig':
+        await this.initConfig();
+        return;
+      case 'openRun':
+        this.openRun(m.id);
+        return;
+      case 'deleteRun': {
+        const run = this.listRuns().find((r) => r.id === m.id);
+        if (run) await this.deleteRun(run);
+        this.sendInit();
+        return;
+      }
+      case 'continue':
+        await this.continueRun(m.id, m.text, m.attachments);
+        return;
+      case 'followUp':
+        this.followUp = this.load(path.join(this.runsRoot(), m.id));
+        this.shown = undefined;
+        this.sendInit();
+        return;
+      case 'rescan':
+        await this.detected(true);
+        this.sendInit();
+        return;
+      case 'answer':
+        if (this.arena && this.shown === this.arena.state) this.arena.answer(m.answers);
+        return;
+      case 'copy':
+        await vscode.env.clipboard.writeText(m.text);
+        this.notice('info', `${m.what ?? 'Text'} copied.`);
+        return;
+      case 'attach':
+      case 'attachUris':
+      case 'attachData':
+        await this.attach(m);
+        return;
+      case 'say':
+        if (!(this.arena && this.shown === this.arena.state && this.arena.say(m.text, m.to, attachmentsOf(m.attachments)))) {
+          this.notice('error', 'This run is over, so the message was not sent. Use Follow up to continue from it.');
+        }
+        return;
+      default:
+        await this.candidateAction(m.type, m.candidateId);
+    }
+  }
+
+  newRun(): void {
+    this.open();
+    if (this.arena?.state.status === 'running') {
+      this.shown = this.arena.state;
+    } else {
+      this.shown = undefined;
+    }
+    this.sendInit();
+  }
+
+  openRun(id: string): void {
+    const state = this.load(path.join(this.runsRoot(), id));
+    if (!state) {
+      void vscode.window.showWarningMessage('Agent Arena: that run is no longer on disk.');
+      this.tree.refresh();
+      return;
+    }
+    this.open();
+    this.shown = state;
+    this.sendInit();
+  }
+
+  /** The user adds something to the task: picked files, the file in the editor, a selection, a pasted image. */
+  private async attach(m: Extract<FromView, { type: 'attach' | 'attachUris' | 'attachData' }>): Promise<void> {
+    const ws = this.workspace();
+    const named = (file: string): Attachment => {
+      const rel = ws ? path.relative(ws, file) : '';
+      return { name: rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.split(path.sep).join('/') : path.basename(file), path: file };
+    };
+    const items: Attachment[] = [];
+    if (m.type === 'attachUris') {
+      for (const u of m.uris) {
+        try {
+          const uri = vscode.Uri.parse(u, true);
+          if (uri.scheme === 'file' && fs.existsSync(uri.fsPath)) items.push(named(uri.fsPath));
+        } catch {
+          /* not a link to a file */
+        }
+      }
+      if (!items.length) this.notice('error', 'Only files and folders on this machine can be attached.');
+    } else if (m.type === 'attachData') {
+      // A pasted or dropped picture has no path: keep it with the runs so the agents can read it.
+      const bytes = Buffer.from(m.data, 'base64');
+      if (!bytes.length || bytes.length > 25 * 1024 * 1024) {
+        this.notice('error', `${m.name} is empty or larger than 25 MB, so it was not attached.`);
+        return;
+      }
+      const dir = path.join(path.dirname(this.runsRoot()), 'attachments');
+      fs.mkdirSync(dir, { recursive: true });
+      const safe = path.basename(m.name).replace(/[^A-Za-z0-9._-]+/g, '-') || 'file';
+      const file = path.join(dir, `${Date.now().toString(36)}-${safe}`);
+      fs.writeFileSync(file, bytes);
+      items.push({ name: m.name, path: file });
+    } else if (m.what === 'files' || m.what === 'folder') {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectMany: true, canSelectFiles: m.what === 'files', canSelectFolders: m.what === 'folder',
+        openLabel: 'Attach', title: m.what === 'files' ? 'Attach files to the task' : 'Attach a folder to the task',
+        defaultUri: ws ? vscode.Uri.file(ws) : undefined,
+      });
+      for (const u of picked ?? []) items.push(named(u.fsPath));
+    } else {
+      const open = (e: vscode.TextEditor | undefined): e is vscode.TextEditor => !!e && !e.document.isClosed && e.document.uri.scheme === 'file';
+      const editor = open(this.lastEditor) ? this.lastEditor : vscode.window.visibleTextEditors.find(open);
+      if (!editor) {
+        this.notice('error', 'No file is open in the editor.');
+        return;
+      }
+      const file = editor.document.uri.fsPath;
+      if (m.what === 'active') {
+        items.push(named(file));
+        if (editor.document.isDirty) this.notice('info', `${path.basename(file)} has unsaved changes. The agents get the saved file.`);
+      } else {
+        const sel = editor.selection;
+        const text = editor.document.getText(sel);
+        if (!text.trim()) {
+          this.notice('error', `Nothing is selected in ${path.basename(file)}.`);
+          return;
+        }
+        const first = sel.start.line + 1;
+        const last = sel.end.character === 0 && sel.end.line > sel.start.line ? sel.end.line : sel.end.line + 1;
+        items.push({
+          name: `${path.basename(file)}:${first}${last > first ? '-' + last : ''}`, text,
+          from: `${named(file).name}, ${last > first ? `lines ${first} to ${last}` : `line ${first}`}`,
+        });
+      }
+    }
+    if (items.length) this.post({ type: 'attached', items });
+  }
+
+  /** The runs of one conversation, oldest first, ending with `run`. */
+  private chain(run: RunState): RunState[] {
+    const out = [run];
+    for (let at = run; at.parent && out.length < 8; ) {
+      const before = this.load(path.join(this.runsRoot(), at.parent));
+      if (!before || out.includes(before)) break;
+      out.unshift(before);
+      at = before;
+    }
+    return out;
+  }
+
+  /**
+   * A follow-up sent from under a finished run: it starts at once, with the team and settings that
+   * run had, and stays in the same conversation.
+   */
+  private async continueRun(id: string, text: string, attachments?: Attachment[]): Promise<void> {
+    const parent = this.load(path.join(this.runsRoot(), id));
+    if (!parent) {
+      this.notice('error', 'That run is no longer on disk, so it cannot be continued.');
+      return;
+    }
+    let how: StartMessage | undefined;
+    for (const run of this.chain(parent).reverse()) {
+      try {
+        how = JSON.parse(fs.readFileSync(path.join(run.runDir, 'start.json'), 'utf8')) as StartMessage;
+        break;
+      } catch {
+        // an older run: no record of how it was started
+      }
+    }
+    if (!how) {
+      // Rebuilt from what the run recorded about its seats.
+      const seat = (a: RunState['agents'][number]): RosterEntry => ({ provider: a.provider, model: a.auto ? 'auto' : a.model, effort: a.auto ? '' : a.effort });
+      const judge = parent.agents.find((a) => a.role === 'judge');
+      how = {
+        type: 'start', prompt: '', agents: parent.agents.filter((a) => a.role === 'contestant').map(seat), judge: judge ? seat(judge) : null,
+        mode: parent.mode, rounds: this.config().config?.maxRounds ?? 2, test: parent.testCommand, ask: judge ? 'always' : 'never', access: 'full',
+      };
+    }
+    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments });
+  }
+
+  private async start(m: StartMessage): Promise<void> {
+    if (this.arena?.state.status === 'running') {
+      this.notice('error', 'A run is already in progress. Stop it or wait for it to finish.');
+      return;
+    }
+    const ws = this.workspace();
+    const { config, error } = this.config();
+    if (!ws || !config) {
+      this.notice('error', error ?? 'No folder is open.');
+      return;
+    }
+    const { providers, configured } = this.providers(await this.detected(), config);
+    const taken = new Set<string>();
+    const build = (e: RosterEntry, role: 'agent' | 'judge'): AgentConfig | undefined => {
+      const fromConfig = configured.get(e.provider);
+      const p = providers.find((x) => x.id === e.provider);
+      if (fromConfig) {
+        let id = fromConfig.id;
+        for (let n = 2; taken.has(id); n++) id = `${fromConfig.id}-${n}`;
+        taken.add(id);
+        // The model and effort picked in the panel for this run win over the file's.
+        const agent: AgentConfig = { ...fromConfig, id, enabled: true };
+        const changed = (e.model || '') !== (fromConfig.model ?? '') || (e.effort || '') !== (fromConfig.effort ?? '');
+        if (changed && p) {
+          agent.model = e.model || undefined;
+          agent.effort = e.model === 'auto' ? undefined : e.effort || undefined;
+          agent.tiers = e.model === 'auto' ? p.tiers : undefined;
+          if (e.model === 'auto' && !p.tiers) agent.model = fromConfig.model;
+        }
+        if (p) {
+          // A default this account cannot use becomes the model that works; a refused model has a stand-in.
+          if (agent.model !== 'auto' && p.models.find((x) => x.id === (agent.model ?? ''))?.unusable && p.defaultModel !== 'auto') agent.model = p.defaultModel || undefined;
+          agent.tiers ??= p.tiers;
+        }
+        if (changed && p) {
+          const modelLabel = e.model === 'auto' ? 'Auto' : (p.models.find((x) => x.id === e.model)?.label ?? e.model);
+          agent.label = [agentLabel(fromConfig), e.model ? modelLabel : '', agent.effort].filter(Boolean).join(' · ');
+        }
+        return agent;
+      }
+      return p ? { ...agentFor(p, e, taken, role), access: m.access } : undefined;
+    };
+    const picked = m.agents.map((e) => build(e, 'agent')).filter((a): a is AgentConfig => a !== undefined);
+    if (!picked.length) {
+      this.notice('error', 'Add at least one agent.');
+      return;
+    }
+    config.agents = picked;
+    config.judge = (m.judge && build(m.judge, 'judge')) || null;
+    config.ask = m.ask;
+    await this.context.workspaceState.update(ROSTER_KEY, { agents: m.agents, judge: m.judge });
+    config.mode = m.mode;
+    config.maxRounds = Math.max(0, Math.min(10, Math.round(m.rounds)));
+    config.test.command = m.test.trim();
+    if (m.lead) config.lead = m.lead;
+    if (!['auto', 'best', 'judge'].includes(config.lead) && !picked.some((a) => a.id === config.lead)) config.lead = 'auto';
+    for (const job of JOBS) {
+      const tier = m.routing?.[job];
+      if (tier && TIERS.includes(tier)) config.routing[job] = tier;
+    }
+    if (typeof m.writeup === 'boolean') config.writeup = m.writeup;
+    if (typeof m.branch === 'boolean') config.branch = m.branch;
+    if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
+    const applyMode = config.apply;
+
+    const runId = newRunId();
+    let arena: Arena;
+    try {
+      const parent = m.followUp ? this.load(path.join(this.runsRoot(), m.followUp)) : undefined;
+      arena = new Arena({
+        workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true,
+        parent: parent?.id, context: parent && earlier(this.chain(parent)),
+        // A follow-up keeps what the run before it was given, so "the image" still means something.
+        attachments: [...(parent ? carried(parent) : []), ...attachmentsOf(m.attachments)]
+          .filter((a, i, all) => all.findIndex((x) => x.path === a.path && x.text === a.text && x.from === a.from) === i),
+      });
+      this.followUp = undefined;
+    } catch (e) {
+      this.notice('error', (e as Error).message);
+      return;
+    }
+    // How this run was started, so a follow-up can go to the same team with the same settings.
+    try {
+      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined }));
+    } catch {
+      // the follow-up then rebuilds the team from the run's record
+    }
+    this.arena = arena;
+    this.shown = arena.state;
+    arena.on('event', (e: ArenaEvent) => {
+      this.watch(e);
+      if (this.shown === arena.state) this.queue(e);
+    });
+    this.sendInit();
+    this.setStatus();
+    this.tree.refresh();
+    void arena.run().then((state) => {
+      this.flush();
+      this.setStatus();
+      this.tree.refresh();
+      if (this.shown === state) this.sendInit();
+      const v = state.verdict;
+      const winner = v && state.candidates.find((c) => c.id === v.winner);
+      const changes = state.status === 'done' && state.mode === 'solve' && winner?.patchFile && winner.changedFiles.length ? winner : undefined;
+      const tell = (text: string, ...actions: string[]): void => {
+        void vscode.window.showInformationMessage(text, ...actions, 'Show').then((pick) => {
+          if (pick === 'Apply to my project' && changes) void this.apply(state, changes, false);
+          else if (pick === 'Undo' && changes) void this.undo(state, changes);
+          else if (pick) this.openRun(state.id);
+        });
+      };
+      if (state.status === 'done' && state.reply) return tell('Agent Arena: the judge answered your follow-up.');
+      if (state.status !== 'done') return tell(`Agent Arena ${state.status}${state.error ? ': ' + state.error : ''}`);
+      if (applyMode === 'manual' && !v && state.mode === 'solve') return tell('Agent Arena finished: the results are ready for you to pick one.');
+      if (!changes) return tell('Agent Arena finished.');
+      const what = this.nameOf(state, changes);
+      if (applyMode !== 'auto') return tell(`Agent Arena finished and picked ${what}.`, 'Apply to my project');
+      // Results are applied by themselves when the user chose so; Undo takes one out again.
+      void this.apply(state, changes, false).then((ok) => {
+        if (ok) tell(`Agent Arena finished: ${what} is in your project.`, 'Undo');
+        else tell(`Agent Arena finished and picked ${what}, but it could not be applied by itself.`);
+      });
+    });
+  }
+
+  stop(): void {
+    if (this.arena?.state.status === 'running') this.arena.stop();
+  }
+
+  private async candidateAction(action: 'diff' | 'patch' | 'testLog' | 'openCopy' | 'apply' | 'choose' | 'undo', candidateId: string): Promise<void> {
+    const run = this.shown;
+    const c = run?.candidates.find((x) => x.id === candidateId);
+    if (!run || !c) return;
+    const openFile = async (file: string | undefined, what: string): Promise<void> => {
+      if (!file || !fs.existsSync(file)) {
+        this.notice('error', `${what} is not on disk.`);
+        return;
+      }
+      await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: true });
+    };
+    switch (action) {
+      case 'patch':
+        await openFile(c.patchFile, 'The patch');
+        return;
+      case 'testLog':
+        await openFile(c.test?.logFile, 'The test log');
+        return;
+      case 'openCopy':
+        if (!fs.existsSync(c.sandbox)) {
+          this.notice('error', 'That copy was deleted. The patch is still available.');
+          return;
+        }
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(c.sandbox), { forceNewWindow: true });
+        return;
+      case 'diff':
+        await this.showDiff(c);
+        return;
+      case 'apply':
+        await this.apply(run, c);
+        return;
+      case 'choose':
+        await this.choose(run, c);
+        return;
+      case 'undo':
+        await this.undo(run, c);
+        return;
+    }
+  }
+
+  private save(run: RunState): void {
+    fs.writeFileSync(path.join(run.runDir, 'state.json'), JSON.stringify(run, null, 1));
+    if (this.shown === run) this.post({ type: 'state', state: run });
+  }
+
+  /** How a result is named to the user: whose it is, never its internal id. */
+  private nameOf(run: RunState, c: Candidate): string {
+    return c.kind === 'merged' ? 'the combined result' : `the result of ${run.agents.find((a) => a.id === c.author)?.label ?? c.author}`;
+  }
+
+  /** The user picks the result themselves (nobody picked for them): it becomes the outcome of the run, gets its branch, and is applied. */
+  private async choose(run: RunState, c: Candidate): Promise<void> {
+    if (!run.verdict) {
+      run.verdict = { winner: c.id, decidedBy: 'user', consensus: false, reasons: 'You picked it yourself.', risks: [], followups: [] };
+      let wanted = true;
+      try {
+        wanted = (JSON.parse(fs.readFileSync(path.join(run.runDir, 'start.json'), 'utf8')) as StartMessage).branch !== false;
+      } catch {
+        // no record of how the run was started: the default applies
+      }
+      if (wanted && run.mode === 'solve' && c.patchFile && c.changedFiles.length && fs.existsSync(path.join(c.sandbox, '.git'))) {
+        const asked = run.prompt.trim().split('\n')[0].trim();
+        const message = (asked.length > 72 ? asked.slice(0, 69).trimEnd() + '...' : asked) || 'Agent Arena result';
+        try {
+          const made = await resultBranch({ workspace: run.workspace, sandbox: c.sandbox, patchFile: c.patchFile, message, name: 'arena/' + branchSlug(message, run.id) });
+          if (!('skipped' in made)) run.branch = made;
+        } catch {
+          // the result can still be applied; the branch is an extra
+        }
+      }
+      this.save(run);
+    }
+    await this.apply(run, c);
+  }
+
+  /** Take an applied result out of the project again. */
+  private async undo(run: RunState, c: Candidate): Promise<void> {
+    if (run.applied !== c.id || !c.patchFile) return;
+    const r = await applyToWorkspace(run.workspace, c.patchFile, true);
+    if (!r.ok) {
+      this.notice('error', `Could not take ${this.nameOf(run, c)} out again: ${r.error}`);
+      return;
+    }
+    run.applied = undefined;
+    this.save(run);
+    this.notice('info', `Taken out of your project again: ${r.how}.`);
+  }
+
+  private async showDiff(c: Candidate): Promise<void> {
+    if (!c.changedFiles.length) {
+      this.notice('info', `${c.id} changed no files.`);
+      return;
+    }
+    if (!c.commit || !fs.existsSync(path.join(c.sandbox, '.git'))) {
+      // The copy is gone; the patch file is the record.
+      if (c.patchFile) await vscode.window.showTextDocument(vscode.Uri.file(c.patchFile));
+      return;
+    }
+    const all = '$(diff-multiple) All changes';
+    const pick =
+      c.changedFiles.length === 1
+        ? c.changedFiles[0]
+        : await vscode.window.showQuickPick([all, ...c.changedFiles], { placeHolder: `${c.id}: ${c.changedFiles.length} changed files` });
+    if (!pick) return;
+    const pair = (file: string): [vscode.Uri, vscode.Uri, vscode.Uri] => [
+      vscode.Uri.file(path.join(c.sandbox, file)),
+      snapshotUri(c.sandbox, file, undefined, 'base'),
+      snapshotUri(c.sandbox, file, c.commit, c.id),
+    ];
+    if (pick === all) {
+      await vscode.commands.executeCommand('vscode.changes', `${c.id}: changes against the base`, c.changedFiles.map(pair));
+      return;
+    }
+    const [, left, right] = pair(pick);
+    await vscode.commands.executeCommand('vscode.diff', left, right, `${pick} (base ↔ ${c.id})`, { preview: true });
+  }
+
+  /** Put a result into the project. `ask`: confirm first; false when the user already said so (auto mode, or a button that says Apply). */
+  private async apply(run: RunState, c: Candidate, ask = true): Promise<boolean> {
+    if (!c.patchFile || !c.changedFiles.length) {
+      if (ask) this.notice('info', 'This result changes no files, so there is nothing to apply.');
+      return false;
+    }
+    if (run.applied && run.applied !== c.id) {
+      this.notice('error', 'Another result of this run is already in your project. Undo that one first.');
+      return false;
+    }
+    if (run.applied === c.id) return true;
+    if (ask) {
+      const ok = await vscode.window.showWarningMessage(
+        `Apply ${this.nameOf(run, c)} to your project?`,
+        {
+          modal: true,
+          detail: `${c.changedFiles.length} file(s), +${c.insertions} -${c.deletions}, will be changed in ${run.workspace}. Nothing is committed, and Undo takes it out again.`,
+        },
+        'Apply',
+      );
+      if (ok !== 'Apply') return false;
+    }
+    const r = await applyToWorkspace(run.workspace, c.patchFile);
+    if (!r.ok) {
+      this.notice('error', `Could not apply ${this.nameOf(run, c)}: ${r.error}`);
+      return false;
+    }
+    run.applied = c.id;
+    this.save(run);
+    this.notice('info', `Applied to your project: ${r.how}.`);
+    return true;
+  }
+
+  async initConfig(): Promise<void> {
+    const ws = this.workspace();
+    if (!ws) {
+      void vscode.window.showWarningMessage('Agent Arena: open a folder first.');
+      return;
+    }
+    const file = path.join(ws, CONFIG_FILE);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify(SAMPLE_CONFIG, null, 2) + '\n');
+    await vscode.window.showTextDocument(vscode.Uri.file(file));
+  }
+
+  async deleteRun(run: RunState): Promise<void> {
+    if (this.arena?.state.id === run.id && run.status === 'running') {
+      void vscode.window.showWarningMessage('Agent Arena: stop the run before deleting it.');
+      return;
+    }
+    await removeSandboxes(run.sandboxRoot);
+    await fs.promises.rm(run.runDir, { recursive: true, force: true });
+    if (this.shown?.id === run.id) {
+      this.shown = undefined;
+      this.sendInit();
+    }
+    this.tree.refresh();
+  }
+
+  async cleanSandboxes(): Promise<void> {
+    const runs = this.listRuns().filter((r) => r.status !== 'running' && fs.existsSync(r.sandboxRoot));
+    if (!runs.length) {
+      void vscode.window.showInformationMessage('Agent Arena: there are no sandboxes to delete.');
+      return;
+    }
+    const ok = await vscode.window.showWarningMessage(
+      `Delete the project copies of ${runs.length} finished run(s)?`,
+      { modal: true, detail: 'Patches, reports and test logs are kept, so every candidate can still be read and applied.' },
+      'Delete',
+    );
+    if (ok !== 'Delete') return;
+    for (const r of runs) await removeSandboxes(r.sandboxRoot);
+    void vscode.window.showInformationMessage(`Agent Arena: deleted the copies of ${runs.length} run(s).`);
+  }
+
+  onConfigSaved(doc: vscode.TextDocument): void {
+    const ws = this.workspace();
+    if (ws && doc.uri.fsPath === path.join(ws, CONFIG_FILE) && this.panel) this.sendInit();
+  }
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+  const c = new Controller(context);
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(FILE_SCHEME, new SnapshotFiles()),
+    vscode.window.registerTreeDataProvider('agentArena.runs', c.tree),
+    vscode.commands.registerCommand('agentArena.open', () => c.open()),
+    vscode.commands.registerCommand('agentArena.newRun', () => c.newRun()),
+    vscode.commands.registerCommand('agentArena.stop', () => c.stop()),
+    vscode.commands.registerCommand('agentArena.initConfig', () => c.initConfig()),
+    vscode.commands.registerCommand('agentArena.cleanSandboxes', () => c.cleanSandboxes()),
+    vscode.commands.registerCommand('agentArena.refreshRuns', () => c.tree.refresh()),
+    vscode.commands.registerCommand('agentArena.openRun', (id: string) => c.openRun(id)),
+    vscode.commands.registerCommand('agentArena.deleteRun', (run: RunState) => c.deleteRun(run)),
+    vscode.workspace.onDidSaveTextDocument((doc) => c.onConfigSaved(doc)),
+    { dispose: () => c.stop() },
+  );
+}
+
+export function deactivate(): void {
+  killAll();
+}

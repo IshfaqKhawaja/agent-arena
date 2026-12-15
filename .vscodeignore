@@ -1,0 +1,9 @@
+.git/**
+src/**
+out/test/**
+out/**/*.map
+examples/**
+tsconfig.json
+.gitignore
+node_modules/**
+*.vsix

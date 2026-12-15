@@ -1,0 +1,411 @@
+import * as fs from 'node:fs';
+import { scoreboardText } from './score';
+import type { Candidate, Clarification, Mode, Review, UserQuestion, Verdict, Vote } from './types';
+
+/** Everything a prompt may need. Every prompt is complete on its own: an agent may have no memory of earlier turns. */
+export interface PromptContext {
+  task: string;
+  mode: Mode;
+  workspace: string;
+  testCommand: string;
+  diffChars: number;
+  /** label by agent id */
+  labels: Record<string, string>;
+  /** What the user (or the judge for them) settled so far. Grows during the run. */
+  clarifications: Clarification[];
+}
+
+const OUTWARD =
+  'You have your usual tools; use them to investigate and to build. Do nothing that reaches other people or shared systems: no messages, tickets, pull requests, pushes, deployments, feature flags or production data.';
+
+function who(ctx: PromptContext, id: string): string {
+  return ctx.labels[id] ?? id;
+}
+
+function clip(text: string, n: number): string {
+  return text.length > n ? text.slice(0, n) + `\n… (cut here; ${text.length - n} more characters)` : text;
+}
+
+function taskBlock(ctx: PromptContext): string {
+  const settled = ctx.clarifications.length
+    ? `\n# Settled for this task\n\n${ctx.clarifications.map((c) => `- ${c.question}\n  ${c.by === 'user' ? 'The user' : 'The judge'}: ${c.answer}`).join('\n')}\n`
+    : '';
+  return `# The task\n\n${ctx.task.trim()}\n${settled}`;
+}
+
+function testLine(ctx: PromptContext): string {
+  if (ctx.mode !== 'solve') return '';
+  return ctx.testCommand
+    ? `- The harness scores every solution by running \`${ctx.testCommand}\` in its copy and recording the result case by case. You may run it yourself.\n`
+    : '- No test command is configured, so nothing scores the work automatically. Check your work as well as you can and say what you checked.\n';
+}
+
+function candidateBlock(ctx: PromptContext, c: Candidate): string {
+  const head = `### ${c.id} (by ${who(ctx, c.author)}${c.kind === 'merged' ? ', common solution attempt' : ''})`;
+  const parts = [head, '', c.kind === 'merged' ? 'Author\'s report:' : ctx.mode === 'solve' ? 'Author\'s report:' : 'Answer:', '', clip(c.summary.trim() || '(no report)', 12000)];
+  if (ctx.mode === 'solve') {
+    parts.push('', `Changed files (${c.changedFiles.length}, +${c.insertions} -${c.deletions}): ${c.changedFiles.slice(0, 60).join(', ') || 'none'}`);
+    if (c.test) parts.push(`Tests: ${c.test.passed}/${c.test.total} passed. Full test output: ${c.test.logFile}`);
+    if (c.patchFile) {
+      let patch = '';
+      try {
+        patch = fs.readFileSync(c.patchFile, 'utf8');
+      } catch {
+        patch = '';
+      }
+      parts.push(`Full patch (against the common base): ${c.patchFile}`, '', '```diff', clip(patch, ctx.diffChars) || '(empty: no files changed)', '```');
+    }
+  }
+  return parts.join('\n');
+}
+
+function scoreBlock(ctx: PromptContext, candidates: Candidate[]): string {
+  if (ctx.mode !== 'solve' || !ctx.testCommand) return '';
+  return `# Scoreboard\n\n${scoreboardText(candidates)}\n`;
+}
+
+export function proposePrompt(ctx: PromptContext, self: string, others: string[]): string {
+  const rivals = others.length ? others.map((o) => who(ctx, o)).join(', ') : 'none this run';
+  if (ctx.mode === 'discuss') {
+    return `You are ${who(ctx, self)}, one of several AI agents given the same question. Other agents: ${rivals}.
+
+${taskBlock(ctx)}
+# How this works
+
+- The current directory is your own private copy of the project. Read whatever you need. Do not change files: this is a research question, and your written answer is the result.
+- The others answer independently and you cannot see their work yet. Afterwards each of you reads the others' answers, and together you settle on one common answer.
+- Ground every claim in something you checked (a file and line, a command and its output). Say plainly what you could not verify.
+
+# Finish with
+
+Your answer, then a short list titled "Not verified" with anything you are unsure of.`;
+  }
+  return `You are ${who(ctx, self)}, one of several AI agents given the same task. Other agents: ${rivals}.
+
+${taskBlock(ctx)}
+# How this works
+
+- The current directory is your own private copy of the project. Investigate, then implement your solution by editing files here. Change nothing outside this directory, and do not commit, push or publish: the harness records your changes itself.
+- The original project is at ${ctx.workspace}. Treat it as read-only (it is where installed dependencies and local data live).
+- ${OUTWARD}
+${testLine(ctx)}- The others work independently and you cannot see their work yet. Afterwards each of you reads the others' solutions and the scoreboard, and together you settle on one common solution.
+- Solve the general problem. A change that special-cases individual test cases will be rejected in review.
+- Leave no scratch files behind: everything left in this directory counts as part of your solution.
+
+# Finish with a short report
+
+## Approach
+What you changed and why.
+## Evidence
+What you ran and what it showed.
+## Risks
+What may still be wrong, and what you did not check.`;
+}
+
+export function reviewPrompt(ctx: PromptContext, self: string, own: Candidate | undefined, others: Candidate[], all: Candidate[]): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  return `You are ${who(ctx, self)}. Every agent has finished its own ${thing} to the task below. Now review the others'.
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, all)}
+# Your own ${thing}
+
+${own ? `It is candidate \`${own.id}\`.${own.test ? ` Tests: ${own.test.passed}/${own.test.total} passed.` : ''}` : `You have no usable ${thing} of your own in this run; review the others anyway.`}
+
+# The other candidates
+
+${others.map((c) => candidateBlock(ctx, c)).join('\n\n')}
+
+# What to do
+
+- Do not change files in this turn.
+- Judge each candidate on its merits, yours included. Where another agent's approach is better than yours, say so; where it is wrong, risky, or fitted to the test cases, show why.
+- The goal is one common ${thing} that keeps what works in each. Say what it should contain.
+
+# Finish with
+
+## Better than mine
+## Wrong or risky
+## What the common ${thing} should contain
+
+and then, as the last thing in your message, a JSON block:
+
+\`\`\`json
+{"best": "<id of the candidate you would build the common ${thing} on; it may be your own>", "adopt": ["<idea worth taking>"], "reject": ["<idea to leave out>"], "ask_user": ["<a decision only the user can make, if the common ${thing} depends on it; usually empty>"]}
+\`\`\``;
+}
+
+export interface MergeInputs {
+  round: number;
+  /** The candidate now in the lead's copy. */
+  current: Candidate | undefined;
+  others: Candidate[];
+  all: Candidate[];
+  reviews: Review[];
+  /** Votes on the previous common attempt (round 2 onward). */
+  votes: Vote[];
+  lost: string[];
+  whyLead: string;
+  /** The writer took no part so far: its copy is the project before anyone's changes. */
+  fromBase?: boolean;
+}
+
+export function mergePrompt(ctx: PromptContext, self: string, m: MergeInputs): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  const reviews = m.reviews.length
+    ? m.reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 8000)}`).join('\n\n')
+    : '(no reviews were written)';
+  const feedback =
+    m.round > 1
+      ? `# Why the previous attempt was not accepted
+
+${m.votes.map((v) => `- ${who(ctx, v.agentId)}: ${v.approve ? 'approved' : 'did not approve'}.${v.blocking.length ? ' Required: ' + v.blocking.join('; ') + '.' : ''}${v.comments ? ' ' + clip(v.comments, 2000) : ''}`).join('\n') || '(no votes were cast)'}
+${m.lost.length ? `\nCases that some earlier candidate passes and the previous attempt fails: ${m.lost.join(', ')}.` : ''}
+`
+      : '';
+  const how =
+    ctx.mode === 'solve'
+      ? `- ${m.fromBase && !m.current
+          ? 'Your copy of the project (the current directory) is the project before anyone\'s changes. Build the common solution in it: start from the candidate that makes the best base (`git apply <its patch file>`), then bring in what is worth taking from the others.'
+          : `Your copy of the project (the current directory) holds ${m.current ? `candidate \`${m.current.id}\`` : 'your work so far'}. Edit it into the common solution. To bring in another candidate's changes, read its patch file; apply or re-implement the parts worth taking.`}
+- Keep what works in each candidate, and prefer the general fix: do not stack special cases so that every test passes. After you finish, the harness re-runs the tests on every case.
+- Change nothing outside this directory, do not commit, and leave no scratch files behind.
+- ${OUTWARD}`
+      : `- Write the one answer all of you could sign: keep what each answer got right, drop what the reviews showed to be wrong, and state openly where you still disagree.
+- Do not change files.`;
+  return `You are ${who(ctx, self)}. You are writing the common ${thing} for all agents (round ${m.round}). ${m.whyLead}
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, m.all)}
+# The other candidates
+
+${m.others.map((c) => candidateBlock(ctx, c)).join('\n\n') || '(none)'}
+
+# What every agent said in review
+
+${reviews}
+
+${feedback}# What to do
+
+${how}
+
+# Finish with ${ctx.mode === 'solve' ? 'a short report' : 'the common answer, followed by'}
+
+## Taken from each candidate
+## Left out, and why
+${ctx.mode === 'solve' ? '## Evidence' : '## Still disputed'}`;
+}
+
+export function votePrompt(ctx: PromptContext, self: string, merged: Candidate, all: Candidate[], lost: string[]): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  return `You are ${who(ctx, self)}. ${who(ctx, merged.author)} has written a common ${thing} for all agents. Decide whether you accept it.
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, all)}
+${lost.length ? `Cases that an earlier candidate passes and this one fails: ${lost.join(', ')}.\n` : ''}
+# The proposed common ${thing}
+
+${candidateBlock(ctx, merged)}
+
+# What to do
+
+- Do not change files in this turn.
+- Approve if this is a ${thing} you would stand behind, even where you would have written it differently. Withhold approval only for something concrete: a wrong claim, a regression, a fix fitted to the test cases, or a good idea from another candidate that was dropped without reason.
+- Every blocking point must say exactly what to change, so the author can act on it.
+
+End your message with a JSON block:
+
+\`\`\`json
+{"approve": true, "blocking": ["<exact change required; empty when you approve>"], "comments": "<one or two sentences>"}
+\`\`\``;
+}
+
+export interface JudgeInputs {
+  candidates: Candidate[];
+  reviews: Review[];
+  votes: Vote[];
+  consensus?: string;
+  /** Candidate the judge wrote itself, now in its copy. */
+  own?: string;
+}
+
+export function judgePrompt(ctx: PromptContext, j: JudgeInputs): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  const votes = j.votes.length
+    ? j.votes.map((v) => `- ${who(ctx, v.agentId)} on \`${v.candidateId}\`: ${v.approve ? 'approved' : 'did not approve'}.${v.blocking.length ? ' Blocking: ' + v.blocking.join('; ') + '.' : ''}${v.comments ? ' ' + clip(v.comments, 1500) : ''}`).join('\n')
+    : '(no votes)';
+  return `You are the judge. Several AI agents worked on the task below, each in its own copy of the project, then reviewed each other and tried to agree on a common ${thing}. You took no part in that work. Name the ${thing} that should be adopted.
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, j.candidates)}
+# The candidates
+
+${j.candidates.map((c) => candidateBlock(ctx, c)).join('\n\n')}
+
+# What the agents said about each other
+
+${j.reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 6000)}`).join('\n\n') || '(no reviews)'}
+
+# Votes on the common ${thing}
+
+${votes}
+${j.consensus ? `\nThe agents reached agreement on \`${j.consensus}\`.` : '\nThe agents did not reach agreement.'}
+
+# How to judge
+
+- ${j.own ? `The current directory holds candidate \`${j.own}\`, which you wrote yourself in an earlier step. Hold it to the same standard as the others` : 'The current directory is a clean copy of the project before anyone\'s changes'}. Do not change files. Read the patches and the test output yourself where the reports are not enough.
+- ${ctx.mode === 'solve' && ctx.testCommand ? 'Test results are the ground truth for what works. Your job is what tests cannot see: whether a change solves the general problem or is fitted to the cases, correctness risks, needless scope, and how well it fits the codebase.' : 'Nothing was scored automatically, so weigh the evidence each candidate gives: what was actually checked, against what is only asserted.'}
+- Agreement among the agents is evidence, not proof. You may pick an original candidate over the common one if the common one is worse.
+- You must pick one of the candidate ids listed above.
+
+Explain your decision briefly, then end your message with a JSON block:
+
+\`\`\`json
+{"winner": "<candidate id>", "confidence": 0.0, "reasons": "<why this one>", "risks": ["<what could still be wrong>"], "followups": ["<what a person should check or do next>"]}
+\`\`\``;
+}
+
+/** After the reviews: is a common solution worth writing, and who writes it? */
+export function planPrompt(ctx: PromptContext, candidates: Candidate[], reviews: Review[], writers: string[]): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  return `You are the judge. The agents have each finished their own ${thing} and reviewed the others. Decide whether a common ${thing} should now be written from them, and who writes it.
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, candidates)}
+# The candidates
+
+${candidates.map((c) => candidateBlock(ctx, c)).join('\n\n')}
+
+# What the agents said about each other
+
+${reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 6000)}`).join('\n\n') || '(no reviews)'}
+
+# How to decide
+
+- Do not change files.
+- If the user said whether to merge, or who should do it (in the task, in what was settled, or in a message during the run), do exactly that.
+- Otherwise merge when the candidates complement each other: one passes cases another fails, or the reviews name parts of one worth adding to another. Do not merge when one candidate is at least as good as every other in every respect and nothing in the others is worth adding, or when they are the same change in different words: a merge then costs time and can only add mistakes.
+- Who writes it: one of ${writers.map((w) => `\`${w}\` (${who(ctx, w)})`).join(', ')}, or \`judge\` for yourself. Prefer the author of the candidate that makes the best base. Write it yourself only when the user asked for that, or when no candidate is a sound base to build on.
+
+Explain briefly, then end your message with a JSON block:
+
+\`\`\`json
+{"merge": true, "lead": "<agent id, or judge>", "why": "<one or two sentences>"}
+\`\`\``;
+}
+
+/** After the verdict: the text a person needs to commit the winner and open a pull request for it. */
+export function writeupPrompt(ctx: PromptContext, winner: Candidate, verdict: Verdict): string {
+  return `A change to this project is finished and chosen. Write the commit message and the pull-request text for it. This is writing only: do not change files, commit, push, or open anything.
+
+${taskBlock(ctx)}
+# The change
+
+${candidateBlock(ctx, winner)}
+
+# Why it was chosen
+
+${clip(verdict.reasons.trim(), 3000)}
+${verdict.risks.length ? `\nKnown risks:\n${verdict.risks.map((r) => `- ${r}`).join('\n')}\n` : ''}
+# What to write
+
+- Commit message: a subject line of at most 72 characters in the imperative ("Fix ...", "Add ..."), a blank line, then a short body saying what changed and why. If the project's history is in this folder, follow the style of its recent commit subjects (\`git log --oneline -15\`).
+- Pull-request title: one line, at most 80 characters.
+- Pull-request text, in Markdown: what the change does, why, how it was checked (only what the reports and test results above actually show), and what a reviewer should look at. Plain and short. No praise, no filler.
+- State only what the change and the evidence above support. Do not mention the agents, the candidates or this process: write it as the author of the change would.
+
+End your message with a JSON block:
+
+\`\`\`json
+{"commit_message": "<subject>\\n\\n<body>", "pr_title": "<title>", "pr_body": "<markdown>"}
+\`\`\``;
+}
+
+const QUESTION_SHAPE =
+  '{"question": "<one short question>", "why": "<what changes with the answer>", "options": ["<choice>", "<choice>"], "recommended": "<the option you would pick, or empty>"}';
+
+/** Before the agents start: does the user need to be asked anything? */
+export function intakePrompt(ctx: PromptContext, agents: string[]): string {
+  return `You are the judge of a run in which ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => who(ctx, a)).join(', ')}) will work on the task below, each on its own${ctx.mode === 'solve' ? ', and you will later name the solution to adopt' : ', and you will later name the answer to adopt'}. Before they start, decide whether the user must be asked anything. You control what the user is asked.
+
+${taskBlock(ctx)}
+# What to do
+
+- The current directory is a clean copy of the project. Look at whatever you need to understand the task. Do not change files.
+- Ask only what would change what gets built or how you will judge it, cannot be found out from the project, and only the user can decide: a requirement, the scope, a choice between real alternatives, what counts as success.
+- Do not ask what an agent can find by reading the code or running something, and do not ask the user to confirm the obvious. No questions is a good outcome: a clear task needs none.
+- At most 4 questions, each answerable in a few words. Where the choice is between known alternatives, give 2 to 4 concrete options and say which you recommend.
+
+Say in a sentence or two what you looked at, then end your message with a JSON block:
+
+\`\`\`json
+{"questions": [${QUESTION_SHAPE}]}
+\`\`\`
+
+Use \`{"questions": []}\` when nothing needs asking.`;
+}
+
+/** A follow-up to an earlier run: the judge decides how much work it needs, and may answer it itself. */
+export function routePrompt(ctx: PromptContext, agents: string[], canAsk: boolean): string {
+  return `You are the judge of a team of ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => `${who(ctx, a)}, id \`${a}\``).join('; ')}). The user has sent a follow-up to work the team did earlier. You decide how it is handled: the user should get what they asked for with no more work than it needs.
+
+${taskBlock(ctx)}
+# What to do
+
+- The first part of the task above is the follow-up; what came before it is under "Earlier in this conversation".
+- The current directory is a clean copy of the project as it is now. Look at whatever you need. Do not change files.
+- Choose one way to handle the follow-up:
+  - \`answer\`: it is a question, or asks where something is, what was done, why, or how to use it, and no file has to change. You answer it yourself, now and in full. Check facts in the project before you state them (whether a file exists and where, what a function does). Your answer is all the user gets: nobody else works on it.
+  - \`one\`: it asks for a change that one agent can make well: a fix, a tweak, a missing piece, the same thing in another format. Name the agent best placed, usually the author of the result being continued.
+  - \`all\`: it is a new piece of work where several independent attempts are worth their cost.
+- When the user asks for something that needs a file created or changed, do not choose \`answer\` and tell them how to do it themselves: choose \`one\` or \`all\`.
+${canAsk ? '- For `one` or `all` you may put questions to the user first, under the same rule as always: only what changes what gets built and only the user can decide. At most 4, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives.\n' : ''}
+For \`answer\`, write your whole answer to the user as your message, in plain words, as you would say it to them. Then, in every case, end your message with a JSON block:
+
+\`\`\`json
+{"handle": "answer" | "one" | "all", "agent": "<agent id, only for one>", "why": "<one sentence>"${canAsk ? `, "questions": [${QUESTION_SHAPE}]` : ''}}
+\`\`\``;
+}
+
+/** Before the common solution: which of the agents' open questions really need the user? */
+export function triagePrompt(ctx: PromptContext, raised: { agentId: string; question: string }[], candidates: Candidate[]): string {
+  return `You are the judge. The agents have each finished their own ${ctx.mode === 'solve' ? 'solution' : 'answer'} and reviewed the others. Some of them raised questions for the user. You decide what the user is actually asked.
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, candidates)}
+# The candidates
+
+${candidates.map((c) => candidateBlock(ctx, c)).join('\n\n')}
+
+# Questions the agents raised
+
+${raised.map((r) => `- ${who(ctx, r.agentId)}: ${r.question}`).join('\n')}
+
+# What to do
+
+- Do not change files.
+- Where the task, the project or the candidates' evidence settles a question, answer it yourself.
+- Put to the user only what is truly theirs to decide. Merge duplicates. You may add a question of your own where the candidates disagree on something only the user can settle.
+- At most 4 questions for the user, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives (name which candidate does what).
+
+End your message with a JSON block:
+
+\`\`\`json
+{"answered": [{"question": "<the agent's question>", "answer": "<your answer>"}], "questions": [${QUESTION_SHAPE}]}
+\`\`\``;
+}
+
+/** Read the questions out of a judge reply. */
+export function parseQuestions(raw: unknown, max = 4): UserQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UserQuestion[] = [];
+  for (const item of raw) {
+    const o = (typeof item === 'string' ? { question: item } : item) as Record<string, unknown> | null;
+    if (!o || typeof o.question !== 'string' || !o.question.trim()) continue;
+    const options = Array.isArray(o.options) ? o.options.filter((x): x is string => typeof x === 'string' && !!x.trim()).slice(0, 6) : [];
+    const recommended = typeof o.recommended === 'string' && options.includes(o.recommended) ? o.recommended : undefined;
+    out.push({ id: `q${out.length + 1}`, question: o.question.trim(), why: typeof o.why === 'string' ? o.why : undefined, options, recommended });
+    if (out.length >= max) break;
+  }
+  return out;
+}

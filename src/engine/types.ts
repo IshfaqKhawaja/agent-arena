@@ -1,0 +1,394 @@
+/** Shared types of the arena engine. Nothing in src/engine imports `vscode`. */
+
+export type Mode = 'solve' | 'discuss';
+export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
+/** How strong a model a step needs. */
+export type Tier = 'strong' | 'balanced' | 'cheap';
+/** The kinds of work an agent turn can be. */
+export type Job = 'ask' | 'propose' | 'review' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
+
+export interface ModelChoice {
+  /** Empty: the CLI's default model. */
+  model: string;
+  effort?: string;
+  /** The model's name for people: `Fable 5.2`. */
+  label?: string;
+}
+export type AgentType = 'claude' | 'codex' | 'custom';
+
+export interface AgentConfig {
+  /** Unique, short, used in file names and candidate ids. */
+  id: string;
+  type: AgentType;
+  label?: string;
+  /** Which tool this is, for display: `claude`, `codex`, `gemini`, ... */
+  provider?: string;
+  /** A model id, or `auto`: the model changes with the step, taken from `tiers`. */
+  model?: string;
+  /** Reasoning effort, where the CLI has one (claude: --effort, codex: model_reasoning_effort). */
+  effort?: string;
+  /**
+   * With `model: "auto"`: this seat's model for each strength. claude and codex have built-in ones;
+   * a custom agent must list its own and take `{model}` / `{effort}` in its args.
+   * On a seat with a fixed model: what it falls back to when the account refuses that model.
+   */
+  tiers?: Partial<Record<Tier, ModelChoice>>;
+  /**
+   * `full` (default): everything the CLI normally has (all tools, MCP servers, skills, web), approved
+   * automatically. `restricted`: files and shell in its copy only.
+   */
+  access?: 'full' | 'restricted';
+  /** Executable. Defaults: `claude`, `codex`. Required for `custom`. */
+  command?: string;
+  /**
+   * claude / codex: extra arguments, appended to the built-in ones.
+   * custom: the full argument list; `{prompt}`, `{promptFile}`, `{cwd}`, `{workspace}`, `{model}`,
+   * `{effort}` are replaced.
+   */
+  args?: string[];
+  /** Extra environment. A null value removes the variable. */
+  env?: Record<string, string | null>;
+  /** custom only: how the prompt reaches the command. Default `stdin`. */
+  promptVia?: 'stdin' | 'arg' | 'file';
+  /** false: listed in the config but not part of a run unless picked. */
+  enabled?: boolean;
+}
+
+export interface TestConfig {
+  /** Shell command, run inside each candidate's copy. Empty: no tests. */
+  command: string;
+  timeoutSec: number;
+  /** JSON report the command writes (path relative to the copy). */
+  report?: string;
+  /** JUnit XML file or directory the command writes (relative to the copy). */
+  junit?: string;
+  /** A case that only reports a number passes at or above this. */
+  passScore: number;
+  /** Test all candidates at once. Off by default: tests often share ports, GPUs, caches. */
+  parallel: boolean;
+}
+
+export interface SandboxConfig {
+  /** `working` (tracked + untracked files as they are now), `head`, or any git ref. */
+  base: string;
+  /** Where the copies go. Default: a folder under the system temp dir. Must be outside the workspace. */
+  root?: string;
+  /** Paths (relative to the workspace) to symlink into each copy instead of copying: dependencies, caches. */
+  link: string[];
+  /** Shell command run once in every new copy (install, build). */
+  setup?: string;
+  setupTimeoutSec: number;
+}
+
+export interface LimitsConfig {
+  agentTimeoutSec: number;
+  /** Extra attempts after a failed agent turn. */
+  retries: number;
+  /** Most characters of one diff pasted into a prompt. The full patch file is always given by path. */
+  diffChars: number;
+}
+
+export interface ArenaConfig {
+  /** Empty: every agent tool found on this machine takes part. */
+  agents: AgentConfig[];
+  /**
+   * An agent that takes no part in the work: it puts questions to the user and names the winner.
+   * null: nobody asks, and the scoreboard and votes decide. undefined: pick one automatically.
+   */
+  judge: AgentConfig | null | undefined;
+  /**
+   * When the judge may put questions to the user: `never`, `start` (before the agents begin), or
+   * `always` (also before the common solution is written, for what the agents could not settle).
+   */
+  ask: 'never' | 'start' | 'always';
+  mode: Mode;
+  /** Merge/vote rounds before the run stops trying to reach agreement. */
+  maxRounds: number;
+  /**
+   * Who writes the common solution. `auto` (default): the judge decides whether one is needed and who
+   * writes it, itself included; without a judge, as `best`. `best`: the author of the leading
+   * candidate. `judge`: always the judge. Or an agent id.
+   */
+  lead: string;
+  /** For seats on `auto`: the strength of model each kind of step gets. */
+  routing: Record<Job, Tier>;
+  /** After the verdict, have the cheapest model write a commit message and PR text for the winner (solve mode). */
+  writeup: boolean;
+  /** Put the winning result on a new branch of the project when the run ends (git projects only). */
+  branch: boolean;
+  /**
+   * What happens once a result is picked. `approve`: the user is asked before it goes into the
+   * project. `auto`: it is applied by itself. `manual`: nobody picks for the user; they choose
+   * among the results.
+   */
+  apply: 'auto' | 'approve' | 'manual';
+  test: TestConfig;
+  sandbox: SandboxConfig;
+  limits: LimitsConfig;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  turns: number;
+}
+
+export interface StreamItem {
+  t: number;
+  /**
+   * `thinking`: the model's reasoning, as far as its CLI gives it out. `user`: a message the user
+   * sent during the run. `phase`: the start of a turn.
+   */
+  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user';
+  text: string;
+}
+
+/** Something the user said while the run was going. */
+export interface UserNote {
+  id: number;
+  t: number;
+  text: string;
+  /** `all`, or the id of the one agent it is for. */
+  to: string;
+  /** Agents that have been given it. */
+  seenBy: string[];
+  /** What the user attached to this message. */
+  attached?: Attached[];
+  /** How the agents are told about those attachments. */
+  attachedText?: string;
+}
+
+export interface TurnRequest {
+  prompt: string;
+  cwd: string;
+  /** The turn must not change files. Adapters enforce it where the CLI can; the engine resets the copy afterwards anyway. */
+  readOnly: boolean;
+  /** Session id from an earlier turn in the same cwd. */
+  resume?: string;
+  /** For this turn only, in place of the agent's own model and effort. */
+  model?: string;
+  effort?: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+  workspace: string;
+  /** A folder the adapter may use for its own files (prompt file, last-message file). */
+  scratchDir: string;
+  onEvent: (item: StreamItem) => void;
+}
+
+export interface TurnResult {
+  ok: boolean;
+  text: string;
+  sessionId?: string;
+  error?: string;
+  usage?: Partial<Usage>;
+}
+
+export interface Agent {
+  readonly config: AgentConfig;
+  run(req: TurnRequest): Promise<TurnResult>;
+}
+
+export type AgentFactory = (config: AgentConfig) => Agent;
+
+export interface TestCase {
+  id: string;
+  pass: boolean;
+  score?: number;
+  detail?: string;
+}
+
+export interface TestResult {
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  cases: TestCase[];
+  passed: number;
+  total: number;
+  /** Where the cases came from: `report`, `junit`, `stdout`, `exit-code`. */
+  source: string;
+  logFile: string;
+}
+
+export interface Candidate {
+  id: string;
+  /** Agent id of the author. */
+  author: string;
+  kind: 'proposal' | 'merged';
+  round: number;
+  status: 'building' | 'ready' | 'failed';
+  sandbox: string;
+  /** The author's closing report (solve) or answer (discuss). */
+  summary: string;
+  patchFile?: string;
+  /** Commit in the sandbox's own repository holding this candidate (the sandbox itself may have moved on). */
+  commit?: string;
+  changedFiles: string[];
+  insertions: number;
+  deletions: number;
+  test?: TestResult;
+  error?: string;
+}
+
+export interface Review {
+  agentId: string;
+  text: string;
+  /** Candidate the reviewer would build on. */
+  best?: string;
+}
+
+export interface Vote {
+  agentId: string;
+  candidateId: string;
+  round: number;
+  approve: boolean;
+  blocking: string[];
+  comments: string;
+}
+
+export interface Verdict {
+  winner: string;
+  /** `judge`, `consensus`, `scoreboard`, `peer-review`, `only-candidate`, or `user` (picked by hand). */
+  decidedBy: string;
+  consensus: boolean;
+  confidence?: number;
+  reasons: string;
+  risks: string[];
+  followups: string[];
+}
+
+export interface UserQuestion {
+  id: string;
+  question: string;
+  /** Why the answer changes the work. */
+  why?: string;
+  /** Choices the judge offers. The user may always answer in their own words instead. */
+  options: string[];
+  recommended?: string;
+}
+
+export interface PendingQuestions {
+  stage: 'start' | 'merge';
+  questions: UserQuestion[];
+  askedAt: number;
+}
+
+export interface Clarification {
+  question: string;
+  answer: string;
+  /** `user`, or `judge` when the judge settled an agent's question itself. */
+  by: 'user' | 'judge';
+}
+
+export interface PhaseState {
+  name: PhaseName;
+  round: number;
+  status: 'running' | 'done' | 'failed' | 'skipped';
+  startedAt: number;
+  endedAt?: number;
+  note?: string;
+}
+
+export interface AgentState {
+  id: string;
+  label: string;
+  type: string;
+  role: 'contestant' | 'judge';
+  provider: string;
+  model: string;
+  effort: string;
+  status: 'idle' | 'working' | 'done' | 'failed';
+  activity: string;
+  usage: Usage;
+  /** The model changes with the step. */
+  auto?: boolean;
+  /** On auto: the model of the current or last step, e.g. `sonnet · medium`. */
+  using?: string;
+  /** Usage split by model, in the order the models were first used. */
+  models?: { model: string; jobs: Job[]; usage: Usage }[];
+  /** Not called on in this run: the judge answered a follow-up itself, or gave it to one agent. */
+  skipped?: boolean;
+}
+
+/** Text for the user to commit and open a pull request with. Nothing is committed or pushed by the run. */
+export interface Writeup {
+  by: string;
+  model: string;
+  candidateId: string;
+  commit: string;
+  title: string;
+  body: string;
+}
+
+/** Something the user attached to the task. */
+export interface Attachment {
+  /** Shown to the user. */
+  name: string;
+  /** A file or a folder on this machine. */
+  path?: string;
+  /** Text given directly, such as a selection in the editor. */
+  text?: string;
+  /** Where that text came from, in words: "src/a.ts, lines 10 to 24". */
+  from?: string;
+}
+
+/** Where an attachment was put for the agents. */
+export interface Attached {
+  name: string;
+  kind: 'file' | 'folder' | 'image' | 'text';
+  /** Its path inside every agent's copy; empty for text, which is in the task itself. */
+  where: string;
+  /** As the user gave it, so a follow-up run can attach it again. */
+  path?: string;
+  text?: string;
+  from?: string;
+}
+
+export interface RunState {
+  id: string;
+  /** The run this one follows up on, if any. */
+  parent?: string;
+  /** What the user attached to the task. */
+  attachments?: Attached[];
+  prompt: string;
+  mode: Mode;
+  workspace: string;
+  runDir: string;
+  sandboxRoot: string;
+  testCommand: string;
+  startedAt: number;
+  endedAt?: number;
+  status: 'running' | 'done' | 'failed' | 'stopped';
+  phases: PhaseState[];
+  agents: AgentState[];
+  candidates: Candidate[];
+  reviews: Review[];
+  votes: Vote[];
+  verdict?: Verdict;
+  writeup?: Writeup;
+  /** A follow-up: how the judge decided to handle it. */
+  route?: { handle: 'answer' | 'one' | 'all'; agent?: string; why: string };
+  /** A follow-up the judge answered itself. The run ends with it: no candidates, no verdict. */
+  reply?: { by: string; text: string };
+  /** The branch of the project the winning result was put on, by itself, when the run ended. */
+  branch?: { name: string; commit: string; from: string; withUncommitted: boolean };
+  /** What the judge decided about a common solution: whether to write one, and who. */
+  plan?: { merge: boolean; lead?: string; why: string };
+  /** The strength of model each kind of step was given, for seats on auto. */
+  routing?: Record<Job, Tier>;
+  /** Set while the run waits for the user. */
+  pending?: PendingQuestions;
+  /** Everything the user (or the judge, on the user's behalf) settled during the run. */
+  clarifications: Clarification[];
+  /** What the user said while the run was going, in order. */
+  notes: UserNote[];
+  error?: string;
+  /** Candidate id whose patch was applied to the workspace. */
+  applied?: string;
+  log: { t: number; level: 'info' | 'warn' | 'error'; text: string }[];
+}
+
+export type ArenaEvent =
+  | { type: 'state'; state: RunState }
+  | { type: 'stream'; agentId: string; item: StreamItem };

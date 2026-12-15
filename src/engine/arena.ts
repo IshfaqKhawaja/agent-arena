@@ -1,0 +1,1172 @@
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { createAgent } from './agents';
+import { agentLabel } from './config';
+import { asBool, asStringList, extractJson, withoutJson } from './json';
+import { run as runProcess, tail } from './proc';
+import {
+  intakePrompt, judgePrompt, mergePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, triagePrompt, votePrompt, writeupPrompt,
+  type PromptContext,
+} from './prompts';
+import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, modelRefused, sameChoice } from './routing';
+import { branchSlug, createSandbox, defaultSandboxRoot, discardChanges, markBase, resultBranch, snapshot } from './sandbox';
+import { compareCandidates, lostCases, rank } from './score';
+import { runTests } from './tests';
+import type {
+  Attached,
+  Attachment,
+  Agent, AgentConfig, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
+  RunState, StreamItem, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+} from './types';
+
+export interface ArenaOptions {
+  workspace: string;
+  /** Where the run's record goes: state, transcripts, patches, test logs. */
+  runDir: string;
+  config: ArenaConfig;
+  prompt: string;
+  runId?: string;
+  /** Replaces the real agent CLIs (tests). */
+  agentFactory?: AgentFactory;
+  /** What came before in the same conversation; given to every agent along with the prompt. */
+  context?: string;
+  /** Id of the run this one follows up on. */
+  parent?: string;
+  /** Files, folders and text the user attached. Every agent finds them in its copy. */
+  attachments?: Attachment[];
+  /**
+   * Someone is there to answer: the judge may put questions to the user, and the run waits on
+   * `answer()`. false: the judge is never asked for questions.
+   */
+  interactive?: boolean;
+}
+
+class Stopped extends Error {
+  constructor() {
+    super('stopped');
+  }
+}
+
+/** An attachment larger than this is not copied into every agent's folder. */
+const ATTACH_LIMIT = 200 * 1024 * 1024;
+const SKIP_IN_ATTACHED = new Set(['.git', 'node_modules', '__pycache__', '.venv']);
+
+/** Bytes under a path, counted only as far as `limit` needs. */
+async function sizeOf(p: string, limit: number): Promise<number> {
+  const st = await fs.promises.lstat(p);
+  if (!st.isDirectory()) return st.size;
+  let total = 0;
+  for (const name of await fs.promises.readdir(p)) {
+    if (SKIP_IN_ATTACHED.has(name)) continue;
+    total += await sizeOf(path.join(p, name), limit - total);
+    if (total > limit) break;
+  }
+  return total;
+}
+
+export function newRunId(now = new Date()): string {
+  const p = (n: number): string => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+  return `${stamp}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+const emptyUsage = (): Usage => ({ inputTokens: 0, outputTokens: 0, costUsd: 0, turns: 0 });
+
+/**
+ * One run: every agent proposes in its own copy, the harness scores each proposal, the agents
+ * review each other, one of them writes the common solution, the others vote on it, and a judge
+ * (or the scoreboard) names the winner. Nothing touches the workspace; the caller applies a patch
+ * when the user says so.
+ *
+ * Emits `event` with an ArenaEvent.
+ */
+export class Arena extends EventEmitter {
+  readonly state: RunState;
+  private readonly config: ArenaConfig;
+  /** Who works on the task. A follow-up the judge gives to one agent leaves only that one. */
+  private contestants: AgentConfig[];
+  /** The attachments are in the copies made so far, and named in the task. */
+  private attached = false;
+  private readonly agents = new Map<string, Agent>();
+  private readonly sandboxes = new Map<string, string>();
+  private readonly sessions = new Map<string, string>();
+  private readonly aborter = new AbortController();
+  /** Agents still taking part: their copy exists and their proposal turn succeeded. */
+  private readonly alive = new Set<string>();
+  private readonly ctx: PromptContext;
+  private turnNo = 0;
+  private consensus: string | undefined;
+  private readonly judge: AgentConfig | null;
+  private readonly interactive: boolean;
+  private resolveAnswer: ((answers: Record<string, string> | null) => void) | undefined;
+  /** Models an account turned down during this run, by agent: a seat on auto stops asking for them. */
+  private readonly refused = new Map<string, ModelChoice[]>();
+  /** Seats with a fixed model that the account refused: they run on a stand-in for the rest of the run. */
+  private readonly fellBack = new Set<string>();
+  private readonly attachments: Attachment[];
+  /** Names already used under `.arena/attachments/`, so two attachments never share one. */
+  private readonly attachedNames = new Set<string>();
+  /** Questions the agents raised for the user in review, waiting for the judge to sort them. */
+  private readonly raised: { agentId: string; question: string }[] = [];
+
+  constructor(opts: ArenaOptions) {
+    super();
+    this.config = opts.config;
+    this.contestants = this.config.agents.filter((a) => a.enabled !== false);
+    this.judge = this.config.judge ?? null;
+    this.interactive = opts.interactive === true;
+    this.attachments = opts.attachments ?? [];
+    if (!this.contestants.length) throw new Error('No agent is enabled for this run');
+    const ids = [...this.contestants, ...(this.judge ? [this.judge] : [])].map((a) => a.id);
+    const twice = ids.find((id, i) => ids.indexOf(id) !== i);
+    if (twice) throw new Error(`Agent id "${twice}" is used twice`);
+    if (!opts.prompt.trim()) throw new Error('The prompt is empty');
+    const factory = opts.agentFactory ?? createAgent;
+    const all = [...this.contestants, ...(this.judge ? [this.judge] : [])];
+    for (const a of all) this.agents.set(a.id, factory(a));
+
+    const id = opts.runId ?? newRunId();
+    const testCommand = this.config.mode === 'solve' ? this.config.test.command : '';
+    const agentState = (a: AgentConfig, role: AgentState['role']): AgentState => ({
+      id: a.id, label: agentLabel(a), type: a.type, role, provider: a.provider ?? a.type, model: a.model ?? '', effort: a.effort ?? '',
+      status: 'idle', activity: '', usage: emptyUsage(), auto: isAuto(a), models: [],
+    });
+    this.state = {
+      id,
+      parent: opts.parent,
+      prompt: opts.prompt,
+      mode: this.config.mode,
+      workspace: path.resolve(opts.workspace),
+      runDir: path.resolve(opts.runDir),
+      sandboxRoot: path.resolve(this.config.sandbox.root ? path.join(this.config.sandbox.root, id) : defaultSandboxRoot(id)),
+      testCommand,
+      startedAt: Date.now(),
+      status: 'running',
+      phases: [],
+      agents: [
+        ...this.contestants.map((a) => agentState(a, 'contestant')),
+        ...(this.judge ? [agentState(this.judge, 'judge')] : []),
+      ],
+      candidates: [],
+      reviews: [],
+      votes: [],
+      routing: this.config.routing,
+      clarifications: [],
+      notes: [],
+      log: [],
+    };
+    this.ctx = {
+      task: opts.context ? `${opts.prompt.trim()}\n\n${opts.context.trim()}` : opts.prompt,
+      mode: this.config.mode,
+      workspace: this.state.workspace,
+      testCommand,
+      diffChars: this.config.limits.diffChars,
+      labels: Object.fromEntries(all.map((a) => [a.id, agentLabel(a)])),
+      clarifications: this.state.clarifications,
+    };
+    for (const dir of ['transcripts', 'patches', 'tests', 'turns', 'scratch']) {
+      fs.mkdirSync(path.join(this.state.runDir, dir), { recursive: true });
+    }
+  }
+
+  stop(): void {
+    this.aborter.abort();
+  }
+
+  /** The user's reply to `state.pending`: answers by question id, or null to let the agents decide. */
+  answer(answers: Record<string, string> | null): void {
+    const resolve = this.resolveAnswer;
+    this.resolveAnswer = undefined;
+    resolve?.(answers);
+  }
+
+  /**
+   * Something the user says while the run is going. An agent that is working gets it as soon as its
+   * current turn ends, in the same session, and redoes its reply; every later turn carries it too.
+   * `to`: one agent's id, or `all`. Returns undefined when the run is over or the text is empty.
+   */
+  say(text: string, to = 'all', attachments: Attachment[] = []): UserNote | undefined {
+    const body = text.trim() || (attachments.length ? 'See what I attached.' : '');
+    if (!body || this.state.status !== 'running' || this.aborter.signal.aborted) return undefined;
+    const target = this.state.agents.some((a) => a.id === to) ? to : 'all';
+    const note: UserNote = { id: 0, t: Date.now(), text: body, to: target, seenBy: [] };
+    const deliver = (): void => {
+      if (this.state.status !== 'running' || this.aborter.signal.aborted) return;
+      note.id = this.state.notes.length + 1;
+      this.state.notes.push(note);
+      const shown = note.attached?.length ? `${body}\n(attached: ${note.attached.map((x) => x.name).join(', ')})` : body;
+      for (const a of this.state.agents) {
+        if (target === 'all' || target === a.id) this.stream(a.id, 'user', shown);
+      }
+      this.changed();
+    };
+    if (!attachments.length) {
+      deliver();
+      return note;
+    }
+    // The files are copied first: an agent must never be told of an attachment it cannot open yet.
+    this.place(attachments).then(
+      ({ placed, files, texts }) => {
+        if (placed.length) {
+          note.attached = placed;
+          const parts: string[] = [];
+          if (files.length) parts.push('Attached with this message (paths are relative to your working folder unless they start at the root):', ...files);
+          for (const x of texts) parts.push(x);
+          note.attachedText = parts.join('\n');
+        }
+        deliver();
+      },
+      (e: Error) => {
+        this.log('warn', `The attachments of a message could not be placed: ${e.message}`);
+        deliver();
+      },
+    );
+    return note;
+  }
+  private notesFor(agentId: string, onlyNew: boolean): UserNote[] {
+    return this.state.notes.filter((n) => (n.to === 'all' || n.to === agentId) && !(onlyNew && n.seenBy.includes(agentId)));
+  }
+
+  private static noteLines(notes: UserNote[]): string {
+    return notes.map((n) => `- ${(n.attachedText ? `${n.text}\n${n.attachedText}` : n.text).replace(/\n/g, '\n  ')}`).join('\n');
+  }
+
+  // ---------------------------------------------------------------- plumbing
+
+  private save(): void {
+    try {
+      const file = path.join(this.state.runDir, 'state.json');
+      fs.writeFileSync(file + '.tmp', JSON.stringify(this.state, null, 1));
+      fs.renameSync(file + '.tmp', file);
+    } catch {
+      /* a full disk must not take the run down; the next save tries again */
+    }
+  }
+
+  private changed(): void {
+    this.save();
+    this.emit('event', { type: 'state', state: this.state } satisfies ArenaEvent);
+  }
+
+  private log(level: 'info' | 'warn' | 'error', text: string): void {
+    this.state.log.push({ t: Date.now(), level, text });
+    if (this.state.log.length > 500) this.state.log.shift();
+    this.changed();
+  }
+
+  private stream(agentId: string, kind: StreamItem['kind'], text: string): void {
+    this.push(agentId, { t: Date.now(), kind, text });
+  }
+
+  private push(agentId: string, item: StreamItem): void {
+    const clipped = item.text.length > 20000 ? { ...item, text: item.text.slice(0, 20000) + '\n… (cut)' } : item;
+    try {
+      fs.appendFileSync(path.join(this.state.runDir, 'transcripts', `${agentId}.jsonl`), JSON.stringify(clipped) + '\n');
+    } catch {
+      /* the live view still gets it */
+    }
+    this.emit('event', { type: 'stream', agentId, item: clipped } satisfies ArenaEvent);
+  }
+
+  private check(): void {
+    if (this.aborter.signal.aborted) throw new Stopped();
+  }
+
+  private agentState(id: string): AgentState {
+    return this.state.agents.find((a) => a.id === id)!;
+  }
+
+  private setAgent(id: string, status: AgentState['status'], activity: string): void {
+    const a = this.agentState(id);
+    a.status = status;
+    a.activity = activity;
+    this.changed();
+  }
+
+  private async phase<T>(name: PhaseName, round: number, fn: (p: PhaseState) => Promise<T>): Promise<T> {
+    this.check();
+    const p: PhaseState = { name, round, status: 'running', startedAt: Date.now() };
+    this.state.phases.push(p);
+    this.changed();
+    try {
+      const v = await fn(p);
+      if (p.status === 'running') p.status = 'done';
+      return v;
+    } catch (e) {
+      p.status = 'failed';
+      p.note = e instanceof Stopped ? 'stopped' : (e as Error).message;
+      throw e;
+    } finally {
+      p.endedAt = Date.now();
+      this.changed();
+    }
+  }
+
+  private skip(name: PhaseName, round: number, note: string): void {
+    const now = Date.now();
+    this.state.phases.push({ name, round, status: 'skipped', startedAt: now, endedAt: now, note });
+    this.changed();
+  }
+
+  /** One agent turn, with retries. Never throws for an agent failure; throws only when the run was stopped. */
+  private async turn(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean): Promise<TurnResult> {
+    this.check();
+    const agent = this.agents.get(agentId)!;
+    // A seat on auto takes the model this kind of step calls for; any other seat keeps its own.
+    const refused = this.refused.get(agentId) ?? [];
+    this.refused.set(agentId, refused);
+    const own: ModelChoice = { model: agent.config.model === 'auto' ? '' : agent.config.model ?? '', effort: agent.config.effort };
+    let pick = chooseFor(agent.config, job, this.config.routing, refused) ?? (this.fellBack.has(agentId) ? fallbackFor(agent.config, job, this.config.routing, refused) : undefined);
+    const using = (): string => (pick ? describeChoice(pick.choice) : describeChoice(own));
+    const announce = (): void => {
+      if (!pick) return;
+      this.agentState(agentId).using = describeChoice(pick.choice);
+      const why = this.fellBack.has(agentId) ? `in place of the ${describeChoice(own)}, which this account cannot use` : `the ${pick.tier} model of this seat`;
+      this.stream(agentId, 'info', `${JOB_LABEL[job]}: ${describeChoice(pick.choice)} (${why})`);
+    };
+    const n = String(++this.turnNo).padStart(2, '0');
+    const base = path.join(this.state.runDir, 'turns', `${n}-${agentId}-${what.replace(/[^a-z0-9]+/gi, '-')}`);
+    fs.writeFileSync(base + '.prompt.md', prompt);
+    this.setAgent(agentId, 'working', what);
+    this.stream(agentId, 'phase', what);
+    announce();
+
+    // A session belongs to one model: a step done by another model starts its own.
+    let key = `${agentId}\n${cwd}\n${pick?.choice.model ?? ''}`;
+    // What the user said so far goes into every prompt: an agent may have no memory of earlier turns.
+    const withNotes = (): string => {
+      const notes = this.notesFor(agentId, false);
+      for (const n of notes) if (!n.seenBy.includes(agentId)) n.seenBy.push(agentId);
+      if (!notes.length) return prompt;
+      return `${prompt}\n\n# Messages from the user during this run\n\nThe user sent these after the run started. They are part of the task; where they differ from the task above, they win.\n\n${Arena.noteLines(notes)}\n`;
+    };
+    const once = async (text: string): Promise<TurnResult> => {
+      let r: TurnResult;
+      try {
+        r = await agent.run({
+          prompt: text,
+          cwd,
+          readOnly,
+          resume: this.sessions.get(key),
+          model: pick?.choice.model,
+          effort: pick?.choice.effort,
+          timeoutMs: this.config.limits.agentTimeoutSec * 1000,
+          signal: this.aborter.signal,
+          workspace: this.state.workspace,
+          scratchDir: path.join(this.state.runDir, 'scratch'),
+          onEvent: (item) => this.push(agentId, item),
+        });
+      } catch (e) {
+        r = { ok: false, text: '', error: `adapter error: ${(e as Error).message}` };
+      }
+      const st = this.agentState(agentId);
+      const name = using();
+      st.models ??= [];
+      let per = st.models.find((m) => m.model === name);
+      if (!per) st.models.push((per = { model: name, jobs: [], usage: emptyUsage() }));
+      if (!per.jobs.includes(job)) per.jobs.push(job);
+      for (const u of [st.usage, per.usage]) {
+        u.inputTokens += r.usage?.inputTokens ?? 0;
+        u.outputTokens += r.usage?.outputTokens ?? 0;
+        u.costUsd += r.usage?.costUsd ?? 0;
+        u.turns += r.usage?.turns ?? 1;
+      }
+      return r;
+    };
+
+    let result: TurnResult = { ok: false, text: '', error: 'not run' };
+    for (let attempt = 0; attempt <= this.config.limits.retries; attempt++) {
+      const sent = withNotes();
+      if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
+      result = await once(sent);
+      if (this.aborter.signal.aborted) break;
+      if (result.ok) {
+        if (result.sessionId) this.sessions.set(key, result.sessionId);
+        break;
+      }
+      // A session that cannot be resumed must not fail the retry too: start the next attempt fresh.
+      this.sessions.delete(key);
+      // The account cannot use this model: take the seat's next one, and do not count it as a failed attempt.
+      if (modelRefused(result.error ?? '')) {
+        const was = pick ? pick.choice : own;
+        refused.push(was);
+        // A seat on auto takes its next strength; a seat with a fixed model takes a stand-in from its tool.
+        const auto = isAuto(agent.config);
+        const next = auto ? chooseFor(agent.config, job, this.config.routing, refused) : fallbackFor(agent.config, job, this.config.routing, refused);
+        if (next && !sameChoice(next.choice, was)) {
+          if (!auto) this.fellBack.add(agentId);
+          this.stream(agentId, 'info', `This account cannot use the ${describeChoice(was)} (${result.error ?? ''}). Using ${describeChoice(next.choice)} instead, for the rest of the run.`);
+          pick = next;
+          key = `${agentId}\n${cwd}\n${pick.choice.model}`;
+          announce();
+          attempt--;
+          continue;
+        }
+      }
+      const more = attempt < this.config.limits.retries;
+      this.stream(agentId, 'error', `${what} failed: ${result.error ?? 'unknown error'}${more ? ' (trying again)' : ''}`);
+    }
+
+    // The user wrote while this agent was working: hand it over now, in the same session, and take the
+    // new reply in place of the old one. A few rounds at most, so a stream of messages cannot hold the run.
+    for (let extra = 1; extra <= 5 && result.ok && !this.aborter.signal.aborted; extra++) {
+      const fresh = this.notesFor(agentId, true);
+      if (!fresh.length) break;
+      for (const n of fresh) n.seenBy.push(agentId);
+      this.setAgent(agentId, 'working', `${what} (taking in your message)`);
+      this.stream(agentId, 'phase', 'taking in your message');
+      const files = readOnly ? 'This turn is still read-only: change no files.' : 'Change your work in this folder where the message calls for it.';
+      const again = 'Then give your reply to the instructions above again, complete and in the same format. It replaces your earlier reply.';
+      const said = `The user sent this while you were working:\n\n${Arena.noteLines(fresh)}\n\nIt is part of the task; where it differs from the task, it wins. ${files}`;
+      // Without a session to resume the agent remembers nothing, so it gets the whole prompt again.
+      const follow = this.sessions.has(key)
+        ? `${said} ${again}`
+        : `${withNotes()}\n\n# While you were working\n\nYou already worked on this in this folder and what you did is still here. ${said} Continue from what is there. ${again}`;
+      fs.writeFileSync(`${base}.note-${extra}.prompt.md`, follow);
+      const next = await once(follow);
+      if (this.aborter.signal.aborted) break;
+      if (!next.ok) {
+        this.stream(agentId, 'error', `Could not take in your message (${next.error ?? 'unknown error'}); the earlier reply stands.`);
+        break;
+      }
+      if (next.sessionId) this.sessions.set(key, next.sessionId);
+      result = next;
+    }
+    fs.writeFileSync(base + '.reply.md', result.ok ? result.text : `FAILED: ${result.error}\n\n${result.text}`);
+    this.setAgent(agentId, result.ok ? 'idle' : 'failed', result.ok ? '' : `${what} failed: ${result.error ?? ''}`);
+    this.check();
+    return result;
+  }
+
+  private ready(kind?: Candidate['kind']): Candidate[] {
+    return this.state.candidates.filter((c) => c.status === 'ready' && (!kind || c.kind === kind));
+  }
+
+  private get solving(): boolean {
+    return this.config.mode === 'solve';
+  }
+
+  // ------------------------------------------------------------------ phases
+
+  async run(): Promise<RunState> {
+    this.changed();
+    try {
+      if (this.state.parent !== undefined && this.judge) {
+        // A follow-up goes to the judge first, alone: it may be answered without anyone else.
+        await this.setup([this.judge.id], 0, false);
+        await this.route();
+        if (this.state.reply) {
+          this.state.status = 'done';
+          return this.state;
+        }
+        await this.setup(this.contestants.map((a) => a.id), 1, true);
+      } else {
+        await this.setup([...this.contestants.map((a) => a.id), ...(this.judge ? [this.judge.id] : [])], 0, true);
+        await this.intake();
+      }
+      await this.propose();
+      if (!this.ready().length) {
+        const why = this.state.candidates.map((c) => `${c.author}: ${c.error ?? 'failed'}`).join('; ');
+        throw new Error(`No agent produced a usable result. ${why}`);
+      }
+      await this.testAll(this.ready('proposal'), 0);
+      if (this.ready().length >= 2 && this.alive.size >= 2) {
+        await this.review();
+        await this.triage();
+        await this.converge();
+      } else {
+        this.skip('review', 0, 'only one candidate');
+      }
+      // Picking by hand: nobody names a winner, so there is nothing to write up or to put on a branch yet.
+      if (this.solving && this.config.apply === 'manual') this.skip('judge', 0, 'you pick the result yourself');
+      else await this.decide();
+      await this.writeup();
+      await this.branch();
+      this.state.status = 'done';
+    } catch (e) {
+      if (e instanceof Stopped || this.aborter.signal.aborted) {
+        this.state.status = 'stopped';
+      } else {
+        this.state.status = 'failed';
+        this.state.error = (e as Error).message;
+      }
+    } finally {
+      this.state.endedAt = Date.now();
+      for (const a of this.state.agents) {
+        if (a.status === 'working') a.status = this.state.status === 'stopped' ? 'idle' : 'failed';
+        else if (a.status === 'idle' && this.state.status === 'done') a.status = 'done';
+        if (a.status !== 'failed') a.activity = '';
+      }
+      this.changed();
+    }
+    return this.state;
+  }
+
+  /** Make the copies of `ids`. `last`: nobody else gets one after this, so a run without any contestant's copy ends here. */
+  private async setup(ids: string[], round: number, last: boolean): Promise<void> {
+    await this.phase('setup', round, async () => {
+      const before = new Set(this.sandboxes.values());
+      await Promise.all(
+        ids.map(async (id) => {
+          const dir = path.join(this.state.sandboxRoot, id);
+          this.setAgent(id, 'working', 'getting its own copy of the project');
+          try {
+            await createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link });
+            if (this.config.sandbox.setup) {
+              this.setAgent(id, 'working', 'running the setup command');
+              const r = await runProcess(this.config.sandbox.setup, [], {
+                cwd: dir,
+                shell: true,
+                env: { ...process.env, ...this.harnessEnv(dir, id) },
+                timeoutMs: this.config.sandbox.setupTimeoutSec * 1000,
+                signal: this.aborter.signal,
+              });
+              if (r.code !== 0) throw new Error(`setup command failed (exit ${r.code}): ${tail(r.stderr || r.stdout, 500).trim()}`);
+              await markBase(dir);
+            }
+            this.sandboxes.set(id, dir);
+            this.setAgent(id, 'idle', '');
+          } catch (e) {
+            this.setAgent(id, 'failed', `could not prepare a copy: ${(e as Error).message}`);
+            this.stream(id, 'error', `Could not prepare a copy of the project: ${(e as Error).message}`);
+          }
+        }),
+      );
+      this.check();
+      if (last && !this.contestants.some((a) => this.sandboxes.has(a.id))) {
+        const why = this.state.agents.map((a) => a.activity).filter(Boolean)[0] ?? '';
+        throw new Error(`Could not prepare a copy of the project for any agent. ${why}`);
+      }
+      if (!this.attached) {
+        if (!this.sandboxes.size) return;
+        await this.attach();
+        this.attached = true;
+        return;
+      }
+      // Copies made after the attachments were placed take them from a copy that has them.
+      const from = [...before].map((d) => path.join(d, '.arena', 'attachments')).find((d) => fs.existsSync(d));
+      if (!from) return;
+      for (const dir of this.sandboxes.values()) {
+        if (!before.has(dir)) await fs.promises.cp(from, path.join(dir, '.arena', 'attachments'), { recursive: true });
+      }
+    });
+  }
+
+  /**
+   * A follow-up: the judge reads it and decides how much work it needs. It may answer a question
+   * itself (the run ends with that answer), give a small change to one agent, or call everyone.
+   * It also asks the user what must be asked, as at the start of any run.
+   */
+  private async route(): Promise<void> {
+    const judge = this.judge!;
+    const dir = this.sandboxes.get(judge.id);
+    if (!dir) return;
+    await this.phase('ask', 0, async (p) => {
+      const canAsk = this.interactive && this.config.ask !== 'never';
+      const result = await this.turn(judge.id, 'ask', 'reading your follow-up', routePrompt(this.ctx, this.contestants.map((a) => a.id), canAsk), dir, true);
+      await discardChanges(dir);
+      if (!result.ok) {
+        p.note = `the judge could not be asked: ${result.error ?? ''}`;
+        this.log('warn', `The judge could not read the follow-up (${result.error ?? 'no reply'}); every agent works on it.`);
+        this.setAgent(judge.id, 'idle', '');
+        return;
+      }
+      const j = extractJson(result.text) ?? {};
+      const why = typeof j.why === 'string' ? j.why.trim() : '';
+      const others = (keep?: string): void => {
+        for (const a of this.contestants) if (a.id !== keep) this.agentState(a.id).skipped = true;
+      };
+      if (j.handle === 'answer') {
+        const text = withoutJson(result.text).trim() || (typeof j.answer === 'string' ? j.answer.trim() : '');
+        if (text) {
+          this.state.route = { handle: 'answer', why };
+          this.state.reply = { by: judge.id, text };
+          others();
+          p.note = 'the judge answered it';
+          this.changed();
+          return;
+        }
+      }
+      const pick = j.handle === 'one' ? this.contestants.find((a) => a.id === j.agent) : undefined;
+      if (pick && this.contestants.length > 1) {
+        others(pick.id);
+        this.contestants = [pick];
+        this.state.route = { handle: 'one', agent: pick.id, why };
+        p.note = `${agentLabel(pick)} takes it alone`;
+        this.log('info', `The judge gave the follow-up to ${agentLabel(pick)} alone${why ? `: ${why}` : '.'}`);
+      } else {
+        this.state.route = { handle: 'all', why };
+      }
+      this.changed();
+      const questions = canAsk ? parseQuestions(j.questions) : [];
+      if (questions.length) await this.askUser('start', questions);
+    });
+  }
+
+  /**
+   * Put what the user attached where every agent can read it, and name it in the task. A file of
+   * the project that the copies already hold is named by its path; anything else is copied into
+   * `.arena/attachments/` of every copy, which is never part of an agent's changes.
+   */
+  private async attach(): Promise<void> {
+    if (!this.attachments.length) return;
+    const { placed, files, texts } = await this.place(this.attachments);
+    if (!placed.length) return;
+    const parts = ['# Attached by the user', '', 'The user attached these to the task. Read them: they are part of it.'];
+    if (files.length) parts.push('', 'Paths are relative to your working folder unless they start at the root:', '', ...files);
+    for (const x of texts) parts.push('', x);
+    this.ctx.task = `${this.ctx.task.trim()}\n\n${parts.join('\n')}`;
+    this.state.attachments = placed;
+    this.changed();
+    this.log('info', `Attached: ${placed.map((p) => p.name).join(', ')}`);
+  }
+
+  /** Copy attachments to where every agent can read them, and word them for a prompt. */
+  private async place(list: Attachment[]): Promise<{ placed: Attached[]; files: string[]; texts: string[] }> {
+    const dirs = [...this.sandboxes.values()];
+    const files: string[] = [];
+    const texts: string[] = [];
+    const placed: Attached[] = [];
+    const taken = this.attachedNames;
+    for (const a of list) {
+      if (a.text !== undefined) {
+        const fence = a.text.includes('```') ? '~~~~' : '```';
+        texts.push(`${a.from ? `Text the user selected in ${a.from}` : `Text from the user (${a.name})`}:\n\n${fence}\n${a.text.replace(/\s+$/, '')}\n${fence}`);
+        placed.push({ name: a.name, kind: 'text', where: '', text: a.text, from: a.from });
+        continue;
+      }
+      if (!a.path) continue;
+      const src = path.resolve(a.path);
+      let st: fs.Stats;
+      try {
+        st = await fs.promises.stat(src);
+      } catch {
+        this.log('warn', `An attached file was not found and is left out: ${a.path}`);
+        continue;
+      }
+      const kind = st.isDirectory() ? 'folder' : /\.(png|jpe?g|gif|webp|bmp)$/i.test(src) ? 'image' : 'file';
+      const rel = path.relative(this.state.workspace, src);
+      const inProject = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+      let where: string;
+      if (inProject && dirs.every((d) => fs.existsSync(path.join(d, rel)))) {
+        where = rel.split(path.sep).join('/');
+      } else {
+        const size = await sizeOf(src, ATTACH_LIMIT);
+        if (size > ATTACH_LIMIT) {
+          // Too large to copy for every agent: they read it where it is.
+          where = src;
+        } else {
+          const base = path.basename(src);
+          let name = base;
+          for (let n = 2; taken.has(name); n++) name = `${n}-${base}`;
+          taken.add(name);
+          where = `.arena/attachments/${name}`;
+          try {
+            for (const d of dirs) {
+              await fs.promises.cp(src, path.join(d, '.arena', 'attachments', name), { recursive: true, filter: (s) => !SKIP_IN_ATTACHED.has(path.basename(s)) });
+            }
+          } catch (e) {
+            this.log('warn', `An attachment could not be copied and is left out: ${a.path} (${(e as Error).message})`);
+            continue;
+          }
+        }
+      }
+      const hint = kind === 'image' ? 'an image: look at it with your image or file tool' : kind === 'folder' ? 'a folder' : 'a file';
+      files.push(`- \`${where}${kind === 'folder' ? '/' : ''}\` (${hint})`);
+      placed.push({ name: a.name, kind, where, path: src });
+    }
+    return { placed, files, texts };
+  }
+
+  private harnessEnv(sandbox: string, candidate: string): Record<string, string> {
+    return {
+      ARENA_WORKSPACE: this.state.workspace,
+      ARENA_SANDBOX: sandbox,
+      ARENA_CANDIDATE: candidate,
+      ARENA_RUN_DIR: this.state.runDir,
+    };
+  }
+
+  /** Record an agent's copy as a candidate. */
+  private async capture(c: Candidate, result: TurnResult, label: string): Promise<void> {
+    c.summary = result.text;
+    if (!result.ok) {
+      c.status = 'failed';
+      c.error = result.error;
+      return;
+    }
+    if (this.solving) {
+      const snap = await snapshot(c.sandbox, label);
+      c.patchFile = path.join(this.state.runDir, 'patches', `${c.id}.patch`);
+      fs.writeFileSync(c.patchFile, snap.patch);
+      c.commit = snap.commit;
+      c.changedFiles = snap.changedFiles;
+      c.insertions = snap.insertions;
+      c.deletions = snap.deletions;
+      this.stream(c.author, 'info', `${c.id} recorded: ${c.changedFiles.length} file${c.changedFiles.length === 1 ? '' : 's'} changed, +${c.insertions} -${c.deletions}`);
+    } else if (await discardChanges(c.sandbox)) {
+      this.stream(c.author, 'info', 'Files changed during a read-only turn were restored.');
+    }
+    c.status = 'ready';
+  }
+
+  /** Put the judge's questions to the user and wait. Answers become part of the task for every later turn. */
+  private async askUser(stage: 'start' | 'merge', questions: UserQuestion[]): Promise<void> {
+    if (!questions.length || !this.judge) return;
+    this.state.pending = { stage, questions, askedAt: Date.now() };
+    this.setAgent(this.judge.id, 'idle', 'waiting for your answer');
+    this.stream(this.judge.id, 'info', `Asked you ${questions.length} question${questions.length === 1 ? '' : 's'}: ${questions.map((q) => q.question).join(' / ')}`);
+    let answers: Record<string, string> | null;
+    try {
+      answers = await new Promise<Record<string, string> | null>((resolve, reject) => {
+        const onAbort = (): void => reject(new Stopped());
+        this.aborter.signal.addEventListener('abort', onAbort, { once: true });
+        this.resolveAnswer = (a) => {
+          this.aborter.signal.removeEventListener('abort', onAbort);
+          resolve(a);
+        };
+      });
+    } finally {
+      this.state.pending = undefined;
+      this.agentState(this.judge.id).activity = '';
+    }
+    let given = 0;
+    for (const q of questions) {
+      const a = answers?.[q.id]?.trim();
+      if (!a) continue;
+      given++;
+      this.state.clarifications.push({ question: q.question, answer: a, by: 'user' });
+    }
+    this.stream(this.judge.id, 'info', given ? `You answered ${given} of ${questions.length}.` : 'You left it to the agents.');
+    this.changed();
+  }
+
+  private get judgeAsks(): boolean {
+    return this.interactive && this.judge !== null && this.sandboxes.has(this.judge.id);
+  }
+
+  /** Before any work: the judge decides whether the user must be asked anything. */
+  private async intake(): Promise<void> {
+    if (this.config.ask === 'never' || !this.judgeAsks) return;
+    const judge = this.judge!;
+    await this.phase('ask', 0, async (p) => {
+      const dir = this.sandboxes.get(judge.id)!;
+      const active = this.contestants.filter((a) => this.sandboxes.has(a.id)).map((a) => a.id);
+      const result = await this.turn(judge.id, 'ask', 'deciding what to ask you', intakePrompt(this.ctx, active), dir, true);
+      await discardChanges(dir);
+      const questions = result.ok ? parseQuestions(extractJson(result.text)?.questions) : [];
+      if (!result.ok) {
+        p.note = `the judge could not be asked: ${result.error ?? ''}`;
+        this.log('warn', `The judge could not decide what to ask (${result.error ?? 'no reply'}); starting without questions.`);
+        // A judge that failed here may well work later; do not leave it marked failed.
+        this.setAgent(judge.id, 'idle', '');
+        return;
+      }
+      if (!questions.length) {
+        p.note = 'nothing to ask';
+        return;
+      }
+      await this.askUser('start', questions);
+    });
+  }
+
+  /** Before the common solution: the judge sorts the questions the agents raised, and asks the user what is left. */
+  private async triage(): Promise<void> {
+    if (this.config.ask !== 'always' || !this.judgeAsks || !this.raised.length) return;
+    const judge = this.judge!;
+    await this.phase('ask', 1, async (p) => {
+      const dir = this.sandboxes.get(judge.id)!;
+      const result = await this.turn(judge.id, 'ask', 'sorting the agents\' questions', triagePrompt(this.ctx, this.raised, this.ready('proposal')), dir, true);
+      await discardChanges(dir);
+      if (!result.ok) {
+        p.note = `the judge could not sort the questions: ${result.error ?? ''}`;
+        this.setAgent(judge.id, 'idle', '');
+        return;
+      }
+      const j = extractJson(result.text) ?? {};
+      for (const a of Array.isArray(j.answered) ? (j.answered as Record<string, unknown>[]) : []) {
+        if (a && typeof a.question === 'string' && typeof a.answer === 'string' && a.answer.trim()) {
+          this.state.clarifications.push({ question: a.question, answer: a.answer.trim(), by: 'judge' });
+        }
+      }
+      this.changed();
+      const questions = parseQuestions(j.questions);
+      if (!questions.length) {
+        p.note = 'the judge settled the agents\' questions itself';
+        return;
+      }
+      await this.askUser('merge', questions);
+    });
+  }
+
+  private async propose(): Promise<void> {
+    await this.phase('propose', 0, async () => {
+      const active = this.contestants.filter((a) => this.sandboxes.has(a.id));
+      await Promise.all(
+        active.map(async (a) => {
+          const c: Candidate = {
+            id: a.id, author: a.id, kind: 'proposal', round: 0, status: 'building', sandbox: this.sandboxes.get(a.id)!,
+            summary: '', changedFiles: [], insertions: 0, deletions: 0,
+          };
+          this.state.candidates.push(c);
+          this.changed();
+          const others = active.filter((o) => o.id !== a.id).map((o) => o.id);
+          const result = await this.turn(a.id, 'propose', this.solving ? 'solving' : 'answering', proposePrompt(this.ctx, a.id, others), c.sandbox, !this.solving);
+          try {
+            await this.capture(c, result, `proposal by ${a.id}`);
+          } catch (e) {
+            c.status = 'failed';
+            c.error = (e as Error).message;
+          }
+          if (c.status === 'ready') this.alive.add(a.id);
+          else this.stream(a.id, 'error', `No usable ${this.solving ? 'solution' : 'answer'}: ${c.error ?? 'unknown error'}`);
+          this.changed();
+        }),
+      );
+    });
+  }
+
+  private async testAll(candidates: Candidate[], round: number): Promise<void> {
+    if (!this.solving || !this.config.test.command) {
+      if (round === 0) this.skip('test', 0, this.solving ? 'no test command configured' : 'nothing to test in discuss mode');
+      return;
+    }
+    if (!candidates.length) return;
+    await this.phase('test', round, async () => {
+      const one = async (c: Candidate): Promise<void> => {
+        this.check();
+        this.setAgent(c.author, 'working', `testing ${c.id}`);
+        this.stream(c.author, 'phase', `testing ${c.id}`);
+        c.test = await runTests({
+          config: this.config.test,
+          sandbox: c.sandbox,
+          logFile: path.join(this.state.runDir, 'tests', `${c.id}.log`),
+          env: this.harnessEnv(c.sandbox, c.id),
+          signal: this.aborter.signal,
+        });
+        // Whatever the tests wrote into the copy is not part of anyone's solution.
+        await discardChanges(c.sandbox);
+        const failed = c.test.cases.filter((k) => !k.pass).map((k) => k.id);
+        this.stream(
+          c.author,
+          c.test.passed === c.test.total ? 'info' : 'result',
+          `Tests for ${c.id}: ${c.test.passed}/${c.test.total} passed${failed.length ? `. Failing: ${failed.slice(0, 20).join(', ')}` : ''}`,
+        );
+        this.setAgent(c.author, 'idle', '');
+      };
+      if (this.config.test.parallel) await Promise.all(candidates.map(one));
+      else for (const c of candidates) await one(c);
+      this.check();
+    });
+  }
+
+  private async review(): Promise<void> {
+    await this.phase('review', 0, async () => {
+      const all = this.ready('proposal');
+      await Promise.all(
+        [...this.alive].map(async (id) => {
+          const own = all.find((c) => c.author === id);
+          const others = all.filter((c) => c.author !== id);
+          const dir = this.sandboxes.get(id)!;
+          const result = await this.turn(id, 'review', 'reviewing the others', reviewPrompt(this.ctx, id, own, others, all), dir, true);
+          if (await discardChanges(dir)) this.stream(id, 'info', 'Files changed during the review were restored.');
+          if (!result.ok) return;
+          const j = extractJson(result.text);
+          const best = j?.best;
+          for (const question of asStringList(j?.ask_user).slice(0, 4)) this.raised.push({ agentId: id, question });
+          this.state.reviews.push({
+            agentId: id,
+            text: result.text,
+            best: typeof best === 'string' && all.some((c) => c.id === best) ? best : undefined,
+          });
+          this.changed();
+        }),
+      );
+    });
+  }
+
+  /** Who writes the common solution, and a sentence telling them why. */
+  private pickLead(): { id: string; why: string } {
+    const proposals = this.ready('proposal').filter((c) => this.alive.has(c.author));
+    const configured = this.config.lead;
+    if (configured !== 'best' && this.alive.has(configured)) {
+      return { id: configured, why: 'The run is configured to have you write it.' };
+    }
+    if (proposals.some((c) => c.test)) {
+      const top = [...proposals].sort(compareCandidates)[0];
+      return { id: top.author, why: 'Your candidate leads the scoreboard, so it is the starting point.' };
+    }
+    // Nothing was scored: the candidate most reviewers would build on (their own does not count).
+    const tally = new Map<string, number>();
+    for (const r of this.state.reviews) {
+      const c = proposals.find((p) => p.id === r.best);
+      if (c && c.author !== r.agentId) tally.set(c.author, (tally.get(c.author) ?? 0) + 1);
+    }
+    const voted = [...tally.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (voted) return { id: voted[0], why: 'Most reviewers chose your candidate as the one to build on.' };
+    return { id: proposals[0].author, why: 'No candidate stood out, so the first agent writes it.' };
+  }
+
+  private async converge(): Promise<void> {
+    if (this.config.maxRounds < 1) {
+      this.skip('merge', 1, 'maxRounds is 0');
+      return;
+    }
+    const proposals = this.ready('proposal');
+    let lead = this.pickLead();
+    const judge = this.judge;
+    const judgeCanWrite = judge !== null && this.sandboxes.has(judge.id);
+    if (this.config.lead === 'judge' && judge && judgeCanWrite) {
+      lead = { id: judge.id, why: 'The run is configured to have the judge write it.' };
+    } else if (this.config.lead === 'auto' && judge && judgeCanWrite) {
+      // The judge decides whether a common solution is worth writing at all, and who writes it.
+      const decided = await this.phase('plan', 0, async (p) => {
+        const dir = this.sandboxes.get(judge.id)!;
+        const result = await this.turn(judge.id, 'plan', 'deciding whether to merge, and who does it', planPrompt(this.ctx, proposals, this.state.reviews, [...this.alive]), dir, true);
+        await discardChanges(dir);
+        const j = result.ok ? extractJson(result.text) : undefined;
+        const merge = asBool(j?.merge);
+        if (!j || merge === undefined) {
+          p.note = result.ok ? 'no decision could be read; merging as usual' : `the judge could not be asked: ${result.error ?? ''}`;
+          this.setAgent(judge.id, 'idle', '');
+          return undefined;
+        }
+        const named = typeof j.lead === 'string' ? j.lead.trim() : '';
+        const who = named === 'judge' || named === judge.id ? judge.id : this.alive.has(named) ? named : undefined;
+        const why = typeof j.why === 'string' ? j.why.trim() : '';
+        this.state.plan = { merge, lead: merge ? who ?? lead.id : undefined, why };
+        p.note = merge ? `${this.ctx.labels[who ?? lead.id] ?? who ?? lead.id} writes it` : 'no common solution needed';
+        this.stream(judge.id, 'info', merge ? `Decided: ${this.ctx.labels[who ?? lead.id]} writes the common ${this.solving ? 'solution' : 'answer'}. ${why}` : `Decided: no common ${this.solving ? 'solution' : 'answer'} is needed. ${why}`);
+        this.changed();
+        return { merge, who, why };
+      });
+      if (decided && !decided.merge) {
+        this.skip('merge', 1, `the judge saw no need: ${decided.why}`);
+        return;
+      }
+      if (decided?.who) {
+        lead = {
+          id: decided.who,
+          why: decided.who === judge.id ? 'You decided to write it yourself.' : `The judge chose you to write it. ${decided.why}`,
+        };
+      }
+    }
+    const leadDir = this.sandboxes.get(lead.id)!;
+    const leadIsJudge = judge !== null && lead.id === judge.id;
+    let current = proposals.find((c) => c.author === lead.id);
+    let lastVotes: Vote[] = [];
+    let lost: string[] = [];
+
+    for (let round = 1; round <= this.config.maxRounds; round++) {
+      const merged: Candidate = {
+        id: `merged-r${round}`, author: lead.id, kind: 'merged', round, status: 'building', sandbox: leadDir,
+        summary: '', changedFiles: [], insertions: 0, deletions: 0,
+      };
+      const ok = await this.phase('merge', round, async (p) => {
+        this.state.candidates.push(merged);
+        this.changed();
+        const prompt = mergePrompt(this.ctx, lead.id, {
+          round,
+          current,
+          others: proposals.filter((c) => c.author !== lead.id),
+          all: this.ready(),
+          reviews: this.state.reviews,
+          votes: lastVotes,
+          lost,
+          whyLead: lead.why,
+          fromBase: leadIsJudge,
+        });
+        const result = await this.turn(lead.id, 'merge', `writing the common ${this.solving ? 'solution' : 'answer'} (round ${round})`, prompt, leadDir, !this.solving);
+        try {
+          await this.capture(merged, result, `merged round ${round}`);
+        } catch (e) {
+          merged.status = 'failed';
+          merged.error = (e as Error).message;
+        }
+        if (merged.status !== 'ready') {
+          p.status = 'failed';
+          p.note = merged.error;
+          if (this.solving) await discardChanges(leadDir);
+        }
+        this.changed();
+        return merged.status === 'ready';
+      });
+      if (!ok) {
+        this.log('warn', `The common ${this.solving ? 'solution' : 'answer'} could not be written in round ${round}: ${merged.error ?? ''}`);
+        break;
+      }
+      await this.testAll([merged], round);
+      lost = lostCases(merged, proposals);
+
+      lastVotes = await this.phase('vote', round, async () => {
+        const voters = [...this.alive].filter((id) => id !== lead.id);
+        const votes: Vote[] = [];
+        await Promise.all(
+          voters.map(async (id) => {
+            const dir = this.sandboxes.get(id)!;
+            const result = await this.turn(id, 'vote', `voting on ${merged.id}`, votePrompt(this.ctx, id, merged, this.ready(), lost), dir, true);
+            await discardChanges(dir);
+            if (!result.ok) return;
+            const j = extractJson(result.text) ?? {};
+            const blocking = asStringList(j.blocking);
+            // No readable verdict counts as "not approved": agreement must be explicit.
+            const approve = asBool(j.approve) ?? false;
+            const vote: Vote = {
+              agentId: id, candidateId: merged.id, round, approve, blocking,
+              comments: typeof j.comments === 'string' ? j.comments : approve ? '' : 'No verdict could be read from the reply.',
+            };
+            votes.push(vote);
+            this.state.votes.push(vote);
+            this.stream(id, 'info', `${approve ? 'Approved' : 'Did not approve'} ${merged.id}${blocking.length ? ': ' + blocking.join('; ') : ''}`);
+            this.changed();
+          }),
+        );
+        return votes;
+      });
+
+      const best = [...proposals].sort(compareCandidates)[0];
+      const noWorse = !merged.test || !best.test || merged.test.passed >= best.test.passed;
+      if (lastVotes.length > 0 && lastVotes.every((v) => v.approve) && noWorse) {
+        this.consensus = merged.id;
+        this.log('info', `All agents accept ${merged.id}.`);
+        break;
+      }
+      if (!noWorse) this.log('warn', `${merged.id} passes fewer cases than ${best.id}; it cannot be the common solution as it stands.`);
+      current = merged;
+    }
+  }
+
+  /**
+   * Clerical work at the end: a commit message and pull-request text for the winner. Done by the
+   * judge's seat (else the winner's author) with its cheapest model. Nothing is committed or pushed.
+   */
+  private async writeup(): Promise<void> {
+    const winner = this.state.candidates.find((c) => c.id === this.state.verdict?.winner);
+    if (!this.solving || !this.config.writeup || !winner?.patchFile || !winner.changedFiles.length) return;
+    const judgeDir = this.judge ? this.sandboxes.get(this.judge.id) : undefined;
+    const writer = this.judge && judgeDir ? this.judge.id : winner.author;
+    const dir = judgeDir && this.judge ? judgeDir : this.sandboxes.get(winner.author);
+    if (!dir) return;
+    await this.phase('writeup', 0, async (p) => {
+      const result = await this.turn(writer, 'writeup', 'writing the commit message and PR text', writeupPrompt(this.ctx, winner, this.state.verdict!), dir, true);
+      await discardChanges(dir);
+      const j = result.ok ? extractJson(result.text) : undefined;
+      const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+      if (!j || !text(j.commit_message) || !text(j.pr_title)) {
+        p.status = 'failed';
+        p.note = result.ok ? 'the reply held no commit message and title' : result.error;
+        this.log('warn', `No commit message or PR text was written (${p.note ?? ''}). The result itself is not affected.`);
+        // A failed errand must not mark the seat, or the run, as failed.
+        this.setAgent(writer, 'idle', '');
+        return;
+      }
+      this.state.writeup = {
+        by: writer, model: this.agentState(writer).using ?? this.agentState(writer).model, candidateId: winner.id,
+        commit: text(j.commit_message), title: text(j.pr_title), body: text(j.pr_body),
+      };
+      fs.writeFileSync(path.join(this.state.runDir, 'writeup.md'), `# Commit message\n\n${this.state.writeup.commit}\n\n# Pull request title\n\n${this.state.writeup.title}\n\n# Pull request text\n\n${this.state.writeup.body}\n`);
+    });
+  }
+
+  /**
+   * The winner goes on a new branch of the project, by itself: one commit, by the user, on the
+   * commit the project was on. No file of the project changes and nothing is checked out or pushed.
+   */
+  private async branch(): Promise<void> {
+    const winner = this.state.candidates.find((c) => c.id === this.state.verdict?.winner);
+    if (!this.solving || !this.config.branch || !winner?.patchFile || !winner.changedFiles.length) return;
+    const asked = this.state.prompt.trim().split('\n')[0].trim();
+    const message = this.state.writeup?.commit || (asked.length > 72 ? asked.slice(0, 69).trimEnd() + '...' : asked) || 'Agent Arena result';
+    try {
+      const made = await resultBranch({
+        workspace: this.state.workspace, sandbox: winner.sandbox, patchFile: winner.patchFile, message,
+        name: 'arena/' + branchSlug(message.split('\n')[0], this.state.id),
+      });
+      if ('skipped' in made) {
+        this.log('info', `The result was not put on a branch: ${made.skipped}.`);
+        return;
+      }
+      this.state.branch = made;
+      this.log('info', `The result is on the new branch ${made.name}${made.withUncommitted ? ', after a commit that holds what was uncommitted when the run began' : ''}. The project's files and its current branch are unchanged.`);
+    } catch (e) {
+      this.log('warn', `The result could not be put on a branch (${(e as Error).message}). It can still be applied from here.`);
+    }
+    this.changed();
+  }
+
+  private async decide(): Promise<void> {
+    const candidates = this.ready();
+    const ranked = rank(candidates);
+    const fallback = (): Verdict => {
+      if (candidates.length === 1) {
+        return { winner: candidates[0].id, decidedBy: 'only-candidate', consensus: false, reasons: 'It is the only candidate that finished.', risks: [], followups: [] };
+      }
+      const consensus = candidates.find((c) => c.id === this.consensus);
+      if (consensus) {
+        return { winner: consensus.id, decidedBy: 'consensus', consensus: true, reasons: 'Every agent approved it and it passes at least as many cases as any single proposal.', risks: [], followups: [] };
+      }
+      if (candidates.some((c) => c.test)) {
+        const top = ranked[0];
+        return { winner: top.id, decidedBy: 'scoreboard', consensus: false, reasons: `It leads the scoreboard (${top.test?.passed}/${top.test?.total}). The agents did not agree on a common solution.`, risks: [], followups: [] };
+      }
+      const tally = new Map<string, number>();
+      for (const r of this.state.reviews) if (r.best) tally.set(r.best, (tally.get(r.best) ?? 0) + 1);
+      const voted = [...tally.entries()].sort((a, b) => b[1] - a[1])[0];
+      const winner = voted && candidates.some((c) => c.id === voted[0]) ? voted[0] : ranked[0].id;
+      return { winner, decidedBy: 'peer-review', consensus: false, reasons: 'Nothing was scored and the agents did not agree; this is the candidate most reviewers would build on.', risks: [], followups: [] };
+    };
+
+    const judge = this.judge;
+    const judgeDir = judge ? this.sandboxes.get(judge.id) : undefined;
+    if (!judge || !judgeDir) {
+      this.skip('judge', 0, judge ? 'the judge has no copy of the project' : 'no judge configured');
+      this.state.verdict = fallback();
+      this.changed();
+      return;
+    }
+    await this.phase('judge', 0, async (p) => {
+      const own = [...candidates].reverse().find((c) => c.kind === 'merged' && c.author === judge.id)?.id;
+      const prompt = judgePrompt(this.ctx, { candidates, reviews: this.state.reviews, votes: this.state.votes, consensus: this.consensus, own });
+      const result = await this.turn(judge.id, 'judge', 'judging', prompt, judgeDir, true);
+      await discardChanges(judgeDir);
+      const j = result.ok ? extractJson(result.text) : undefined;
+      const winner = typeof j?.winner === 'string' ? candidates.find((c) => c.id === j.winner) : undefined;
+      if (!j || !winner) {
+        p.status = 'failed';
+        p.note = result.ok ? 'the judge did not name one of the candidates' : result.error;
+        this.log('warn', `The judge gave no usable verdict (${p.note}); falling back to the scoreboard and votes.`);
+        this.state.verdict = fallback();
+        return;
+      }
+      const confidence = typeof j.confidence === 'number' && j.confidence >= 0 && j.confidence <= 1 ? j.confidence : undefined;
+      this.state.verdict = {
+        winner: winner.id,
+        decidedBy: 'judge',
+        consensus: this.consensus !== undefined,
+        confidence,
+        reasons: typeof j.reasons === 'string' ? j.reasons : result.text,
+        risks: asStringList(j.risks),
+        followups: asStringList(j.followups),
+      };
+    });
+  }
+}
+
+/** Read a stored transcript (for a view opened after the fact). */
+export function readTranscript(runDir: string, agentId: string, last = 600): StreamItem[] {
+  try {
+    const lines = fs.readFileSync(path.join(runDir, 'transcripts', `${agentId}.jsonl`), 'utf8').split('\n').filter(Boolean);
+    return lines.slice(-last).map((l) => JSON.parse(l) as StreamItem);
+  } catch {
+    return [];
+  }
+}
+
+export function readState(runDir: string): RunState | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(runDir, 'state.json'), 'utf8')) as RunState;
+  } catch {
+    return undefined;
+  }
+}
