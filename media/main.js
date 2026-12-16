@@ -28,6 +28,9 @@
   let laneView = saved.view3 || 'all';
   let sayText = '';
   let sayTo = null; // who the next message goes to; null: the judge while the agents work, else everyone
+  let chatOpen = true; // the conversation above the message box: shown, or folded to its title
+  let chatKeep = { bottom: true, top: 0 }; // where that conversation was scrolled to
+  let chatJump = false; // go to its newest message at the next render, wherever it was scrolled to
   let settingsOpen = false; // the Settings button: the options before a run, the details of a run
   let sayAttachments = []; // what is attached to the message being written under a run
   const latest = {}; // agent id -> the last thing it thought, did or said
@@ -848,6 +851,8 @@
       sayAttachments = [];
       if (live) {
         vscode.postMessage({ type: 'say', text, to, attachments: files });
+        chatOpen = true;
+        chatJump = true;
         render();
       } else {
         // It goes out from here, to the same team, and stays in this conversation.
@@ -1052,7 +1057,15 @@
       el('div', { class: 'row' }, el('span', { class: 'label', text: labelOf(r.by) }), el('span', { class: 'spacer' }),
         r.failed ? null : el('button', { class: 'link', text: 'Copy', onclick: () => vscode.postMessage({ type: 'copy', text: r.text, what: 'The answer' }) })),
       r.failed ? el('div', { class: 'muted', text: r.text }) : prose(r.text));
-    return el('section', { class: 'chat' }, ...mine.map((n) => {
+    const owed = all.filter((n) => !n.inTalk).reduce((k, n) => k + (n.waiting || []).length, 0);
+    const head = el('div', { class: 'row chathead' },
+      el('span', { class: 'sectiontitle', text: 'You and the team' }),
+      el('span', { class: 'muted small', text: `${mine.length} message${mine.length === 1 ? '' : 's'}` }),
+      live && owed ? el('span', { class: 'chatnote muted small' }, el('span', { class: 'spinner' }), el('span', { text: owed === 1 ? 'an answer is coming' : `${owed} answers are coming` })) : null,
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'link', 'aria-expanded': String(chatOpen), title: chatOpen ? 'Fold the conversation away to see more of the agents' : 'Show the conversation', text: chatOpen ? 'Hide' : 'Show', onclick: () => { chatOpen = !chatOpen; chatJump = true; render(); } }));
+    if (!chatOpen) return el('section', { class: 'card chatbox folded' }, head);
+    return el('section', { class: 'card chatbox' }, head, el('div', { class: 'chat', id: 'chatscroll', tabindex: '0', 'aria-label': 'Your conversation with the team' }, ...mine.map((n) => {
       const passed = all.filter((x) => x.about === n.id);
       const quiet = !(n.replies || []).length && !(n.waiting || []).length && !passed.length;
       return [
@@ -1070,7 +1083,7 @@
         waits(n),
         quiet ? el('div', { class: 'chatnote muted small', text: n.seenBy.length ? 'Read by ' + n.seenBy.map(labelOf).join(', ') + '.' : live ? 'Not read by anyone yet.' : 'The run ended before anyone read it.' }) : null,
       ];
-    }).flat(4).filter(Boolean));
+    }).flat(4).filter(Boolean)));
   }
 
   /** How this run was set up, in a few lines. */
@@ -1113,8 +1126,8 @@
       outcomeCard(state),
       state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
       agentsSection(state),
-      chat(state),
-      sayBox(state),
+      // Docked: the conversation scrolls in its own box, so the agents above stay in view while you write.
+      el('div', { class: 'dock' }, chat(state), sayBox(state)),
     ];
   }
 
@@ -1134,13 +1147,20 @@
     for (const lane of lanes.values()) {
       if (lane.body.isConnected) lane.keep = { bottom: lane.body.scrollHeight - lane.body.scrollTop - lane.body.clientHeight < 80, top: lane.body.scrollTop };
     }
+    const chatWas = document.getElementById('chatscroll');
+    if (chatWas) chatKeep = { bottom: chatJump || chatWas.scrollHeight - chatWas.scrollTop - chatWas.clientHeight < 60, top: chatWas.scrollTop };
+    else if (chatJump) chatKeep.bottom = true;
+    chatJump = false;
     const body = host.state ? runView(host.state) : [composer()];
-    app.className = host.state ? 'run' + (laneView === 'all' ? ' wide' : '') : 'compose';
+    const chatting = host.state && chatOpen && (host.state.notes || []).some((n) => !n.via && !n.inTalk);
+    app.className = host.state ? 'run' + (laneView === 'all' ? ' wide' : '') + (chatting ? ' chatting' : '') : 'compose';
     app.replaceChildren(...[notice ? el('div', { class: 'notice ' + notice.level, role: 'status', text: notice.text }) : null, ...body].flat(3).filter(Boolean));
     // Taking a lane out of the page and putting it back resets its scroll; put it where it was.
     for (const lane of lanes.values()) {
       if (lane.body.isConnected) lane.body.scrollTop = lane.keep.bottom ? lane.body.scrollHeight : lane.keep.top;
     }
+    const chatNow = document.getElementById('chatscroll');
+    if (chatNow) chatNow.scrollTop = chatKeep.bottom ? chatNow.scrollHeight : chatKeep.top;
     if (document.scrollingElement) document.scrollingElement.scrollTop = scroll;
     // A re-render must not take the keyboard away from the field being typed in.
     if (focusKey) {
@@ -1171,6 +1191,8 @@
         sayText = '';
         sayTo = null;
         settingsOpen = false;
+        chatOpen = true;
+        chatKeep = { bottom: true, top: 0 };
         sayAttachments = [];
         sayTalk = null;
         talkOpen = null;

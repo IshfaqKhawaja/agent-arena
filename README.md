@@ -282,6 +282,11 @@ model remembered: every step is given everything it needs.
 
 The box at the bottom of a run is for talking to the team while it works. Nothing stops for it.
 
+What you say and what comes back is shown right above that box, as **You and the team**. It stays
+at the bottom of the window and scrolls on its own, and the agents' columns make room for it, so you
+can follow the timeline and read or write to the judge at the same time. **Hide** folds it to its
+title when you want all the room for the agents.
+
 **To the judge** (where the box points when there is a judge): the judge answers right away, beside
 the agents' work. Before it answers it is shown what every agent is doing: its current step, the
 last things it did, the files it has written so far and where to read them, and its result if it

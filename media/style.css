@@ -427,3 +427,16 @@ button.gear.on { border-color: var(--vscode-focusBorder, #0078d4); }
 .passed .said { margin-top: 0; }
 .item.user.byjudge { align-self: flex-start; border-radius: 10px 10px 10px 2px; }
 .promptbar button.gear { margin-left: auto; }
+
+/* The conversation and the message box stay at the bottom of the window; the conversation scrolls in its own box. */
+.dock { position: sticky; bottom: 8px; z-index: 5; display: flex; flex-direction: column; gap: 6px; }
+.dock .saybox { position: static; }
+.chatbox { padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 -8px 20px -12px rgba(0, 0, 0, 0.5); border-radius: 16px; }
+.chatbox.folded { padding-bottom: 8px; }
+.chathead { align-items: center; gap: 10px; flex-wrap: nowrap; }
+.chathead .sectiontitle { margin: 0; }
+.chatbox .chat { max-height: 26vh; min-height: 0; overflow-y: auto; padding: 2px 4px 2px 0; }
+.chatbox .chat > * { flex: none; }
+/* With the conversation open, the agents' columns give it room, so both fit in the window at once. */
+#app.chatting .lane-body { height: calc(74vh - 330px); min-height: 220px; }
+#app.chatting .agentcard > .lane-body { height: auto; min-height: 0; }
