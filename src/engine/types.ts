@@ -69,6 +69,12 @@ export interface TestConfig {
 }
 
 export interface SandboxConfig {
+  /**
+   * How every agent gets the project. `shared`: all work in the project folder itself, each
+   * through a view that keeps its changes apart, and nothing is copied. `copy`: each gets a copy.
+   * `auto` (default): shared where the system can do it, else a copy.
+   */
+  mode: 'auto' | 'shared' | 'copy';
   /** `working` (tracked + untracked files as they are now), `head`, or any git ref. */
   base: string;
   /** Where the copies go. Default: a folder under the system temp dir. Must be outside the workspace. */
@@ -87,6 +93,9 @@ export interface LimitsConfig {
   /** Most characters of one diff pasted into a prompt. The full patch file is always given by path. */
   diffChars: number;
 }
+
+/** With no judge to notice agents going in circles, a conversation without a limit stops here. */
+export const UNWATCHED_TALK_LIMIT = 40;
 
 export interface ArenaConfig {
   /** Empty: every agent tool found on this machine takes part. */
@@ -116,11 +125,16 @@ export interface ArenaConfig {
   writeup: boolean;
   /**
    * After the reviews the agents talk to each other, one at a time: each answers what the others
-   * said about its work and puts its own doubts to them. At most this many messages per agent; 0
-   * turns the discussion off.
+   * said about its work and puts its own doubts to them. `unlimited` (default): for as long as they
+   * have something to settle. A number: at most that many messages per agent. 0 turns it off.
    */
-  discussion: number;
-  /** A discussion the user starts on a topic ends after this many messages, unless it ends by itself first. */
+  discussion: number | 'unlimited';
+  /**
+   * A stop for conversations that have no limit of their own (after the reviews on `unlimited`, and
+   * every discussion the user starts): they end after this many messages. 0 (default): no stop;
+   * the agents, the judge or the user end it. Without a judge nobody watches for a conversation
+   * that goes in circles, so there it still stops after `UNWATCHED_TALK_LIMIT` messages.
+   */
   talkLimit: number;
   /** Put the winning result on a new branch of the project when the run ends (git projects only). */
   branch: boolean;
@@ -383,6 +397,8 @@ export interface RunState {
   workspace: string;
   runDir: string;
   sandboxRoot: string;
+  /** The agents share the project folder (each with its own layer of changes) instead of having a copy each. */
+  shared?: boolean;
   testCommand: string;
   startedAt: number;
   endedAt?: number;

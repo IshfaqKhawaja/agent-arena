@@ -11,15 +11,15 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   ask: 'always',
   mode: 'solve',
   maxRounds: 2,
-  discussion: 2,
-  talkLimit: 12,
+  discussion: 'unlimited',
+  talkLimit: 0,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
   writeup: true,
   branch: true,
   apply: 'approve',
   test: { command: '', timeoutSec: 1800, passScore: 0.5, parallel: false },
-  sandbox: { base: 'working', link: ['node_modules', '.venv', 'venv'], setupTimeoutSec: 900 },
+  sandbox: { mode: 'auto', base: 'working', link: ['node_modules', '.venv', 'venv'], setupTimeoutSec: 900 },
   limits: { agentTimeoutSec: 3600, retries: 1, diffChars: 40000 },
 };
 
@@ -29,10 +29,10 @@ export const SAMPLE_CONFIG = {
   ask: 'always',
   mode: 'solve',
   maxRounds: 2,
-  '// discussion': 'After the reviews the agents talk to each other, one at a time, for at most this many messages each. 0 turns it off.',
-  discussion: 2,
-  '// talkLimit': 'A discussion you start yourself ends after this many messages, unless it ends by itself first.',
-  talkLimit: 12,
+  '// discussion': 'After the reviews the agents talk to each other, one at a time. "unlimited": for as long as they have something to settle. A number: at most that many messages each. 0 turns it off.',
+  discussion: 'unlimited',
+  '// talkLimit': 'Stops a conversation that has no limit of its own after this many messages. 0: no stop (the agents, the judge or you end it).',
+  talkLimit: 0,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
   lead: 'auto',
   '// routing': 'For seats whose model is "auto": how strong a model each step gets (strong, balanced, cheap).',
@@ -43,7 +43,8 @@ export const SAMPLE_CONFIG = {
   '// apply': 'Once a result is picked: approve (you are asked before it goes into your project), auto (it is applied by itself), manual (nobody picks; you choose among the results).',
   apply: 'approve',
   test: { command: '', timeoutSec: 1800, report: '', junit: '', passScore: 0.5, parallel: false },
-  sandbox: { base: 'working', link: ['node_modules', '.venv', 'venv'], setup: '', setupTimeoutSec: 900 },
+  '// sandbox': 'mode: auto (the agents share the project folder, each with its own layer of changes, where the system can do that; else a copy each), shared, or copy.',
+  sandbox: { mode: 'auto', base: 'working', link: ['node_modules', '.venv', 'venv'], setup: '', setupTimeoutSec: 900 },
   limits: { agentTimeoutSec: 3600, retries: 1, diffChars: 40000 },
 };
 
@@ -114,8 +115,8 @@ export function resolveConfig(raw: unknown): ArenaConfig {
     throw new Error('"maxRounds" must be a whole number from 0 to 10');
   }
   const discussion = r.discussion ?? d.discussion;
-  if (typeof discussion !== 'number' || !Number.isInteger(discussion) || discussion < 0 || discussion > 5) {
-    throw new Error('"discussion" must be a whole number from 0 to 5');
+  if (discussion !== 'unlimited' && (typeof discussion !== 'number' || !Number.isInteger(discussion) || discussion < 0 || discussion > 100)) {
+    throw new Error('"discussion" must be "unlimited" or a whole number from 0 to 100');
   }
   const lead = r.lead ?? d.lead;
   if (typeof lead !== 'string') throw new Error('"lead" must be "auto", "best", "judge" or an agent id');
@@ -150,6 +151,7 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   test.command = typeof test.command === 'string' ? test.command.trim() : '';
   const sandbox = section('sandbox', d.sandbox);
   if (!Array.isArray(sandbox.link)) throw new Error('"sandbox.link" must be a list of paths');
+  if (sandbox.mode !== 'auto' && sandbox.mode !== 'shared' && sandbox.mode !== 'copy') throw new Error('"sandbox.mode" must be auto, shared or copy');
   const limits = section('limits', d.limits);
   for (const [name, v] of [
     ['test.timeoutSec', test.timeoutSec],
@@ -162,8 +164,8 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   if (typeof limits.retries !== 'number' || limits.retries < 0) throw new Error('"limits.retries" must be 0 or more');
 
   const talkLimit = r.talkLimit ?? d.talkLimit;
-  if (typeof talkLimit !== 'number' || !Number.isInteger(talkLimit) || talkLimit < 2 || talkLimit > 40) {
-    throw new Error('"talkLimit" must be a whole number from 2 to 40');
+  if (typeof talkLimit !== 'number' || !Number.isInteger(talkLimit) || talkLimit < 0 || talkLimit === 1 || talkLimit > 10000) {
+    throw new Error('"talkLimit" must be 0 (no stop) or a whole number from 2 to 10000');
   }
   return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }

@@ -1,6 +1,6 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { run, tail } from '../proc';
+import { tail } from '../proc';
+import { folderOf, placeIn, runIn } from '../sandbox';
 import type { Agent, AgentConfig, TurnRequest, TurnResult } from '../types';
 import { agentEnv } from './shared';
 
@@ -18,17 +18,14 @@ export class CustomAgent implements Agent {
     const via = this.config.promptVia ?? 'stdin';
     // The prompt file sits inside the agent's copy: many CLIs may only read under their working
     // directory. `.arena/` is excluded from the copy's diffs.
-    const dir = path.join(req.cwd, '.arena');
-    fs.mkdirSync(dir, { recursive: true });
-    const promptFile = path.join(dir, `prompt-${++this.turn}.md`);
-    fs.writeFileSync(promptFile, req.prompt);
+    const promptFile = placeIn(req.cwd, path.join('.arena', `prompt-${++this.turn}.md`), req.prompt);
 
     const model = req.model ?? (this.config.model === 'auto' ? '' : this.config.model ?? '');
     const effort = (req.model !== undefined ? req.effort : this.config.effort) ?? '';
     const fill = (a: string): string =>
       a
         .replaceAll('{promptFile}', promptFile)
-        .replaceAll('{cwd}', req.cwd)
+        .replaceAll('{cwd}', folderOf(req.cwd))
         .replaceAll('{workspace}', req.workspace)
         .replaceAll('{model}', model)
         .replaceAll('{effort}', effort)
@@ -36,8 +33,7 @@ export class CustomAgent implements Agent {
     const args = (this.config.args ?? []).map(fill);
     if (via === 'arg' && !(this.config.args ?? []).some((a) => a.includes('{prompt}'))) args.push(req.prompt);
 
-    const r = await run(this.config.command ?? '', args, {
-      cwd: req.cwd,
+    const r = await runIn(req.cwd, this.config.command ?? '', args, {
       env: {
         ...agentEnv(this.config),
         ARENA_PROMPT_FILE: promptFile,

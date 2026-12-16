@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
-  Arena, CONFIG_FILE, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, killAll, loadConfig,
+  Arena, CONFIG_FILE, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, sandboxExists,
   branchSlug, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
   type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
   JOBS, JOB_LABEL, TIERS, type Job, type Tier,
@@ -26,7 +26,7 @@ interface StartMessage {
   writeup?: boolean;
   branch?: boolean;
   /** After the reviews the agents talk to each other, for at most this many rounds; 0 is off. */
-  discussion?: number;
+  discussion?: number | 'unlimited';
   /** Once a result is picked: ask first, apply by itself, or let the user pick. */
   apply?: 'auto' | 'approve' | 'manual';
   /** Who writes the common solution: auto, best, judge or an agent id from the config file. */
@@ -685,7 +685,8 @@ class Controller {
     }
     if (typeof m.writeup === 'boolean') config.writeup = m.writeup;
     if (typeof m.branch === 'boolean') config.branch = m.branch;
-    if (typeof m.discussion === 'number' && Number.isFinite(m.discussion)) config.discussion = Math.max(0, Math.min(5, Math.round(m.discussion)));
+    if (m.discussion === 'unlimited') config.discussion = 'unlimited';
+    else if (typeof m.discussion === 'number' && Number.isFinite(m.discussion)) config.discussion = Math.max(0, Math.min(100, Math.round(m.discussion)));
     if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
     const applyMode = config.apply;
 
@@ -784,6 +785,10 @@ class Controller {
           this.notice('error', 'That copy was deleted. The patch is still available.');
           return;
         }
+        if (isShared(c.sandbox)) {
+          this.notice('info', 'This agent worked in the project folder itself, so there is no copy to open. "Changes" shows everything it did.');
+          return;
+        }
         await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(c.sandbox), { forceNewWindow: true });
         return;
       case 'diff':
@@ -821,7 +826,7 @@ class Controller {
       } catch {
         // no record of how the run was started: the default applies
       }
-      if (wanted && run.mode === 'solve' && c.patchFile && c.changedFiles.length && fs.existsSync(path.join(c.sandbox, '.git'))) {
+      if (wanted && run.mode === 'solve' && c.patchFile && c.changedFiles.length && sandboxExists(c.sandbox)) {
         const asked = run.prompt.trim().split('\n')[0].trim();
         const message = (asked.length > 72 ? asked.slice(0, 69).trimEnd() + '...' : asked) || 'Agent Arena result';
         try {
@@ -854,7 +859,7 @@ class Controller {
       this.notice('info', `${c.id} changed no files.`);
       return;
     }
-    if (!c.commit || !fs.existsSync(path.join(c.sandbox, '.git'))) {
+    if (!c.commit || !sandboxExists(c.sandbox)) {
       // The copy is gone; the patch file is the record.
       if (c.patchFile) await vscode.window.showTextDocument(vscode.Uri.file(c.patchFile));
       return;

@@ -4,15 +4,19 @@ import * as path from 'node:path';
 import { createAgent } from './agents';
 import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
-import { run as runProcess, tail } from './proc';
+import { tail } from './proc';
 import {
   intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, talkPrompt, triagePrompt, votePrompt, writeupPrompt,
   type PromptContext,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, modelRefused, sameChoice } from './routing';
-import { branchSlug, createSandbox, defaultSandboxRoot, discardChanges, hasChanges, markBase, resultBranch, snapshot } from './sandbox';
+import {
+  branchSlug, createSandbox, defaultSandboxRoot, discardChanges, folderOf, hasChanges, isShared, markBase, pathIn, resultBranch, runIn, sandboxExists, shareable,
+  snapshot,
+} from './sandbox';
 import { compareCandidates, lostCases, rank } from './score';
 import { runTests } from './tests';
+import { UNWATCHED_TALK_LIMIT } from './types';
 import type {
   Attached,
   Attachment,
@@ -124,6 +128,8 @@ export class Arena extends EventEmitter {
   private readonly carry: { copies: Record<string, string>; sessions: Record<string, string> };
   /** Agents working in a copy an earlier run left: it is restored only if it was clean before the turn. */
   private readonly borrowed = new Set<string>();
+  /** Whether this run's agents share the project folder; decided when the first sandbox is made. */
+  private sharing?: Promise<boolean>;
   /** Set while the agents are talking to each other: who takes part. What the user says then is a turn of the conversation. */
   private speakers: string[] | undefined;
   /** The user asked for the conversation to be closed. */
@@ -569,19 +575,20 @@ export class Arena extends EventEmitter {
         ids.map(async (id) => {
           // A discussion carries on where the agent was: in the copy an earlier run of this conversation left.
           const had = this.talking ? this.carry.copies[id] : undefined;
-          if (had && fs.existsSync(path.join(had, '.git'))) {
+          if (had && sandboxExists(had)) {
             this.sandboxes.set(id, had);
             this.borrowed.add(id);
+            if (isShared(had)) this.state.shared = this.ctx.shared = true;
             return;
           }
           const dir = path.join(this.state.sandboxRoot, id);
-          this.setAgent(id, 'working', 'getting its own copy of the project');
           try {
-            await createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link });
+            const shared = await (this.sharing ??= this.decideSharing());
+            this.setAgent(id, 'working', shared ? 'opening the project' : 'getting its own copy of the project');
+            await createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link, shared });
             if (this.config.sandbox.setup) {
               this.setAgent(id, 'working', 'running the setup command');
-              const r = await runProcess(this.config.sandbox.setup, [], {
-                cwd: dir,
+              const r = await runIn(dir, this.config.sandbox.setup, [], {
                 shell: true,
                 env: { ...process.env, ...this.harnessEnv(dir, id) },
                 timeoutMs: this.config.sandbox.setupTimeoutSec * 1000,
@@ -613,9 +620,30 @@ export class Arena extends EventEmitter {
       const from = [...before].map((d) => path.join(d, '.arena', 'attachments')).find((d) => fs.existsSync(d));
       if (!from) return;
       for (const dir of this.sandboxes.values()) {
-        if (!before.has(dir)) await fs.promises.cp(from, path.join(dir, '.arena', 'attachments'), { recursive: true });
+        // A shared sandbox reads the attachments where the run keeps them.
+        if (!before.has(dir) && !isShared(dir)) await fs.promises.cp(from, path.join(dir, '.arena', 'attachments'), { recursive: true });
       }
     });
+  }
+
+  /**
+   * Whether the agents of this run share the project folder (each with its own layer of changes)
+   * or get a copy each. Decided once, by trying it on the project.
+   */
+  private async decideSharing(): Promise<boolean> {
+    const mode = this.config.sandbox.mode;
+    if (mode === 'copy') return false;
+    const why = await shareable(this.state.workspace, this.state.sandboxRoot, this.config.sandbox.base);
+    if (why && mode === 'shared') throw new Error(`The project folder cannot be shared: ${why}. Set "sandbox.mode" to "auto" or "copy".`);
+    if (why) {
+      this.log('info', `Every agent gets a copy of the project: ${why}.`);
+      return false;
+    }
+    this.state.shared = true;
+    this.ctx.shared = true;
+    this.log('info', 'The agents work in the project folder itself. Nothing is copied: each one\'s changes are kept apart, and your files stay as they are.');
+    this.changed();
+    return true;
   }
 
   /**
@@ -723,8 +751,28 @@ export class Arena extends EventEmitter {
       const rel = path.relative(this.state.workspace, src);
       const inProject = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
       let where: string;
-      if (inProject && dirs.every((d) => fs.existsSync(path.join(d, rel)))) {
+      const inViews = dirs.some((d) => isShared(d));
+      if (inProject && dirs.every((d) => pathIn(d, rel) !== undefined && fs.existsSync(pathIn(d, rel)!))) {
         where = rel.split(path.sep).join('/');
+      } else if (inViews) {
+        // Agents that share the project folder have no folder of their own to copy into: one copy, outside the project, for all.
+        const size = await sizeOf(src, ATTACH_LIMIT);
+        if (size > ATTACH_LIMIT) {
+          where = src;
+        } else {
+          const base = path.basename(src);
+          let name = base;
+          for (let n = 2; taken.has(name); n++) name = `${n}-${base}`;
+          taken.add(name);
+          where = path.join(this.state.sandboxRoot, 'attachments', name);
+          try {
+            await fs.promises.mkdir(path.dirname(where), { recursive: true });
+            await fs.promises.cp(src, where, { recursive: true, filter: (s) => !SKIP_IN_ATTACHED.has(path.basename(s)) });
+          } catch (e) {
+            this.log('warn', `An attachment could not be copied and is left out: ${a.path} (${(e as Error).message})`);
+            continue;
+          }
+        }
       } else {
         const size = await sizeOf(src, ATTACH_LIMIT);
         if (size > ATTACH_LIMIT) {
@@ -756,7 +804,7 @@ export class Arena extends EventEmitter {
   private harnessEnv(sandbox: string, candidate: string): Record<string, string> {
     return {
       ARENA_WORKSPACE: this.state.workspace,
-      ARENA_SANDBOX: sandbox,
+      ARENA_SANDBOX: folderOf(sandbox),
       ARENA_CANDIDATE: candidate,
       ARENA_RUN_DIR: this.state.runDir,
     };
@@ -968,11 +1016,14 @@ export class Arena extends EventEmitter {
    */
   private async discuss(): Promise<void> {
     const each = this.config.discussion;
+    const judged = this.judge !== null && this.sandboxes.has(this.judge.id);
     // In the order of the seats, so who opens does not depend on who finished a step first.
     const speakers = this.contestants.map((a) => a.id).filter((id) => this.alive.has(id) && this.sandboxes.has(id));
-    if (each < 1 || speakers.length < 2 || !this.state.reviews.length) return;
+    if (each === 0 || speakers.length < 2 || !this.state.reviews.length) return;
     await this.phase('discuss', 1, async (p) => {
-      await this.converse({ speakers, limit: each * speakers.length, onTopic: false, moderated: false });
+      // Without a number they talk for as long as they need, and the judge watches for a conversation going in circles.
+      if (each === 'unlimited') await this.converse({ speakers, limit: this.openLimit(judged), onTopic: false, moderated: judged });
+      else await this.converse({ speakers, limit: each * speakers.length, onTopic: false, moderated: false });
       p.note = this.talkNote();
     });
   }
@@ -990,7 +1041,7 @@ export class Arena extends EventEmitter {
     const byName = called ? speakers.filter((id) => id.toLowerCase() === called || this.ctx.labels[id].toLowerCase().split(/\s+/)[0] === called) : [];
     const first = this.state.route?.agent ?? (byName.length === 1 ? byName[0] : undefined);
     await this.phase('discuss', 1, async (p) => {
-      await this.converse({ speakers, limit: this.config.talkLimit, onTopic: true, moderated: judge !== undefined, first });
+      await this.converse({ speakers, limit: this.openLimit(judge !== undefined), onTopic: true, moderated: judge !== undefined, first });
       p.note = this.talkNote();
     });
     if (!judge) return;
@@ -1013,6 +1064,11 @@ export class Arena extends EventEmitter {
       this.state.outcome = { by: judge.id, text: withoutJson(result.text).trim(), agreed: asStringList(j.agreed), open: asStringList(j.open), recommend: str(j.recommend), act: str(j.act) };
       this.changed();
     });
+  }
+
+  /** Where a conversation with no limit of its own stops: at the configured stop, or nowhere while a judge is watching it. */
+  private openLimit(watched: boolean): number {
+    return this.config.talkLimit > 0 ? this.config.talkLimit : watched ? Infinity : UNWATCHED_TALK_LIMIT;
   }
 
   private talkNote(): string {
@@ -1057,7 +1113,7 @@ export class Arena extends EventEmitter {
         }
         if (said() >= checkAt) {
           checkAt = said() + lap;
-          const m = await this.moderate(here, o.limit - said());
+          const m = await this.moderate(here, o.limit - said(), o.onTopic);
           if (this.wrap) continue;
           if (m && !m.go) {
             end = { how: 'judge', why: m.why };
@@ -1138,12 +1194,12 @@ export class Arena extends EventEmitter {
   }
 
   /** The judge between turns of a discussion: go on or stop, and who next. undefined when it could not be asked. */
-  private async moderate(here: string[], left: number): Promise<{ go: boolean; next?: string; why: string } | undefined> {
+  private async moderate(here: string[], left: number, onTopic: boolean): Promise<{ go: boolean; next?: string; why: string } | undefined> {
     const judge = this.judge;
     const dir = judge && this.sandboxes.get(judge.id);
     if (!judge || !dir) return undefined;
     const clean = !this.borrowed.has(judge.id) || !(await hasChanges(dir));
-    const result = await this.turn(judge.id, 'ask', 'following the discussion', moderatePrompt(this.ctx, { speakers: here, thread: this.state.talk!, left }), dir, true);
+    const result = await this.turn(judge.id, 'ask', 'following the discussion', moderatePrompt(this.ctx, { speakers: here, thread: this.state.talk!, left, onTopic }), dir, true);
     if (clean) await discardChanges(dir);
     if (!result.ok) {
       // A judge that cannot be asked must not end the conversation: it goes on by the usual order.

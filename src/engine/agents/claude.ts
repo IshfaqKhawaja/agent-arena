@@ -1,4 +1,5 @@
-import { run, tail } from '../proc';
+import { tail } from '../proc';
+import { runIn } from '../sandbox';
 import type { Agent, AgentConfig, StreamItem, TurnRequest, TurnResult } from '../types';
 import { agentEnv, brief } from './shared';
 
@@ -133,8 +134,7 @@ export class ClaudeAgent implements Agent {
       }
     };
 
-    const r = await run(this.config.command ?? 'claude', args, {
-      cwd: req.cwd,
+    const r = await runIn(req.cwd, this.config.command ?? 'claude', args, {
       env,
       input: req.prompt,
       timeoutMs: req.timeoutMs,

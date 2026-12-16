@@ -1,7 +1,7 @@
 # Agent Arena
 
-Give several coding agents the same prompt. Each works in its own private copy of the project, the
-harness scores every result case by case, the agents review each other, one of them writes a common
+Give several coding agents the same prompt. Each works on the project without seeing the others'
+changes and without touching your files, the harness scores every result case by case, the agents review each other, one of them writes a common
 solution, the others vote on it, and a judge names the winner. You look at the scoreboard and the
 diffs and decide what is applied to your workspace.
 
@@ -29,10 +29,10 @@ extension can hand it a task.
 
 | Step | What happens |
 |---|---|
-| Copy | Every agent (and the judge) gets a private copy of the project outside the workspace. In a git project the copy is built on your history, so it stores nothing twice. |
+| Open | Every agent (and the judge) opens the project. On Linux they all work in the project folder itself: nothing is copied, each one's changes are kept in a layer of its own, and your files are not touched. Elsewhere each gets a private copy outside the workspace. |
 | Questions | The judge reads the task and decides whether you must be asked anything first. The run waits for your answer; the answers go to every agent. |
 | Propose | All agents work at the same time, without seeing each other. |
-| Test | The test command runs in every copy. Results are recorded per case. |
+| Test | The test command runs on every agent's result. Results are recorded per case. |
 | Review | Each agent reads the others' diffs, reports and the scoreboard, says what the common solution should keep, and may raise a question only you can decide. |
 | Talk it over | The agents talk to each other, one at a time. Each is handed what the others wrote about its work and everything said so far, and answers directly: concedes a point, defends a choice, asks a question. It goes on until nobody has more to add or the messages you allowed are used. Nothing is changed in this step. |
 | Questions | The judge answers the agents' questions where the evidence settles them, and puts only the rest to you. |
@@ -61,15 +61,16 @@ answers it, Codex reads that answer and replies. There are two places it happens
   its work.
 - **Who speaks next:** an agent a message is put to; otherwise whoever has waited longest and still
   has something to answer.
-- **It ends** when nobody has anything left to answer, or when every agent has had the number of
-  messages you allowed (two each unless you change it).
+- **No fixed length.** It goes on for as long as the agents have something to settle, and ends
+  when nobody has anything left to answer. The judge looks in after every few messages and closes
+  it only when they agree or go in circles.
 - **Who reads it:** the judge when it decides whether to combine the results and when it picks the
   winner, and whoever writes the combined result. An agent that changes its mind about which result
   to build on says so, and that counts from then on.
 
-Choose how much under **Settings → Do the agents talk to each other?** (no, one message each, up to
-two, up to three), with `"discussion": 0` to `5` in the config file, or `--discuss n` on the command
-line.
+If you want it shorter, **Settings → Do the agents talk to each other?** also offers a few messages
+each, one each, or none; in the config file that is `"discussion": "unlimited"` (the default), a
+number of messages per agent, or `0`; on the command line `--discuss n`.
 
 **Whenever you ask for it: a discussion on a topic of yours.**
 
@@ -85,8 +86,8 @@ asks for a discussion becomes one even with Discuss off, because the judge reads
   one in the team.
 - **The judge moderates.** It looks in after every few messages, may name who speaks next, and
   closes the conversation when the agents agree or go in circles.
-- **It ends** when nobody has anything left to answer, when the judge closes it, after 12 messages
-  (`"talkLimit"` in the config file, 2 to 40), or when you press **Wrap up the discussion**.
+- **It ends** when nobody has anything left to answer, when the judge closes it, or when you press
+  **Wrap up the discussion**. There is no limit on the number of messages.
 - **What came of it.** The judge sums it up: what they agreed on, what is still open, what it
   recommends. **Do what they agreed** starts a normal run in the same conversation with the
   instruction shown under the button. **Keep talking** carries the discussion on with what you say
@@ -102,9 +103,16 @@ On screen it is one conversation with each agent's name and colour, who a messag
 is writing now. After the reviews it is called **The agents talked it over** and is folded once the
 run has ended; a discussion you started stays open.
 
-Each message is one agent turn. After the reviews, two agents with two messages each add four turns.
-A discussion of your own costs one turn per message, one judge turn for every four messages or so,
-and one for the summary.
+**What stops a conversation that never settles.** With a judge in the team, the judge: it is told
+to close a conversation that repeats itself. With no judge nobody is watching, so there a
+conversation stops after 40 messages at the latest. If you want a stop of your own in every case,
+set `"talkLimit"` in the config file to a number of messages; a discussion stopped that way has a
+**Let them go on** button.
+
+Each message is one agent turn, and the judge takes one turn for every four messages or so, plus
+one for the summary of a discussion you started. With no limit, a hard question can cost many
+turns: that is the point of it, and **Wrap up the discussion** or **Stop** ends it whenever you
+want.
 
 ### When a result is picked: Approve, Auto or Manual
 
@@ -119,6 +127,52 @@ and one for the summary.
 An applied result has an **Undo** button that takes its changes out of your project again. Only one
 result of a run can be in the project at a time. Applying never commits anything. In a config file
 the setting is `"apply": "approve" | "auto" | "manual"`.
+
+### One folder for everyone, changes kept apart
+
+On Linux the agents do not get copies of the project. Each one works in the project folder itself,
+at its usual path, through a view of its own: the project underneath, read-only, and on top of it a
+private layer that holds only the files that agent changed, added or deleted.
+
+- **Starting takes no time and no disk.** A project of 8 GB (models, a nested `node_modules`, a
+  virtual environment) opens for three agents in about a tenth of a second and 100 KB. Copying it
+  took 8 minutes and 12 GB.
+- **Everything is there.** Dependencies, virtual environments, local data and the files git ignores
+  are in the view as they are in the project, at the same paths. What was installed for the project
+  works for the agents and for the test command; `sandbox.link` is not needed.
+- **Your files are never written.** What an agent changes exists only in its layer until you apply
+  a result. The other agents do not see it, and neither does your editor.
+- **A result is exactly what the agent touched,** compared with what the project had: changed, new
+  and deleted files, tracked by git or not. Files git ignores are left out, as with copies.
+
+The view is made with bubblewrap (the `bwrap` command, present on most Linux desktops; no root
+needed). Before a run the extension tries it on the project: one change made inside a view must not
+reach the project. If that fails, or `bwrap` is missing, every agent gets a copy instead and the
+run's log says why. Copies are also used:
+
+- on macOS and Windows (where the disk supports it, as APFS does, a copied file shares its data with
+  the original until one of them changes);
+- when `sandbox.base` is a commit and not the project as it is now;
+- for a folder inside a larger repository, a linked work tree, and repositories with submodules or
+  a sparse or partial checkout;
+- when you set `"sandbox": { "mode": "copy" }`. `"shared"` insists on sharing and stops the run
+  with the reason when it cannot.
+
+What is different from a copy:
+
+- **The agents see the project as it is, not as it was.** A file you edit while they work changes
+  for them too, unless they already changed it themselves. A result never undoes such an edit: for
+  a file git tracks the result is measured against what git had, so applying it merges or reports a
+  conflict; for a file git does not track the result counts the file as new, and applying it
+  reports that the file is in the way.
+- **The tools run in the project's own path.** Claude Code and Codex read the project's
+  instructions, local settings and memory as they do in your own sessions, their sessions are
+  listed with the project's, and Codex notes the project as trusted.
+- **Only the project folder is layered.** A command that writes somewhere else (a global cache, a
+  database, a container that mounts the project from the host) acts on the real thing. That is the
+  same in a copy.
+- **No root inside a view.** `sudo` and other programs that switch user do not work there.
+- There is no folder to open for an agent: **Changes** shows everything it did.
 
 ### Copies and the result branch
 
@@ -168,7 +222,8 @@ and drop files on it. What is attached shows as chips above the team; × removes
 Every agent finds the attachments in its own copy, and the task names them. A file of the project
 is named by its path. Anything else (a file from outside the project, an ignored file, a pasted
 picture) is copied into `.arena/attachments/` of each copy, which is never part of an agent's
-changes. Something over 200 MB is not copied; the agents read it where it is.
+changes (with a shared folder: one copy for all, outside the project). Something over 200 MB is
+not copied; the agents read it where it is.
 
 ### Models
 
@@ -276,15 +331,15 @@ writes a sample.
   "ask": "always",
   "mode": "solve",
   "maxRounds": 2,
-  "discussion": 2,
-  "talkLimit": 12,
+  "discussion": "unlimited",
+  "talkLimit": 0,
   "lead": "auto",
   "writeup": true,
   "branch": true,
   "apply": "approve",
   "routing": { "review": "cheap" },
   "test": { "command": "pytest --junitxml=report.xml", "junit": "report.xml", "timeoutSec": 1800 },
-  "sandbox": { "base": "working", "link": ["node_modules", ".venv"], "setup": "" },
+  "sandbox": { "mode": "auto", "base": "working", "link": ["node_modules", ".venv"], "setup": "" },
   "limits": { "agentTimeoutSec": 3600, "retries": 1, "diffChars": 40000 },
   "agents": [
     { "id": "mine", "type": "custom", "label": "My agent", "command": "my-agent",
@@ -316,9 +371,10 @@ says who writes the common solution: `auto` (the judge decides whether one is wr
 `best` (always, by the author of the leading candidate), `judge` (always, by the judge), or an agent
 id. `routing` changes the strength a step asks of seats on `auto`: the steps are `ask`, `propose`,
 `review`, `plan`, `merge`, `vote`, `judge` and `writeup`; the strengths `strong`, `balanced` and
-`cheap`. `discussion` is how many messages each agent may add when they talk to each other after reviewing
-(0 to 5; 0 turns it off); `talkLimit` is where a discussion you start yourself ends (2 to 40
-messages). Both run at the strength of the `review` step. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+`cheap`. `discussion` is how long the agents talk to each other after reviewing: `"unlimited"`, a number of
+messages per agent, or 0 for not at all. `talkLimit` stops a conversation that has no limit of its
+own after that many messages; 0 means no stop. The conversation runs at the strength of the
+`review` step. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
 branch the result is saved on.
 
 ### Tests
@@ -339,14 +395,15 @@ The test command runs in each candidate's copy with `ARENA_WORKSPACE`, `ARENA_SA
 A case that only reports a number passes at or above `test.passScore` (default 0.5). Tests run one
 candidate at a time unless `test.parallel` is true.
 
-### Copies of the project
+### How the agents get the project
 
 | Key | Meaning |
 |---|---|
+| `sandbox.mode` | `auto` (default): the agents share the project folder, each with its own layer of changes, where the system can do that; else a copy each. `shared`: share, or stop with the reason. `copy`: always copy. |
 | `sandbox.base` | `working` (default): tracked and untracked files as they are now, minus ignored files. `head` or any git ref: that commit. |
-| `sandbox.link` | Paths symlinked into each copy instead of copied: dependencies, caches, data. Ignored files are not copied, so list here what the tests need. |
-| `sandbox.setup` | A shell command run once in every new copy (install, build). |
-| `sandbox.root` | Where copies go. Default: `<system temp>/agent-arena/<run id>/`. Must be outside the workspace. |
+| `sandbox.link` | Copies only. Paths symlinked into each copy instead of copied: dependencies, caches, data. Ignored files are not copied, so list here what the tests need. |
+| `sandbox.setup` | A shell command run once for every agent before it starts (install, build). What it leaves is not counted as the agent's work. |
+| `sandbox.root` | Where the layers or copies go. Default: `<system temp>/agent-arena/<run id>/`. Must be outside the workspace. |
 
 ## CLI
 
@@ -372,12 +429,14 @@ and reply in `turns/`.
 
 ## What to know before relying on it
 
-- **Cost.** A run is roughly 3 turns per agent, plus up to 2 for talking it over, plus one per extra
-  round, plus 2 to 4 judge turns. Each turn is a full agent session.
+- **Cost.** A run is roughly 3 turns per agent, plus one per message when they talk it over (as many
+  as they need unless you set a limit), plus one per extra round, plus 2 to 4 judge turns and one
+  for every four messages of talk. Each turn is a full agent session.
 - **Overfitting.** Agents see the test cases they are scored on. Keep a second set they never see
   for the final check.
 - **Codex records every folder it runs in** as trusted in `~/.codex/config.toml`. Deleting a run or
-  its sandboxes removes exactly those entries again.
+  its sandboxes removes exactly those entries again. When the agents share the project folder, the
+  folder Codex records is the project itself, and that entry stays.
 - **An exported `ANTHROPIC_API_KEY` overrides the claude.ai login.** If the key is refused, the
   Claude adapter retries with the login and says so in the agent's lane.
 - **A message sent mid-run costs a turn** for every agent that was working when you sent it, because

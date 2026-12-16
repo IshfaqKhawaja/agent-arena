@@ -15,6 +15,15 @@ export interface PromptContext {
   clarifications: Clarification[];
   /** What the agents said to each other after the reviews. Grows during the run. */
   talk: TalkMessage[];
+  /** The agents work in the project folder itself, each through a private view, instead of in copies. */
+  shared?: boolean;
+}
+
+/** What the current directory is, for an agent that is about to work in it. */
+function whereLine(ctx: PromptContext): string {
+  return ctx.shared
+    ? 'The current directory is the project itself, opened in a private view of your own: what you change here stays with you, and neither the real project nor the other agents see it.'
+    : 'The current directory is your own private copy of the project.';
 }
 
 const OUTWARD =
@@ -81,7 +90,7 @@ export function proposePrompt(ctx: PromptContext, self: string, others: string[]
 ${taskBlock(ctx)}
 # How this works
 
-- The current directory is your own private copy of the project. Read whatever you need. Do not change files: this is a research question, and your written answer is the result.
+- ${whereLine(ctx)} Read whatever you need. Do not change files: this is a research question, and your written answer is the result.
 - The others answer independently and you cannot see their work yet. Afterwards each of you reads the others' answers, and together you settle on one common answer.
 - Ground every claim in something you checked (a file and line, a command and its output). Say plainly what you could not verify.
 
@@ -94,9 +103,8 @@ Your answer, then a short list titled "Not verified" with anything you are unsur
 ${taskBlock(ctx)}
 # How this works
 
-- The current directory is your own private copy of the project. Investigate, then implement your solution by editing files here. Change nothing outside this directory, and do not commit, push or publish: the harness records your changes itself.
-- The original project is at ${ctx.workspace}. Treat it as read-only (it is where installed dependencies and local data live).
-- ${OUTWARD}
+- ${whereLine(ctx)} Investigate, then implement your solution by editing files here. Change nothing outside this directory, and do not commit, push or publish: the harness records your changes itself.
+${ctx.shared ? '' : `- The original project is at ${ctx.workspace}. Treat it as read-only (it is where installed dependencies and local data live).\n`}- ${OUTWARD}
 ${testLine(ctx)}- The others work independently and you cannot see their work yet. Afterwards each of you reads the others' solutions and the scoreboard, and together you settle on one common solution.
 - Solve the general problem. A change that special-cases individual test cases will be rejected in review.
 - Leave no scratch files behind: everything left in this directory counts as part of your solution.
@@ -208,7 +216,7 @@ ${threadBlock(ctx, t.thread, t.seen, self)}
 ${stance}
 - Do not repeat what was already said, by you or by anyone. Say only what moves the group forward: a point settled, a point still open, a change of mind.
 - Keep it short: a few short paragraphs at most. If you have nothing new, say so in one line.
-- ${t.left <= 0 ? 'This is the last message of the conversation: say where you stand.' : `At most ${t.left} more message${t.left === 1 ? '' : 's'} will follow yours, so say what matters most.`}
+- ${t.left <= 0 ? 'This is the last message of the conversation: say where you stand.' : Number.isFinite(t.left) ? `At most ${t.left} more message${t.left === 1 ? '' : 's'} will follow yours, so say what matters most.` : 'The conversation has no fixed length: it goes on for as long as there is something to settle, and it ends when all of you have nothing more to add. Do not cut a real point short, and do not keep it going once nothing is left.'}
 
 End your message with a JSON block:
 
@@ -218,8 +226,8 @@ End your message with a JSON block:
 }
 
 /** The judge, between turns of a discussion the user started: does it go on, and who speaks next? */
-export function moderatePrompt(ctx: PromptContext, m: { speakers: string[]; thread: TalkMessage[]; left: number }): string {
-  return `You are the judge, and you are moderating a conversation between ${m.speakers.map((id) => `${who(ctx, id)} (id \`${id}\`)`).join(', ')}. The user asked them to discuss something among themselves.
+export function moderatePrompt(ctx: PromptContext, m: { speakers: string[]; thread: TalkMessage[]; left: number; onTopic: boolean }): string {
+  return `You are the judge, and you are moderating a conversation between ${m.speakers.map((id) => `${who(ctx, id)} (id \`${id}\`)`).join(', ')}. ${m.onTopic ? 'The user asked them to discuss something among themselves.' : `They have each finished their own ${ctx.mode === 'solve' ? 'solution' : 'answer'} to the task below and reviewed the others; now they are talking it over before the common one is decided.`}
 
 ${taskBlock(ctx)}
 # The conversation so far
@@ -229,7 +237,7 @@ ${threadBlock(ctx, m.thread, 0)}
 # What to do
 
 - Do not change files. Do not take part in the discussion yourself.
-- Decide whether the conversation should go on. Stop it when the agents agree, when they are repeating themselves, or when what is left can only be decided by the user. Let it go on while a real point is still being worked out. At most ${m.left} more message${m.left === 1 ? '' : 's'} can follow.
+- Decide whether the conversation should go on. Stop it when the agents agree, when they are repeating themselves, or when what is left can only be decided by the user. Let it go on while a real point is still being worked out.${Number.isFinite(m.left) ? ` At most ${m.left} more message${m.left === 1 ? '' : 's'} can follow.` : ' There is no fixed length: it is for you to end it once it stops being useful, and not before.'}
 - If it goes on, you may name who should speak next: the agent who has a point to answer, or who has said least.
 
 Reply with a JSON block and nothing else that matters:

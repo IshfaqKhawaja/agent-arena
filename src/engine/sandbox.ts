@@ -1,11 +1,22 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { run, tail, type RunResult } from './proc';
+import {
+  BASE_TAG, GIT_ID, ORIGIN_TAG, createShared, gitDirOf, layersWork, recordShared, runInView, sharedAt, sharedDiscard, sharedGit,
+  sharedHasChanges, sharedPath, sharedPlace, wipe,
+} from './layers';
+import { run, tail, type RunOpts, type RunResult } from './proc';
 
 /**
- * A sandbox is a private copy of the project for one agent, outside the workspace, with its own
- * throwaway git repository. A candidate is "the base plus one patch", so it can be rebuilt anywhere.
+ * A sandbox is where one agent works: the project as it was when the run began, plus that agent's
+ * changes and nobody else's, with a throwaway git repository of its own. A candidate is "the base
+ * plus one patch", so it can be rebuilt anywhere.
+ *
+ * There are two kinds. A shared sandbox copies nothing: the agent works in the project folder
+ * itself, through a view that keeps its changes in layers of its own (see layers.ts). Where that is
+ * not possible, the sandbox is a private copy of the project, outside the workspace.
+ *
+ * About the copy:
  *
  * When the project is a git repository, the copy's repository is built on the project's history:
  * it borrows the project's stored objects (nothing is stored twice) and its base commit sits on the
@@ -14,27 +25,53 @@ import { run, tail, type RunResult } from './proc';
  * it is the branch that holds the finished result (`resultBranch`).
  */
 
-const BASE_TAG = 'arena-base';
-/** The project's own commit that a copy was built on, when it was built on the project's history. */
-const ORIGIN_TAG = 'arena-origin';
-
 /** Used for folders that are not git repositories. */
 const SKIP_WITHOUT_GIT = new Set([
   '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.mypy_cache', '.pytest_cache', '.ruff_cache',
   'dist', 'build', 'out', 'target', '.next', '.cache', '.tox', '.gradle', '.idea', '.DS_Store',
 ]);
 
-const GIT_ID = [
-  '-c', 'user.name=Agent Arena',
-  '-c', 'user.email=arena@localhost',
-  '-c', 'commit.gpgsign=false',
-  '-c', 'core.hooksPath=/dev/null',
-  '-c', 'core.autocrlf=false',
-  '-c', 'core.quotePath=false',
-];
-
+/** Git in a folder. For a shared sandbox: on its own repository, which has no files of its own. */
 export function git(dir: string, args: string[], opts: { input?: string; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<RunResult> {
+  if (sharedAt(dir)) return sharedGit(dir, args, opts);
   return run('git', ['-C', dir, ...GIT_ID, ...args], { ...opts, timeoutMs: 10 * 60 * 1000 });
+}
+
+/** Whether the sandbox shares the project folder instead of holding a copy of it. */
+export function isShared(dir: string): boolean {
+  return sharedAt(dir) !== undefined;
+}
+
+/** Whether a sandbox made earlier is still there. */
+export function sandboxExists(dir: string): boolean {
+  return isShared(dir) || fs.existsSync(path.join(dir, '.git'));
+}
+
+/** The folder the agent works in, as the agent sees it: its copy, or the project's own path when the folder is shared. */
+export function folderOf(dir: string): string {
+  return sharedAt(dir)?.workspace ?? dir;
+}
+
+/** Run a command in a sandbox: in the copy, or in the agent's view of the shared folder. */
+export function runIn(dir: string, cmd: string, args: string[], opts: RunOpts = {}): Promise<RunResult> {
+  const s = sharedAt(dir);
+  return s ? runInView(dir, s, cmd, args, opts) : run(cmd, args, { ...opts, cwd: dir });
+}
+
+/** Where a file of the sandbox is on disk, for reading it from outside. Nothing when a shared sandbox's agent deleted it. */
+export function pathIn(dir: string, rel: string): string | undefined {
+  const s = sharedAt(dir);
+  return s ? sharedPath(dir, s, rel) : path.resolve(dir, rel);
+}
+
+/** Write a file of the harness into a sandbox and return where the agent finds it. */
+export function placeIn(dir: string, rel: string, data: string): string {
+  const s = sharedAt(dir);
+  if (s) return sharedPlace(dir, s, rel, data);
+  const p = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, data);
+  return p;
 }
 
 async function gitOk(dir: string, args: string[], what: string, opts: { maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
@@ -167,17 +204,71 @@ export interface SandboxOptions {
   /** `working`, `head`, or a git ref. */
   base: string;
   link: string[];
+  /** Share the project folder instead of copying it. The caller has checked that it can be (`shareable`). */
+  shared?: boolean;
 }
 
-/** Create one private copy and commit it as the base every patch is measured against. */
+/**
+ * Why agents cannot share this project folder and need a copy each; nothing when they can share it.
+ * `root`: where the sandboxes of the run go.
+ */
+export async function shareable(workspace: string, root: string, base: string): Promise<string | undefined> {
+  if (base !== 'working') return 'the agents start from a commit, not from the project as it is now';
+  let ws: string;
+  try {
+    ws = fs.realpathSync(workspace);
+  } catch {
+    return 'the project folder cannot be read';
+  }
+  if (isInside(path.resolve(root), ws)) return 'the sandbox folder is inside the project';
+  if (await isGitRepo(ws)) {
+    // An agent's own git must find a repository inside the view, or it would write to the real one.
+    if (!(await historyOf(ws, base))) return 'the project is part of a larger repository, has no commit yet, or has submodules or a partial checkout';
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(path.join(ws, '.git'));
+    } catch {
+      st = undefined;
+    }
+    if (!st?.isDirectory()) return 'the project is a linked work tree, whose git data is kept elsewhere';
+  }
+  await fs.promises.mkdir(root, { recursive: true });
+  return layersWork(ws, root);
+}
+
+async function createSharedSandbox(workspace: string, dir: string): Promise<void> {
+  const ws = fs.realpathSync(workspace);
+  const origin = (await isGitRepo(ws)) ? await historyOf(ws, 'working') : undefined;
+  let changed: string[] = [];
+  let excludes = '';
+  if (origin) {
+    // Reading only: the project's index is not refreshed, so a file may be listed that turns out equal.
+    const out = await gitOk(ws, ['--no-optional-locks', 'diff-index', '--name-only', '-z', 'HEAD'], 'Listing the uncommitted changes', {
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    changed = out.split('\0').filter(Boolean);
+    try {
+      excludes = fs.readFileSync(path.join(ws, '.git', 'info', 'exclude'), 'utf8');
+    } catch {
+      excludes = '';
+    }
+  }
+  await createShared({ workspace: ws, dir, origin, changed, excludes });
+}
+
+/** Create one sandbox and record the base every patch is measured against. */
 export async function createSandbox(o: SandboxOptions): Promise<void> {
   const workspace = path.resolve(o.workspace);
   const dir = path.resolve(o.dir);
   if (isInside(dir, workspace)) {
     throw new Error(`The sandbox folder (${dir}) is inside the workspace; set "sandbox.root" to a folder outside it`);
   }
-  await fs.promises.rm(dir, { recursive: true, force: true });
+  await wipe(dir);
   await fs.promises.mkdir(dir, { recursive: true });
+  if (o.shared) {
+    await createSharedSandbox(workspace, dir);
+    return;
+  }
 
   let onHistory = false;
   if (await isGitRepo(workspace)) {
@@ -218,8 +309,13 @@ export async function createSandbox(o: SandboxOptions): Promise<void> {
   await gitOk(dir, ['tag', '-f', BASE_TAG], 'Tagging the base');
 }
 
-/** Make the copy's current state the base (after the setup command, whose output is not the agent's work). */
+/** Make the sandbox's current state the base (after the setup command, whose output is not the agent's work). */
 export async function markBase(dir: string): Promise<void> {
+  const s = sharedAt(dir);
+  if (s) {
+    await recordShared(dir, s, 'arena base (after setup)', true);
+    return;
+  }
   await gitOk(dir, ['add', '-A'], 'Recording the base');
   await gitOk(dir, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'arena base (after setup)'], 'Recording the base');
   await gitOk(dir, ['tag', '-f', BASE_TAG], 'Tagging the base');
@@ -234,13 +330,7 @@ export interface Snapshot {
   deletions: number;
 }
 
-/** Commit whatever the agent left in its copy and return it as one patch against the base. */
-export async function snapshot(dir: string, label: string): Promise<Snapshot> {
-  await gitOk(dir, ['add', '-A'], 'Recording changes');
-  await gitOk(dir, ['commit', '-q', '--allow-empty', '--no-verify', '-m', label], 'Recording changes');
-  const big = { maxBuffer: 256 * 1024 * 1024 };
-  const patch = await gitOk(dir, ['diff', '--binary', '--no-color', BASE_TAG, 'HEAD'], 'Reading the diff', big);
-  const numstat = await gitOk(dir, ['diff', '--numstat', '-z', '--no-renames', BASE_TAG, 'HEAD'], 'Reading the diff', big);
+function counted(commit: string, patch: string, numstat: string): Snapshot {
   const changedFiles: string[] = [];
   let insertions = 0;
   let deletions = 0;
@@ -251,18 +341,37 @@ export async function snapshot(dir: string, label: string): Promise<Snapshot> {
     insertions += m[1] === '-' ? 0 : Number(m[1]);
     deletions += m[2] === '-' ? 0 : Number(m[2]);
   }
-  const commit = (await gitOk(dir, ['rev-parse', 'HEAD'], 'Reading the commit')).trim();
   return { commit, patch, changedFiles, insertions, deletions };
 }
 
-/** Whether anything in the copy differs from its last snapshot. */
+/** Commit whatever the agent left in its sandbox and return it as one patch against the base. */
+export async function snapshot(dir: string, label: string): Promise<Snapshot> {
+  const s = sharedAt(dir);
+  if (s) {
+    const r = await recordShared(dir, s, label);
+    return counted(r.commit, r.patch, r.numstat);
+  }
+  await gitOk(dir, ['add', '-A'], 'Recording changes');
+  await gitOk(dir, ['commit', '-q', '--allow-empty', '--no-verify', '-m', label], 'Recording changes');
+  const big = { maxBuffer: 256 * 1024 * 1024 };
+  const patch = await gitOk(dir, ['diff', '--binary', '--no-color', BASE_TAG, 'HEAD'], 'Reading the diff', big);
+  const numstat = await gitOk(dir, ['diff', '--numstat', '-z', '--no-renames', BASE_TAG, 'HEAD'], 'Reading the diff', big);
+  const commit = (await gitOk(dir, ['rev-parse', 'HEAD'], 'Reading the commit')).trim();
+  return counted(commit, patch, numstat);
+}
+
+/** Whether anything in the sandbox differs from its last snapshot. */
 export async function hasChanges(dir: string): Promise<boolean> {
+  const s = sharedAt(dir);
+  if (s) return sharedHasChanges(dir, s).catch(() => true);
   const status = await git(dir, ['status', '--porcelain']);
   return status.code !== 0 || status.stdout.trim().length > 0;
 }
 
 /** Drop anything changed since the last snapshot (used after turns that must not edit). */
 export async function discardChanges(dir: string): Promise<boolean> {
+  const s = sharedAt(dir);
+  if (s) return sharedDiscard(dir, s);
   const status = await git(dir, ['status', '--porcelain']);
   const dirty = status.code === 0 && status.stdout.trim().length > 0;
   if (dirty) {
@@ -350,7 +459,8 @@ export async function resultBranch(o: {
   const [name, email] = [await own('user.name'), await own('user.email')];
   if (name && email) who.push('-c', `user.name=${name}`, '-c', `user.email=${email}`);
 
-  const index = path.join(o.sandbox, '.git', `arena-result-${process.pid}.index`);
+  const repo = isShared(o.sandbox) ? gitDirOf(o.sandbox) : path.join(o.sandbox, '.git');
+  const index = path.join(repo, `arena-result-${process.pid}.index`);
   const env = { ...process.env, GIT_INDEX_FILE: index };
   /** The tree of `parent` with the patch on it, or nothing when the patch does not fit there. */
   const treeOn = async (parent: string): Promise<string | undefined> => {
@@ -391,7 +501,7 @@ export async function resultBranch(o: {
     const fetched = await git(o.workspace, [
       '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
       'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
-      o.sandbox, `refs/arena/result:refs/heads/${branch}`,
+      isShared(o.sandbox) ? repo : o.sandbox, `refs/arena/result:refs/heads/${branch}`,
     ]);
     if (fetched.code === 0) return { name: branch, commit, from: origin, withUncommitted };
     lastError = tail(fetched.stderr || fetched.error || '', 400).trim();
@@ -432,6 +542,6 @@ export async function forgetCodexProjects(underDir: string): Promise<number> {
 /** Delete sandboxes under `root` and the Codex trust entries they caused. */
 export async function removeSandboxes(root: string): Promise<void> {
   if (!root || path.resolve(root) === path.parse(path.resolve(root)).root) return;
-  await fs.promises.rm(root, { recursive: true, force: true });
+  await wipe(root);
   await forgetCodexProjects(root).catch(() => 0);
 }

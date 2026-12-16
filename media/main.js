@@ -13,7 +13,7 @@
   let wrapAsked = '';
   let transcripts = {};
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
-  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, discussion: null, lead: null, attachments: [] }, saved.draft || {});
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
   let showAllCases = false;
   let menu = null; // which popover is open: 'add', 'judge', 'seat:<n>'
@@ -255,7 +255,9 @@
     const writeup = draft.writeup === null || draft.writeup === undefined ? cfg.writeup : draft.writeup;
     const branch = draft.branch === null || draft.branch === undefined ? cfg.branch !== false : draft.branch;
     const apply = draft.apply || cfg.apply || 'approve';
-    const discussion = draft.discussion === null || draft.discussion === undefined ? (cfg.discussion === undefined ? 2 : cfg.discussion) : draft.discussion;
+    const discussion = draft.talkLength === null || draft.talkLength === undefined ? (cfg.discussion === undefined ? 'unlimited' : cfg.discussion) : draft.talkLength;
+    // The short choice offers three messages each, or the number a config file or an earlier run set.
+    const few = discussion !== 'unlimited' && Number(discussion) > 1 ? Number(discussion) : 3;
     const anyAuto = draft.agents.concat(draft.judge ? [draft.judge] : []).some((e) => e.model === 'auto');
     // In the panel the judge decides unless you say otherwise here; a config file that names one agent is offered too.
     const named = !['auto', 'best', 'judge'].includes(cfg.lead) ? cfg.lead : null;
@@ -265,7 +267,7 @@
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
-      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: Number(discussion), apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
       draft.prompt = '';
       draft.attachments = [];
       persist();
@@ -340,12 +342,14 @@
               el('option', { value: 'restricted', text: 'Only the files in their copy', selected: draft.access === 'restricted' })),
             'Everything: the web and the tools you have connected to them.'),
           field('Do the agents talk to each other?',
-            el('select', { 'aria-label': 'Do the agents talk to each other', disabled: draft.agents.length < 2, onchange: (e) => { draft.discussion = Number(e.target.value); persist(); render(); } },
-              el('option', { value: '0', text: 'No, each only reviews the others once', selected: Number(discussion) === 0 }),
-              el('option', { value: '1', text: 'Briefly: one message each', selected: Number(discussion) === 1 }),
-              el('option', { value: '2', text: 'Yes: up to two messages each', selected: Number(discussion) === 2 }),
-              el('option', { value: '3', text: 'At length: up to three each', selected: Number(discussion) >= 3 })),
-            draft.agents.length < 2 ? 'Needs at least two agents.' : 'After reviewing they talk one at a time, each seeing everything said so far. It stops early when nobody has more to add. Each message is one more turn.'),
+            el('select', { 'aria-label': 'Do the agents talk to each other', disabled: draft.agents.length < 2, onchange: (e) => { draft.talkLength = e.target.value === 'unlimited' ? 'unlimited' : Number(e.target.value); persist(); render(); } },
+              el('option', { value: 'unlimited', text: 'Yes, for as long as they need', selected: discussion === 'unlimited' }),
+              el('option', { value: String(few), text: `Yes, but briefly: up to ${few} messages each`, selected: discussion !== 'unlimited' && Number(discussion) > 1 }),
+              el('option', { value: '1', text: 'One message each', selected: Number(discussion) === 1 }),
+              el('option', { value: '0', text: 'No, each only reviews the others once', selected: Number(discussion) === 0 })),
+            draft.agents.length < 2 ? 'Needs at least two agents.'
+              : discussion === 'unlimited' ? (draft.judge ? 'After reviewing they talk one at a time until nobody has more to add. The judge looks in and closes it only if they go in circles. Each message is one more turn.' : 'After reviewing they talk one at a time until nobody has more to add. With no judge to watch for circles, it stops after 40 messages at the latest. Each message is one more turn.')
+                : 'After reviewing they talk one at a time, each seeing everything said so far. It stops early when nobody has more to add. Each message is one more turn.'),
           mode === 'solve' ? field('When a result is picked',
             el('select', { 'aria-label': 'When a result is picked', onchange: (e) => { draft.apply = e.target.value; persist(); render(); } },
               el('option', { value: 'approve', text: 'Approve: ask me before it goes into my project', selected: apply === 'approve' }),
@@ -587,7 +591,7 @@
           c.patchFile ? el('button', { class: 'secondary', text: 'Changes', onclick: act('diff', c) }) : null,
           c.test ? el('button', { class: 'secondary', text: 'Test output', onclick: act('testLog', c) }) : null,
           c.patchFile ? el('button', { class: 'secondary', text: 'Patch file', onclick: act('patch', c) }) : null,
-          el('button', { class: 'secondary', text: 'Open its copy', onclick: act('openCopy', c) }),
+          state.shared ? null : el('button', { class: 'secondary', text: 'Open its copy', onclick: act('openCopy', c) }),
           c.patchFile && state.status !== 'running' && c.id !== winner ? el('button', { class: 'secondary', text: 'Apply this one', onclick: act('apply', c) }) : null) : null,
         c.summary ? fold('report:' + c.id, state.mode === 'solve' ? 'What it says' : 'Answer', {}, prose(c.summary)) : null))));
   }
@@ -914,7 +918,7 @@
     if (!talk.length && !(own && going)) return null;
     const said = talk.filter((m) => m.from !== 'user').length;
     const end = state.talkEnd;
-    const how = going ? ' so far' : !end ? '' : ' · ' + { settled: 'nobody had more to add', limit: 'it reached the limit', user: 'you closed it', judge: 'the judge closed it' }[end.how];
+    const how = going ? ' so far' : !end ? '' : ' · ' + { settled: 'nobody had more to add', limit: 'it was stopped at the safety stop', user: 'you closed it', judge: 'the judge closed it' }[end.how];
     const title = own ? (going ? 'The agents are discussing' : 'The discussion') : going ? 'The agents are talking it over' : 'The agents talked it over';
     // Who has the floor: the agent whose turn it is, or the judge looking in between turns.
     const speaking = going ? state.agents.find((a) => a.role === 'contestant' && a.status === 'working') : null;
@@ -971,6 +975,10 @@
       o && o.recommend ? el('div', { class: 'block' }, el('h4', { text: 'Recommended' }), el('div', { text: o.recommend })) : null,
       el('div', { class: 'row actions' },
         act ? el('button', { class: 'primary', text: 'Do what they agreed', title: 'Starts a normal run in this conversation with the instruction below', onclick: go }) : null,
+        state.talkEnd && state.talkEnd.how === 'limit' ? el('button', { class: 'secondary', text: 'Let them go on', title: 'The discussion carries on from where it was stopped', onclick: () => {
+          if (host.busy) return flash('error', 'Another run is still going. Wait for it, or stop it, then try again.');
+          vscode.postMessage({ type: 'continue', id: state.id, text: 'Go on from where you stopped.', attachments: [], talk: true });
+        } }) : null,
         el('button', { class: 'secondary', text: 'Keep talking', title: 'Say more to them: the discussion carries on', onclick: more })),
       act && o ? el('div', { class: 'muted small', text: 'The agents would be told: ' + act }) : null,
       !act ? el('div', { class: 'muted small', text: 'The judge found nothing that needs changing in the project.' }) : null);

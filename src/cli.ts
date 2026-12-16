@@ -27,8 +27,8 @@ Options for run:
   --mode solve|discuss  solve: change code and score it. discuss: answer a question
   --test "<command>"    test command, overriding the config
   --rounds <n>          merge/vote rounds
-  --discuss <n>         after the reviews the agents talk to each other, one at a time, for at
-                        most n messages each (default 2; 0 turns it off)
+  --discuss <n>         after the reviews the agents talk to each other, one at a time: at most n
+                        messages each, or "unlimited" (the default); 0 turns it off
   --talk                the agents discuss the prompt among themselves and the judge sums it up;
                         nothing is built (needs two agents)
   --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
@@ -147,7 +147,10 @@ async function main(): Promise<number> {
   }
   if (flags.has('test')) config.test.command = String(flags.get('test'));
   if (flags.has('rounds')) config.maxRounds = Math.max(0, Number(flags.get('rounds')) || 0);
-  if (flags.has('discuss')) config.discussion = Math.max(0, Math.min(5, Math.round(Number(flags.get('discuss')) || 0)));
+  if (flags.has('discuss')) {
+    const v = String(flags.get('discuss')).trim().toLowerCase();
+    config.discussion = v === 'unlimited' ? 'unlimited' : Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  }
   if (flags.has('no-judge')) config.judge = null;
   if (flags.has('no-writeup')) config.writeup = false;
   if (flags.has('no-branch')) config.branch = false;

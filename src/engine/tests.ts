@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { run } from './proc';
+import { folderOf, isShared, pathIn, runIn } from './sandbox';
 import type { TestCase, TestConfig, TestResult } from './types';
 
 /**
@@ -137,15 +137,17 @@ export interface TestRun {
 }
 
 export async function runTests(t: TestRun): Promise<TestResult> {
-  const reportPath = t.config.report ? path.resolve(t.sandbox, t.config.report) : undefined;
-  const junitPath = t.config.junit ? path.resolve(t.sandbox, t.config.junit) : undefined;
+  const shared = isShared(t.sandbox);
+  let reportPath = t.config.report ? path.resolve(t.sandbox, t.config.report) : undefined;
+  let junitPath = t.config.junit ? path.resolve(t.sandbox, t.config.junit) : undefined;
   // A report left by an earlier run (or by the agent) must not be mistaken for this run's.
-  if (reportPath) fs.rmSync(reportPath, { force: true });
-  if (junitPath && fs.existsSync(junitPath) && fs.statSync(junitPath).isFile()) fs.rmSync(junitPath, { force: true });
+  if (!shared) {
+    if (reportPath) fs.rmSync(reportPath, { force: true });
+    if (junitPath && fs.existsSync(junitPath) && fs.statSync(junitPath).isFile()) fs.rmSync(junitPath, { force: true });
+  }
 
   const started = Date.now();
-  const r = await run(t.config.command, [], {
-    cwd: t.sandbox,
+  const r = await runIn(t.sandbox, t.config.command, [], {
     shell: true,
     env: { ...process.env, ...t.env },
     timeoutMs: t.config.timeoutSec * 1000,
@@ -155,6 +157,19 @@ export async function runTests(t: TestRun): Promise<TestResult> {
     maxBuffer: 16 * 1024 * 1024,
   });
   const durationMs = Date.now() - started;
+  if (shared) {
+    // The command wrote inside the agent's view. A report is this run's only if it was written since the run began.
+    const fresh = (rel: string): string | undefined => {
+      const folder = folderOf(t.sandbox);
+      const inside = path.relative(folder, path.resolve(folder, rel));
+      const p = inside.startsWith('..') || path.isAbsolute(inside) ? path.resolve(folder, rel) : pathIn(t.sandbox, inside);
+      if (!p || !fs.existsSync(p)) return undefined;
+      const st = fs.statSync(p);
+      return st.isDirectory() || st.mtimeMs >= started - 2000 ? p : undefined;
+    };
+    reportPath = t.config.report ? fresh(t.config.report) : undefined;
+    junitPath = t.config.junit ? fresh(t.config.junit) : undefined;
+  }
   fs.mkdirSync(path.dirname(t.logFile), { recursive: true });
   fs.writeFileSync(
     t.logFile,

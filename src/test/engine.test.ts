@@ -5,9 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import {
-  Arena, agentFor, applyToWorkspace, autoRoster, forgetCodexProjects, removeSandboxes, resolveConfig, type Agent, type AgentConfig,
-  type ArenaEvent, type Provider, type TurnRequest, type TurnResult,
+  Arena, agentFor, applyToWorkspace, autoRoster, fileAt, forgetCodexProjects, isShared, removeSandboxes, resolveConfig, resultBranch, shareable,
+  type Agent, type AgentConfig, type ArenaEvent, type Provider, type TurnRequest, type TurnResult,
 } from '../engine';
+import { createSandbox, discardChanges, folderOf, hasChanges, markBase, runIn, snapshot } from '../engine/sandbox';
 import { createAgent } from '../engine/agents';
 import { extractJson } from '../engine/json';
 import { modelRefused } from '../engine/routing';
@@ -99,6 +100,8 @@ const base = {
   lead: 'best',
   writeup: false,
   discussion: 0,
+  // These agents run inside this process and write to `req.cwd` directly, so each needs a real folder of its own.
+  sandbox: { mode: 'copy' },
 };
 
 test('two partial solutions become one that passes everything', async () => {
@@ -897,7 +900,7 @@ test('a step\'s model and effort reach the command line of each tool', async () 
   assert.doesNotMatch(await run(codex, '', 'high'), / -m /, 'an empty model means the tool\'s default');
 });
 
-const solo = { agents: [{ id: 'a', type: 'custom', command: 'x' }], test: { command: 'node check.js' }, limits: { retries: 0 }, writeup: false };
+const solo = { agents: [{ id: 'a', type: 'custom', command: 'x' }], test: { command: 'node check.js' }, limits: { retries: 0 }, writeup: false, sandbox: { mode: 'copy' } };
 const fixesAll = (extra?: (req: TurnRequest) => void): Record<string, Script> => ({
   a: (phase, req) => {
     assert.equal(phase, 'propose');
@@ -1167,9 +1170,6 @@ test('after the reviews the agents talk one at a time, each seeing everything sa
   // The copies and sessions are kept with the run, for a discussion that carries on later.
   assert.deepEqual(Object.keys(state.copies!).sort(), ['a', 'b', 'judge']);
   assert.equal(state.sessions![`a\n${state.copies!.a}\n`], 'a-session');
-  assert.throws(() => resolveConfig({ ...base, discussion: 9 }), /"discussion" must be a whole number from 0 to 5/);
-  assert.throws(() => resolveConfig({ ...base, talkLimit: 1 }), /"talkLimit" must be a whole number from 2 to 40/);
-  assert.equal(resolveConfig(base).talkLimit, 12);
   await removeSandboxes(state.sandboxRoot);
 });
 
@@ -1354,4 +1354,381 @@ test('a follow-up the judge reads as something to discuss becomes a discussion; 
   assert.deepEqual(closed.talk!.map((m) => m.text), ['a once']);
   assert.deepEqual(closed.talkEnd, { how: 'user' });
   await removeSandboxes(closed.sandboxRoot);
+});
+
+test('with no limit the agents talk for as long as they need: the judge watches and closes it; with no judge it stops at the guard', async () => {
+  const ws = makeRepo();
+  const prompts: string[] = [];
+  const never = (id: string, phase: Phase, req: TurnRequest, n: number, names: string[]): TurnResult => {
+    if (phase === 'propose') { fix(req.cwd, ...names); return ok('## Approach\n' + names.join(' and ')); }
+    if (phase === 'review') return ok(`REVIEW-BY-${id}\n\n` + json({ best: id }).trim());
+    if (phase === 'vote') return ok(json({ approve: true, blocking: [], comments: 'fine' }));
+    if (phase === 'merge') { fix(req.cwd, 'add', 'sub', 'mul'); return ok('## Taken from each candidate\nall'); }
+    assert.equal(phase, 'discuss');
+    prompts.push(req.prompt);
+    return ok(`${id} point ${n}\n\n` + '```json\n{"done": false}\n```');
+  };
+  let looks = 0;
+  const state = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, discussion: 'unlimited', maxRounds: 1 }),
+    agentFactory: factory({
+      a: (phase, req, n) => never('a', phase, req, n, ['add', 'sub']),
+      b: (phase, req, n) => never('b', phase, req, n, ['add', 'mul']),
+      judge: (phase, req) => {
+        if (phase === 'moderate') {
+          looks++;
+          assert.match(req.prompt, /reviewed the others; now they are talking it over before the common one is decided/);
+          assert.match(req.prompt, /There is no fixed length/);
+          // Let it run past where a fixed limit used to cut it, then close it.
+          return ok('```json\n' + JSON.stringify(looks < 3 ? { continue: true, next: '', why: 'Still working it out.' } : { continue: false, next: '', why: 'They are going in circles.' }) + '\n```');
+        }
+        return ok(json({ winner: 'merged-r1', confidence: 0.9, reasons: 'all pass', risks: [], followups: [] }));
+      },
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  // Twelve messages: the judge looked in after 4, 8 and 12, and only then closed it.
+  assert.equal(state.talk!.length, 12);
+  assert.equal(looks, 3);
+  assert.deepEqual(state.talkEnd, { how: 'judge', why: 'They are going in circles.' });
+  assert.match(prompts[0], /The conversation has no fixed length/);
+  assert.doesNotMatch(prompts[0], /more messages? will follow yours/);
+  await removeSandboxes(state.sandboxRoot);
+
+  // The defaults: no limit after the reviews, and no stop on a watched conversation.
+  const plain = resolveConfig({ agents: base.agents });
+  assert.deepEqual([plain.discussion, plain.talkLimit], ['unlimited', 0]);
+  assert.throws(() => resolveConfig({ ...base, discussion: 'lots' }), /"discussion" must be "unlimited" or a whole number from 0 to 100/);
+  assert.throws(() => resolveConfig({ ...base, talkLimit: 1 }), /"talkLimit" must be 0 \(no stop\) or a whole number from 2 to 10000/);
+
+  // Nobody watching: a conversation that never settles still ends, at 40 messages.
+  const endless = (text: string) => (): TurnResult => ok(`${text}\n\n` + '```json\n{"done": false}\n```');
+  const unwatched = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Discuss the calculator.', talk: true, config: resolveConfig({ ...base, judge: null }),
+    agentFactory: factory({ a: endless('a again'), b: endless('b again') }),
+  }).run();
+  assert.equal(unwatched.status, 'done', unwatched.error);
+  assert.equal(unwatched.talk!.length, 40);
+  assert.deepEqual(unwatched.talkEnd, { how: 'limit' });
+  await removeSandboxes(unwatched.sandboxRoot);
+});
+
+// ---- Agents that share the project folder -------------------------------------------------------
+// Here the agents are real processes: only a process started in a view sees it.
+
+/** Every file under a folder with its content, git's own data left out. */
+function contents(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (rel: string): void => {
+    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      if (e.name === '.git') continue;
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(child);
+      else out[child] = fs.readFileSync(path.join(dir, child), 'latin1');
+    }
+  };
+  walk('');
+  return out;
+}
+
+function sharedRepo(): string {
+  const ws = fs.realpathSync(makeRepo());
+  fs.writeFileSync(path.join(ws, '.gitignore'), 'ignored.txt\ncache/\n');
+  fs.mkdirSync(path.join(ws, 'docs'));
+  fs.writeFileSync(path.join(ws, 'docs', 'a.md'), 'a\n');
+  fs.writeFileSync(path.join(ws, 'docs', 'b.md'), 'b\n');
+  fs.writeFileSync(path.join(ws, 'tool.sh'), '#!/bin/sh\necho tool\n', { mode: 0o755 });
+  sh(ws, 'git', 'add', '-A');
+  sh(ws, 'git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'more');
+  // Not committed: a changed tracked file, loose files, a large file, an ignored folder.
+  fs.writeFileSync(path.join(ws, 'check.js'), CHECK + '// work in progress\n');
+  fs.writeFileSync(path.join(ws, 'loose.txt'), 'loose\n');
+  fs.mkdirSync(path.join(ws, 'drafts', 'old'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'drafts', 'x.txt'), 'x\n');
+  fs.writeFileSync(path.join(ws, 'drafts', 'old', 'y.txt'), 'y\n');
+  fs.mkdirSync(path.join(ws, 'data'));
+  fs.writeFileSync(path.join(ws, 'data', 'model.bin'), Buffer.alloc(3 * 1024 * 1024, 7));
+  fs.mkdirSync(path.join(ws, 'cache'));
+  fs.writeFileSync(path.join(ws, 'cache', 'big.o'), Buffer.alloc(64 * 1024, 1));
+  return ws;
+}
+
+function sizeOfTree(dir: string): number {
+  let total = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    try {
+      total += e.isDirectory() ? sizeOfTree(p) : fs.lstatSync(p).size;
+    } catch {
+      // an overlay's own work folder cannot be read
+    }
+  }
+  return total;
+}
+
+test('agents that share the project folder: nothing is copied, the project stays as it is, and each change is recorded exactly', async (t) => {
+  const ws = sharedRepo();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-shared-'));
+  const why = await shareable(ws, root, 'working');
+  if (why) {
+    t.skip(why);
+    return;
+  }
+  assert.match((await shareable(ws, root, 'head')) ?? '', /start from a commit/);
+  const before = contents(ws);
+  const status = sh(ws, 'git', 'status', '--porcelain');
+  const dir = path.join(root, 'a');
+  const other = path.join(root, 'b');
+  await createSandbox({ workspace: ws, dir, base: 'working', link: [], shared: true });
+  await createSandbox({ workspace: ws, dir: other, base: 'working', link: [], shared: true });
+  assert.ok(isShared(dir));
+  assert.equal(folderOf(dir), ws);
+  assert.ok(sizeOfTree(dir) < 200 * 1024, `the sandbox holds no copy of the project (${sizeOfTree(dir)} bytes)`);
+
+  const inView = async (d: string, script: string): Promise<string> => {
+    const r = await runIn(d, script, [], { shell: true });
+    assert.equal(r.code, 0, r.stderr);
+    return r.stdout;
+  };
+  // The agent is in the project's own folder, with everything the project has: also what git ignores.
+  assert.equal((await inView(dir, 'pwd')).trim(), ws);
+  assert.equal((await inView(dir, 'cat ignored.txt && wc -c < data/model.bin && cat check.js | tail -1')).trim(), 'ignored\n3145728\n// work in progress');
+  assert.match(await inView(dir, 'git log --format=%s -1 && git status --porcelain'), /^more\n M check.js/, 'the agent\'s own git reads the project\'s history');
+
+  await inView(dir, [
+    'sed -i "s/a - b/a + b/" calc.js',            // a tracked file
+    'echo more >> loose.txt',                     // a file git does not track
+    'echo "// and more" >> check.js',             // a tracked file with uncommitted changes
+    'rm docs/a.md',                               // a tracked file deleted
+    'rm -r docs && mkdir docs && echo c > docs/c.md', // a folder deleted and made again: b.md goes without being named
+    'rm -r drafts',                               // a folder git does not track
+    'echo new > new.txt && chmod +x new.txt',
+    'ln -s calc.js link.js',
+    'echo changed > ignored.txt && echo z > cache/z.o && rm cache/big.o', // ignored: never part of a change
+    'git add -A && git -c user.name=x -c user.email=x@x commit -q -m "the agent commits anyway"',
+  ].join(' && '));
+
+  // The project itself: not one byte differs, and its repository has no new commit.
+  assert.deepEqual(contents(ws), before);
+  assert.equal(sh(ws, 'git', 'status', '--porcelain'), status);
+  assert.equal(sh(ws, 'git', 'log', '--format=%s', '-1').trim(), 'more');
+  // The other agent sees the project, not the first one's changes.
+  assert.equal((await inView(other, 'cat loose.txt && ls docs')).trim(), 'loose\na.md\nb.md');
+
+  const snap = await snapshot(dir, 'first');
+  assert.deepEqual([...snap.changedFiles].sort(), ['calc.js', 'check.js', 'docs/a.md', 'docs/b.md', 'docs/c.md', 'drafts/old/y.txt', 'drafts/x.txt', 'link.js', 'loose.txt', 'new.txt']);
+  assert.doesNotMatch(snap.patch, /ignored\.txt|cache\//);
+  assert.match(snap.patch, /new file mode 100755\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/new\.txt/);
+  assert.match(snap.patch, /new file mode 120000/);
+  assert.equal(await fileAt(dir, 'loose.txt'), 'loose\n', 'the base has the file as the project had it');
+  assert.equal(await fileAt(dir, 'check.js'), CHECK + '// work in progress\n', 'the base has uncommitted work');
+  assert.equal(await fileAt(dir, 'loose.txt', snap.commit), 'loose\nmore\n');
+  assert.equal(await fileAt(dir, 'data/model.bin'), '', 'a large file nobody touched is nowhere in the record');
+  assert.ok(sizeOfTree(dir) < 300 * 1024, `still no copy (${sizeOfTree(dir)} bytes)`);
+  assert.deepEqual(contents(ws), before);
+
+  // Changes after a record can be dropped by themselves.
+  assert.equal(await hasChanges(dir), false);
+  await inView(dir, 'echo stray > stray.txt && rm calc.js && echo again >> loose.txt && echo z2 > cache/z2.o');
+  assert.equal(await hasChanges(dir), true);
+  assert.equal(await discardChanges(dir), true);
+  assert.equal(await hasChanges(dir), false);
+  assert.equal(await discardChanges(dir), false);
+  assert.equal((await inView(dir, 'ls stray.txt 2>/dev/null; grep -c "add = (a, b) => a + b" calc.js; tail -1 loose.txt')).trim(), '1\nmore');
+  // What only touches ignored files is no change.
+  await inView(dir, 'echo z3 > cache/z3.o');
+  assert.equal(await hasChanges(dir), false);
+
+  // A later record holds everything since the base, and a file made and removed again leaves no trace.
+  await inView(dir, 'rm new.txt && sed -i "s/a + b;$/a + b; \\/\\/ sub/" calc.js && mkdir -p deep/er && echo d > deep/er/d.txt');
+  const second = await snapshot(dir, 'second');
+  assert.deepEqual([...second.changedFiles].sort(), ['calc.js', 'check.js', 'deep/er/d.txt', 'docs/a.md', 'docs/b.md', 'docs/c.md', 'drafts/old/y.txt', 'drafts/x.txt', 'link.js', 'loose.txt']);
+
+  // The patch fits the project as it is, and comes out again cleanly.
+  const patchFile = path.join(root, 'second.patch');
+  fs.writeFileSync(patchFile, second.patch);
+  const applied = await applyToWorkspace(ws, patchFile);
+  assert.ok(applied.ok, applied.error);
+  const after = contents(ws);
+  assert.equal(after['loose.txt'], 'loose\nmore\n');
+  assert.equal(after['check.js'], CHECK + '// work in progress\n// and more\n');
+  assert.deepEqual([after['docs/a.md'], after['docs/b.md'], after['docs/c.md'], after['drafts/x.txt'], after['deep/er/d.txt']], [undefined, undefined, 'c\n', undefined, 'd\n']);
+  assert.equal(fs.readlinkSync(path.join(ws, 'link.js')), 'calc.js');
+  assert.deepEqual([after['ignored.txt'], after['cache/big.o'] !== undefined, after['cache/z.o']], ['ignored\n', true, undefined], 'ignored files are left alone');
+  const undone = await applyToWorkspace(ws, patchFile, true);
+  assert.ok(undone.ok, undone.error);
+  fs.rmSync(path.join(ws, 'deep'), { recursive: true, force: true }); // git leaves the emptied folders
+  assert.deepEqual(contents(ws), before);
+
+  // The result goes on a branch of the project: the uncommitted work it builds on first, then the change.
+  const made = await resultBranch({ workspace: ws, sandbox: dir, patchFile, message: 'Shared result', name: 'arena/shared' });
+  assert.ok(!('skipped' in made));
+  assert.equal(made.withUncommitted, true);
+  assert.equal(sh(ws, 'git', 'show', 'arena/shared:loose.txt'), 'loose\nmore\n');
+  assert.equal(sh(ws, 'git', 'diff', '--name-only', 'arena/shared~1', 'arena/shared').trim().split('\n').length, 10);
+  assert.deepEqual(sh(ws, 'git', 'diff', '--name-only', 'HEAD', 'arena/shared~1').trim().split('\n').sort(), ['check.js', 'drafts/old/y.txt', 'drafts/x.txt', 'loose.txt'], 'only the uncommitted work the change builds on');
+  sh(ws, 'git', 'fsck', '--no-dangling', '--connectivity-only');
+  assert.deepEqual(contents(ws), before);
+
+  await removeSandboxes(root);
+  assert.ok(!fs.existsSync(root));
+});
+
+test('a shared folder the user keeps working in: their later changes are never undone by a result', async (t) => {
+  const ws = sharedRepo();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-shared-'));
+  const why = await shareable(ws, root, 'working');
+  if (why) {
+    t.skip(why);
+    return;
+  }
+  const dir = path.join(root, 'a');
+  await createSandbox({ workspace: ws, dir, base: 'working', link: [], shared: true });
+  const inView = async (script: string): Promise<string> => {
+    const r = await runIn(dir, script, [], { shell: true });
+    assert.equal(r.code, 0, r.stderr);
+    return r.stdout;
+  };
+  await inView('echo agent >> loose.txt && echo agent >> calc.js && echo agent > fresh.txt && echo agent >> notes.txt');
+  // While the agent works, the user edits the same loose file, a tracked file the agent left alone, and makes a file of the same name.
+  await new Promise((r) => setTimeout(r, 30));
+  fs.writeFileSync(path.join(ws, 'loose.txt'), 'the user rewrote this\n');
+  fs.writeFileSync(path.join(ws, 'notes.txt'), 'the user rewrote this too\n');
+  fs.writeFileSync(path.join(ws, 'check.js'), CHECK + '// the user went on\n');
+  fs.writeFileSync(path.join(ws, 'fresh.txt'), 'the user got there first\n');
+  const snap = await snapshot(dir, 'work');
+  // The user's own edit to a file the agent did not touch is not the agent's change.
+  assert.deepEqual([...snap.changedFiles].sort(), ['calc.js', 'fresh.txt', 'loose.txt', 'notes.txt']);
+  // A loose file: what the agent started from is not known any more, so the file counts as new.
+  assert.match(snap.patch, /--- \/dev\/null\n\+\+\+ b\/loose\.txt/);
+  // A tracked file: the base is what git had, so the patch is the agent's change alone.
+  assert.match(snap.patch, /--- a\/notes\.txt\n\+\+\+ b\/notes\.txt\n@@ -1 \+1,2 @@\n untracked but not ignored\n\+agent\n/);
+  const patchFile = path.join(root, 'work.patch');
+  fs.writeFileSync(patchFile, snap.patch);
+  const applied = await applyToWorkspace(ws, patchFile);
+  assert.equal(applied.ok, false, 'the clash is reported');
+  assert.equal(fs.readFileSync(path.join(ws, 'loose.txt'), 'utf8'), 'the user rewrote this\n');
+  assert.equal(fs.readFileSync(path.join(ws, 'notes.txt'), 'utf8'), 'the user rewrote this too\n');
+  assert.equal(fs.readFileSync(path.join(ws, 'fresh.txt'), 'utf8'), 'the user got there first\n');
+  assert.equal(fs.readFileSync(path.join(ws, 'calc.js'), 'utf8'), CALC);
+  await removeSandboxes(root);
+});
+
+test('a shared folder with a setup command, without git, and where it cannot be shared', async (t) => {
+  // No git: a plain folder.
+  const plain = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-plain-')));
+  fs.writeFileSync(path.join(plain, 'calc.js'), CALC);
+  fs.mkdirSync(path.join(plain, 'node_modules', 'dep'), { recursive: true });
+  fs.writeFileSync(path.join(plain, 'node_modules', 'dep', 'index.js'), 'module.exports = 1;\n');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-shared-'));
+  const why = await shareable(plain, root, 'working');
+  if (why) {
+    t.skip(why);
+    return;
+  }
+  const dir = path.join(root, 'a');
+  await createSandbox({ workspace: plain, dir, base: 'working', link: [], shared: true });
+  const inView = async (script: string): Promise<string> => {
+    const r = await runIn(dir, script, [], { shell: true });
+    assert.equal(r.code, 0, r.stderr);
+    return r.stdout;
+  };
+  // What a setup command leaves is the base, not the agent's work.
+  await inView('echo built > generated.js && rm calc.js && printf "%s" "exports.add = (a, b) => a - b;" > calc.js');
+  await markBase(dir);
+  await inView('sed -i "s/a - b/a + b/" calc.js && echo x > node_modules/dep/extra.js && echo more >> generated.js');
+  const snap = await snapshot(dir, 'work');
+  assert.deepEqual([...snap.changedFiles].sort(), ['calc.js', 'generated.js'], 'dependency folders are left out of a plain folder\'s changes');
+  assert.match(snap.patch, /-exports\.add = \(a, b\) => a - b;\n/);
+  assert.equal(await fileAt(dir, 'generated.js'), 'built\n');
+  assert.equal(fs.readFileSync(path.join(plain, 'calc.js'), 'utf8'), CALC);
+  assert.ok(!fs.existsSync(path.join(plain, 'generated.js')));
+  const made = await resultBranch({ workspace: plain, sandbox: dir, patchFile: path.join(root, 'none.patch'), message: 'x', name: 'arena/x' });
+  assert.ok('skipped' in made);
+
+  // A folder inside a larger repository: an agent's git would reach the real repository, so each agent gets a copy.
+  const outer = fs.realpathSync(makeRepo());
+  fs.mkdirSync(path.join(outer, 'pkg'));
+  fs.writeFileSync(path.join(outer, 'pkg', 'f.txt'), 'f\n');
+  assert.match((await shareable(path.join(outer, 'pkg'), root, 'working')) ?? '', /larger repository/);
+  assert.match((await shareable(outer, path.join(outer, 'sandboxes'), 'working')) ?? '', /inside the project/);
+
+  // "auto" falls back to copies and says why; "shared" refuses to.
+  const config = { agents: [{ id: 'a', type: 'custom', command: 'x' }], judge: null, limits: { retries: 0 }, writeup: false, branch: false };
+  const auto = new Arena({
+    workspace: path.join(outer, 'pkg'), runDir: runsDir(), prompt: 'Change f.', config: resolveConfig(config),
+    agentFactory: factory({ a: (_phase, req) => { fs.appendFileSync(path.join(req.cwd, 'f.txt'), 'more\n'); return ok('done'); } }),
+  });
+  const done = await auto.run();
+  assert.equal(done.status, 'done', done.error);
+  assert.ok(!done.shared);
+  assert.ok(done.log.some((l) => /Every agent gets a copy of the project: .*larger repository/.test(l.text)), done.log.map((l) => l.text).join('\n'));
+  const forced = await new Arena({
+    workspace: path.join(outer, 'pkg'), runDir: runsDir(), prompt: 'Change f.', config: resolveConfig({ ...config, sandbox: { mode: 'shared' } }),
+    agentFactory: factory({ a: () => ok('never') }),
+  }).run();
+  assert.equal(forced.status, 'failed');
+  assert.match(forced.error ?? forced.agents.map((a) => a.activity).join(' '), /cannot be shared/);
+  assert.throws(() => resolveConfig({ sandbox: { mode: 'linked' } }), /"sandbox.mode" must be auto, shared or copy/);
+  await removeSandboxes(root);
+  await removeSandboxes(done.sandboxRoot);
+});
+
+/** A scripted agent as a real program: it reads the prompt on stdin and works in the folder it is started in. */
+const PROGRAM = String.raw`
+const fs = require('fs');
+const prompt = fs.readFileSync(0, 'utf8');
+const id = process.argv[2];
+const json = (o) => 'Thoughts.\n\n' + '~~~json\n'.replace(/~/g, '\x60') + JSON.stringify(o) + '\n' + '~~~'.replace(/~/g, '\x60');
+const fix = (...names) => {
+  let src = fs.readFileSync('calc.js', 'utf8');
+  for (const n of names) src = src.replace(new RegExp('exports\\.' + n + ' = .*'), 'exports.' + n + ' = (a, b) => a ' + { add: '+', sub: '-', mul: '*' }[n] + ' b;');
+  fs.writeFileSync('calc.js', src);
+};
+const seen = (what) => fs.appendFileSync(process.env.SEEN, id + ' ' + what + ' ' + process.cwd() + ' ' + fs.existsSync('stray.txt') + ' ' + fs.readFileSync('calc.js', 'utf8').split('\n').filter((l) => / [-+*] b;/.test(l) && !/a - b;.*add|a \+ b;.*(sub|mul)/.test(l)).length + '\n');
+if (prompt.includes('You are writing the common')) { seen('merge'); fix('mul'); console.log('## Taken from each candidate\nmul from b'); }
+else if (prompt.includes('Decide whether you accept it')) { seen('vote'); console.log(json({ approve: true, blocking: [], comments: 'fine' })); }
+else if (prompt.includes('Now review the others')) { seen('review'); fs.writeFileSync('stray.txt', 'must be discarded'); console.log(json({ best: 'a' })); }
+else { seen('propose'); if (id === 'a') fix('add', 'sub'); else fix('mul'); fs.writeFileSync('.arena-own-' + id, id); console.log('## Approach\nfixed'); }
+`;
+
+test('a whole run in the shared folder: two agents, tests, reviews, one common solution, a branch; the project untouched until applied', async (t) => {
+  const ws = fs.realpathSync(makeRepo());
+  const runDir = runsDir();
+  const why = await shareable(ws, path.join(os.tmpdir(), 'agent-arena'), 'working');
+  if (why) {
+    t.skip(why);
+    return;
+  }
+  const program = path.join(runDir, 'agent.js');
+  fs.writeFileSync(program, PROGRAM);
+  const seenFile = path.join(runDir, 'seen.txt');
+  fs.writeFileSync(seenFile, '');
+  const seat = (id: string): Record<string, unknown> => ({ id, type: 'custom', command: process.execPath, args: [program, id], env: { SEEN: seenFile } });
+  const arena = new Arena({
+    workspace: ws, runDir, prompt: 'Fix the calculator.',
+    config: resolveConfig({ agents: [seat('a'), seat('b')], judge: null, test: { command: 'node check.js' }, limits: { retries: 0 }, lead: 'best', writeup: false, discussion: 0, maxRounds: 1 }),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error ?? state.agents.map((a) => a.activity).join(' | '));
+  assert.equal(state.shared, true);
+  const by = Object.fromEntries(state.candidates.map((c) => [c.id, c]));
+  assert.deepEqual([by.a.test?.passed, by.b.test?.passed, by['merged-r1'].test?.passed], [2, 1, 3]);
+  assert.deepEqual([by.a.changedFiles, by.b.changedFiles, by['merged-r1'].changedFiles], [['.arena-own-a', 'calc.js'], ['.arena-own-b', 'calc.js'], ['.arena-own-a', 'calc.js']]);
+  assert.equal(state.verdict?.winner, 'merged-r1');
+  const seen = fs.readFileSync(seenFile, 'utf8').trim().split('\n').map((l) => l.split(' '));
+  // Every turn ran in the project's own folder; what a review left behind was gone by the next turn.
+  assert.ok(seen.every((l) => l[2] === ws), JSON.stringify(seen));
+  assert.ok(seen.every((l) => l[3] === 'false'), 'review edits are discarded');
+  assert.deepEqual(seen.filter((l) => l[1] === 'merge').map((l) => l[0]), ['a'], 'the agent with the best result writes the common one, on top of its own work');
+  // The project is as it was; the result is on a branch, and fits when applied.
+  assert.equal(fs.readFileSync(path.join(ws, 'calc.js'), 'utf8'), CALC);
+  assert.equal(sh(ws, 'git', 'status', '--porcelain').trim(), '?? notes.txt');
+  assert.ok(state.branch, 'a branch was made');
+  assert.match(sh(ws, 'git', 'show', `${state.branch!.name}:calc.js`), /a \+ b;\n.*a - b;\n.*a \* b;/);
+  const applied = await applyToWorkspace(ws, by['merged-r1'].patchFile!);
+  assert.ok(applied.ok, applied.error);
+  assert.match(sh(ws, 'node', 'check.js'), /"add":true,"sub":true,"mul":true/);
+  await removeSandboxes(state.sandboxRoot);
+  assert.ok(!fs.existsSync(state.sandboxRoot));
 });
