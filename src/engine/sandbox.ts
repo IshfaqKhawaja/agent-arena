@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   BASE_TAG, GIT_ID, ORIGIN_TAG, createShared, gitDirOf, layersWork, recordShared, runInView, sharedAt, sharedDiscard, sharedGit,
-  sharedHasChanges, sharedPath, sharedPlace, wipe,
+  sharedHasChanges, sharedPath, sharedTouched, sharedPlace, wipe,
 } from './layers';
 import { run, tail, type RunOpts, type RunResult } from './proc';
 
@@ -366,6 +366,46 @@ export async function hasChanges(dir: string): Promise<boolean> {
   if (s) return sharedHasChanges(dir, s).catch(() => true);
   const status = await git(dir, ['status', '--porcelain']);
   return status.code !== 0 || status.stdout.trim().length > 0;
+}
+
+const NOT_WORK = /(^|\/)(node_modules|__pycache__|\.venv|venv|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.cache|\.arena)(\/|$)/;
+
+/**
+ * What an agent has changed so far, for someone looking in from outside while it works: the path in
+ * the project and where the file can be read now. Newest first, `max` at most; `more` counts the rest.
+ */
+export async function peek(dir: string, max = 30): Promise<{ files: { rel: string; at: string }[]; more: number }> {
+  let all: { rel: string; at: string }[] = [];
+  const s = sharedAt(dir);
+  if (s) {
+    all = sharedTouched(dir, s);
+  } else {
+    const names = new Set<string>();
+    const status = await git(dir, ['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all']);
+    const parts = status.code === 0 ? status.stdout.split('\0') : [];
+    for (let i = 0; i < parts.length; i++) {
+      const e = parts[i];
+      if (e.length < 4) continue;
+      names.add(e.slice(3));
+      // A rename is followed by the old name, as an entry of its own.
+      if (e[0] === 'R' || e[0] === 'C') i++;
+    }
+    const since = await git(dir, ['diff', '--name-only', '-z', BASE_TAG, 'HEAD']);
+    if (since.code === 0) for (const n of since.stdout.split('\0')) if (n) names.add(n);
+    all = [...names].map((rel) => ({ rel, at: path.join(dir, rel) }));
+  }
+  const timed: { rel: string; at: string; m: number }[] = [];
+  for (const f of all) {
+    if (NOT_WORK.test(f.rel)) continue;
+    try {
+      const st = fs.statSync(f.at);
+      if (st.isFile()) timed.push({ ...f, m: st.mtimeMs });
+    } catch {
+      /* deleted, or a link to nowhere */
+    }
+  }
+  timed.sort((a, b) => b.m - a.m);
+  return { files: timed.slice(0, max).map(({ rel, at }) => ({ rel, at })), more: Math.max(0, timed.length - max) };
 }
 
 /** Drop anything changed since the last snapshot (used after turns that must not edit). */

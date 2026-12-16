@@ -460,13 +460,17 @@ const QUESTION_SHAPE =
   '{"question": "<one short question>", "why": "<what changes with the answer>", "options": ["<choice>", "<choice>"], "recommended": "<the option you would pick, or empty>"}';
 
 /** Before the agents start: does the user need to be asked anything? */
-export function intakePrompt(ctx: PromptContext, agents: string[]): string {
+export function intakePrompt(ctx: PromptContext, agents: string[], mayTalk = false): string {
+  const talk = mayTalk
+    ? `\n- First read what kind of request this is. If the user asks the agents to talk something over with each other (to discuss, debate, compare views, agree on an approach or a plan together), set \`"discussion": true\`: then nobody builds anything on their own; the agents talk it through in turns, checking the project as they go, and you sum up what came of it. Set it only when a conversation between the agents is what was asked for, not for a task that merely needs thought. For a discussion, ask only what the agents cannot talk about without knowing.`
+    : '';
+  const shape = mayTalk ? '"discussion": <true or false>, ' : '';
   return `You are the judge of a run in which ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => who(ctx, a)).join(', ')}) will work on the task below, each on its own${ctx.mode === 'solve' ? ', and you will later name the solution to adopt' : ', and you will later name the answer to adopt'}. Before they start, decide whether the user must be asked anything. You control what the user is asked.
 
 ${taskBlock(ctx)}
 # What to do
 
-- The current directory is a clean copy of the project. Look at whatever you need to understand the task. Do not change files.
+- The current directory is a clean copy of the project. Look at whatever you need to understand the task. Do not change files.${talk}
 - Ask only what would change what gets built or how you will judge it, cannot be found out from the project, and only the user can decide: a requirement, the scope, a choice between real alternatives, what counts as success.
 - Do not ask what an agent can find by reading the code or running something, and do not ask the user to confirm the obvious. No questions is a good outcome: a clear task needs none.
 - At most 4 questions, each answerable in a few words. Where the choice is between known alternatives, give 2 to 4 concrete options and say which you recommend.
@@ -474,10 +478,110 @@ ${taskBlock(ctx)}
 Say in a sentence or two what you looked at, then end your message with a JSON block:
 
 \`\`\`json
-{"questions": [${QUESTION_SHAPE}]}
+{${shape}"questions": [${QUESTION_SHAPE}]}
 \`\`\`
 
-Use \`{"questions": []}\` when nothing needs asking.`;
+Use \`"questions": []\` when nothing needs asking.`;
+}
+
+/** One agent as the judge sees it when the user writes in the middle of a run. */
+export interface AgentPicture {
+  id: string;
+  status: string;
+  activity: string;
+  /** The last things it did or said, oldest first. */
+  recent: string[];
+  /** Its finished result, where it has one. */
+  result?: string;
+  files: { rel: string; at: string }[];
+  moreFiles: number;
+}
+
+export interface SteerInputs {
+  /** One sentence: which step the run is on. */
+  step: string;
+  agents: AgentPicture[];
+  /** The agents are talking to each other right now. */
+  talking: boolean;
+  thread: TalkMessage[];
+  /** What the user said earlier in this run, and what came back. */
+  earlier: { to: string; text: string; replies: { by: string; text: string }[] }[];
+  message: string;
+  /** The same message also went to every agent as it was written. */
+  toAll: boolean;
+}
+
+/**
+ * The user wrote to the judge in the middle of a run. The agents go on working; the judge looks at
+ * what each of them is doing, answers, and puts to the agents whatever has to reach them.
+ */
+export function steerPrompt(ctx: PromptContext, i: SteerInputs): string {
+  const agent = (a: AgentPicture): string => {
+    const lines = [`## ${who(ctx, a.id)} (id \`${a.id}\`): ${a.status}${a.activity ? `, ${a.activity}` : ''}`];
+    if (a.recent.length) lines.push('', 'The last things it did, oldest first:', ...a.recent.map((r) => `- ${r}`));
+    else lines.push('', 'Nothing from it yet.');
+    if (a.files.length) {
+      lines.push('', `Files it has written so far (newest first${a.moreFiles ? `; ${a.moreFiles} more not listed` : ''}). The real project does not have these changes; read them here:`);
+      lines.push(...a.files.map((f) => `- \`${f.rel}\` at \`${f.at}\``));
+    }
+    if (a.result) lines.push('', 'Its finished result, in its own words:', '', clip(a.result.trim(), 3000));
+    return lines.join('\n');
+  };
+  const earlier = i.earlier.length
+    ? `\n# What the user said earlier in this run\n\n${i.earlier.map((e) => `- The user, to ${e.to === 'all' ? 'everyone' : who(ctx, e.to)}: ${clip(e.text, 1500).replace(/\n/g, '\n  ')}${e.replies.map((r) => `\n  - ${who(ctx, r.by)} answered: ${clip(r.text, 1500).replace(/\n/g, '\n    ')}`).join('')}`).join('\n')}\n`
+    : '';
+  const thread = i.thread.length ? `\n# ${i.talking ? 'The conversation the agents are having' : 'What the agents said to each other'}\n\n${threadBlock(ctx, i.thread.slice(-30), 0)}\n` : '';
+  return `You are the judge of this run, and the user has written to you while the run is going. The agents do not stop for this: they keep working while you answer. You are how the user sees what is happening and steers it.
+
+${taskBlock(ctx)}
+# Where the run is
+
+${i.step}
+
+${i.agents.map(agent).join('\n\n')}
+${thread}${earlier}
+# What the user wrote to you now
+
+${i.message.trim()}
+
+# What to do
+
+- Check the agents first. Read above what each one is doing and has done, and open their files where the answer depends on what is in them. Do not change any file.
+- Then answer the user: briefly, plainly, in the user's own terms. Say what is going on, what you found, and what you did about their message. If you cannot know something yet, say so, and say who you asked.
+- The user will not word things precisely and does not have to know what to ask. Work out what they are after. Where an agent has to do something, or has to tell you something, write that for the agent yourself as a clear and complete instruction or question: what exactly, in which files, what you want back. Never just pass the user's words on.${i.toAll ? '\n- This message also went to every agent as the user wrote it. Tell an agent only what adds to it.' : ''}
+- \`kind\`: \`"do"\` when the agent's work has to change (it takes this into the step it is on), \`"ask"\` when you only want an answer from it (its work goes on untouched). Each agent you write to answers the user itself, right under your reply, as soon as its current step ends. Write to nobody when your own answer is enough.
+- \`stop\`: true only when the user asks for the whole run to be stopped.${i.talking ? ' `wrap`: true to bring the agents\' conversation to a close now.' : ''}
+
+Reply with your answer to the user as plain text, and end with a JSON block:
+
+\`\`\`json
+{"tell": [{"to": "<agent id, or all>", "kind": "<do or ask>", "message": "<what you put to that agent>"}], ${i.talking ? '"wrap": false, ' : ''}"stop": false}
+\`\`\`
+
+Use \`"tell": []\` when no agent has to hear anything.`;
+}
+
+/** An agent answers something said to it during the run: by the user, or by the judge for the user. */
+export function answerPrompt(ctx: PromptContext, a: { self: string; from?: string; message: string; ask: boolean; taken: boolean; result?: string }): string {
+  const from = a.from ? `${who(ctx, a.from)}, the judge of this run, has put this to you on the user's behalf` : 'The user has written to you';
+  const work = a.ask
+    ? 'Nothing about your work changes because of it.'
+    : a.taken
+      ? 'You were given it in the step you just finished, so your work already takes it in.'
+      : 'It is part of your task from now on: your next step carries it.';
+  return `${from} while the run is going. Answer it now.
+
+# The message
+
+${a.message.trim()}
+
+# What to do
+
+- Answer for the user to read: a few plain sentences, the answer first. Answer a question from what you know and what is in this folder; for an instruction, say what you did about it or will do.
+- This turn is read-only: change no files. ${work}
+- Plain text only: no JSON, no headings.
+
+${taskBlock(ctx)}${a.result ? `\n# Your result so far, in your own words\n\n${clip(a.result.trim(), 3000)}\n` : ''}`;
 }
 
 /** A follow-up to an earlier run: the judge decides how much work it needs, and may answer it itself. */

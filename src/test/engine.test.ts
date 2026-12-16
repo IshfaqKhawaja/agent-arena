@@ -38,9 +38,11 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'steer' | 'answer' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
+  if (prompt.includes('the user has written to you while the run is going')) return 'steer';
+  if (prompt.includes('while the run is going. Answer it now.')) return 'answer';
   if (prompt.startsWith('The user sent this while you were working')) return 'note';
   if (prompt.startsWith('A change to this project is finished')) return 'writeup';
   if (prompt.includes('The user has sent a follow-up')) return 'route';
@@ -529,7 +531,8 @@ test('an agent with no session to resume gets the whole task again along with th
   arena = new Arena({
     workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig({ ...base, agents: [base.agents[0]], judge: null }),
     agentFactory: factory({
-      a: async (_phase, req, call) => {
+      a: async (phase, req, call) => {
+        if (phase === 'answer') return ok('Both are fixed now.');
         prompts.push(req.prompt);
         if (call === 1) {
           await sleep(10);
@@ -547,6 +550,7 @@ test('an agent with no session to resume gets the whole task again along with th
   assert.equal(prompts.length, 2);
   assert.match(prompts[1], /# The task[\s\S]*Fix add\.[\s\S]*# While you were working[\s\S]*And mul\./);
   assert.deepEqual([state.status, state.candidates[0].summary, state.candidates[0].test?.passed], ['done', 'second', 2]);
+  assert.deepEqual(state.notes[0].replies?.map((r) => [r.by, r.text]), [['a', 'Both are fixed now.']], 'with no judge the agent answers what was said to everyone');
   await removeSandboxes(state.sandboxRoot);
 });
 
@@ -1731,4 +1735,262 @@ test('a whole run in the shared folder: two agents, tests, reviews, one common s
   assert.match(sh(ws, 'node', 'check.js'), /"add":true,"sub":true,"mul":true/);
   await removeSandboxes(state.sandboxRoot);
   assert.ok(!fs.existsSync(state.sandboxRoot));
+});
+
+const until = async (what: () => boolean, ms = 5000): Promise<void> => {
+  for (const end = Date.now() + ms; !what(); ) {
+    assert.ok(Date.now() < end, 'waited too long');
+    await sleep(5);
+  }
+};
+
+test('the judge answers the user at once while the agents work: it looks at them, puts worded asks to them, and they answer the user', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const prompts: { id: string; phase: Phase; prompt: string }[] = [];
+  const order: string[] = [];
+  let arena!: Arena;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const keep = (id: string, phase: Phase, req: TurnRequest): void => void prompts.push({ id, phase, prompt: req.prompt });
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig(base),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        keep('a', phase, req);
+        if (phase === 'propose') {
+          fs.writeFileSync(path.join(req.cwd, 'draft.md'), 'a is half way\n');
+          req.onEvent({ t: Date.now(), kind: 'tool', text: 'Edit calc.js' });
+          // Still working when the user writes to the judge, and until the judge has answered.
+          await gate;
+          fix(req.cwd, 'add');
+          order.push('a ends its step');
+          return ok('a first');
+        }
+        if (phase === 'note') {
+          assert.match(req.prompt, /Put by the judge, on the user's behalf: Also fix sub in calc\.js, and say which lines you changed\./);
+          assert.doesNotMatch(req.prompt, /hows it going/, 'the agent gets the judge\'s wording, not the user\'s');
+          fix(req.cwd, 'sub');
+          return ok('a redone');
+        }
+        if (phase === 'answer') {
+          assert.equal(req.readOnly, true);
+          assert.equal(req.resume, 'a-session', 'it answers in the session that did the work');
+          assert.match(req.prompt, /the judge of this run, has put this to you on the user's behalf[\s\S]*Also fix sub in calc\.js/);
+          assert.match(req.prompt, /You were given it in the step you just finished/);
+          order.push('a answers');
+          return ok('Sub is fixed, line 2.');
+        }
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: async (phase, req) => {
+        keep('b', phase, req);
+        if (phase === 'propose') {
+          fix(req.cwd, 'add');
+          return ok('b first');
+        }
+        if (phase === 'answer') {
+          assert.match(req.prompt, /Which functions of calc\.js have you changed/);
+          assert.match(req.prompt, /Nothing about your work changes because of it/);
+          fs.writeFileSync(path.join(req.cwd, 'stray.txt'), 'an answer must leave nothing behind');
+          order.push('b answers');
+          return ok('Only add.');
+        }
+        if (phase === 'review') assert.ok(!fs.existsSync(path.join(req.cwd, 'stray.txt')), 'what an answer wrote is gone');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      judge: (phase, req) => {
+        keep('judge', phase, req);
+        if (phase === 'steer') {
+          assert.equal(req.readOnly, true);
+          assert.equal(arena.state.agents.find((x) => x.id === 'a')!.status, 'working', 'the agents have not stopped for it');
+          assert.match(req.prompt, /## a \(id `a`\): working, solving[\s\S]*tool: Edit calc\.js/, 'the judge is shown what each agent is doing');
+          assert.match(req.prompt, /`draft\.md` at `[^`]*draft\.md`/, 'and where the files it has written so far can be read');
+          assert.match(req.prompt, /# What the user wrote to you now\s+hows it going/);
+          order.push('judge answers');
+          return ok('A is still on add; B is done. I asked B what it changed and told A to take sub too.\n\n```json\n' + JSON.stringify({
+            tell: [
+              { to: 'b', kind: 'ask', message: 'Which functions of calc.js have you changed, by name?' },
+              { to: 'a', kind: 'do', message: 'Also fix sub in calc.js, and say which lines you changed.' },
+              { to: 'nobody', kind: 'do', message: 'dropped' },
+            ],
+            stop: false,
+          }) + '\n```');
+        }
+        return ok(json({ winner: 'merged-r1', reasons: 'ok' }));
+      },
+    }, seen),
+  });
+  const running = arena.run();
+  await until(() => arena.state.agents.find((x) => x.id === 'a')!.activity === 'solving' && arena.state.candidates.some((c) => c.id === 'b' && c.status === 'ready'));
+  const note = arena.say('hows it going', 'judge')!;
+  assert.deepEqual(note.waiting, ['judge']);
+  // The judge's answer, and B's (B has nothing to do), are in while A is still in its step.
+  await until(() => arena.state.notes.length === 3 && arena.state.notes[1].replies !== undefined);
+  assert.equal(arena.state.status, 'running');
+  assert.equal(arena.state.agents.find((x) => x.id === 'a')!.activity, 'solving');
+  assert.deepEqual(note.replies?.map((r) => [r.by, r.text]), [['judge', 'A is still on add; B is done. I asked B what it changed and told A to take sub too.']]);
+  assert.equal(note.waiting, undefined);
+  assert.deepEqual(arena.state.notes[2].waiting, ['a'], 'A owes its answer until its step ends');
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(order, ['judge answers', 'b answers', 'a ends its step', 'a answers']);
+  assert.deepEqual(state.notes.map((n) => [n.to, n.via, n.about, n.ask === true, n.replies?.map((r) => `${r.by}: ${r.text}`), n.waiting]), [
+    ['judge', undefined, undefined, false, ['judge: A is still on add; B is done. I asked B what it changed and told A to take sub too.'], undefined],
+    ['b', 'judge', 1, true, ['b: Only add.'], undefined],
+    ['a', 'judge', 1, false, ['a: Sub is fixed, line 2.'], undefined],
+  ]);
+  assert.deepEqual(seen.filter((x) => x.phase === 'note').map((x) => x.id), ['a'], 'only the agent whose work changes redoes its step; a question redoes nothing');
+  assert.equal(seen.filter((x) => x.id === 'judge' && x.phase === 'note').length, 0);
+  assert.deepEqual(state.candidates.filter((c) => c.kind === 'proposal').map((c) => [c.id, c.summary, c.test?.passed, c.changedFiles]), [['a', 'a redone', 2, ['calc.js', 'draft.md']], ['b', 'b first', 1, ['calc.js']]]);
+  const review = (id: string): string => prompts.find((x) => x.id === id && x.phase === 'review')!.prompt;
+  assert.match(review('a'), /# Messages from the user during this run[\s\S]*Also fix sub in calc\.js/, 'an instruction stays with the agent for the rest of the run');
+  assert.doesNotMatch(review('b'), /Which functions/, 'a question does not');
+  assert.equal(state.agents.find((x) => x.id === 'judge')!.status, 'done');
+  assert.equal(arena.say('too late', 'judge'), undefined);
+  await removeSandboxes(state.sandboxRoot);
+});
+
+test('a message to an agent is answered by it: at once when it has nothing to do, when its step ends otherwise; a run does not close before the answers are in', async () => {
+  let arena!: Arena;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const answered: string[] = [];
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig({ ...base, judge: null }),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase === 'propose') {
+          await gate;
+          fix(req.cwd, 'add');
+          return ok('a first');
+        }
+        if (phase === 'answer') {
+          answered.push('a');
+          assert.match(req.prompt, /^The user has written to you while the run is going\. Answer it now\./);
+          if (/Fail this one/.test(req.prompt)) return { ok: false, text: '', error: 'the tool crashed' };
+          return ok('a: add is done.');
+        }
+        if (phase === 'note') return ok('a first');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: async (phase, req) => {
+        if (phase === 'propose') {
+          fix(req.cwd, 'add');
+          return ok('b first');
+        }
+        if (phase === 'answer') {
+          answered.push('b');
+          return ok(/everyone/.test(req.prompt) ? 'b: here.' : 'b: add, one line.');
+        }
+        return ok(json({ best: 'a', approve: true }));
+      },
+    }),
+  });
+  const running = arena.run();
+  await until(() => arena.state.candidates.some((c) => c.id === 'b' && c.status === 'ready'));
+  const toB = arena.say('What did you change?', 'b')!;
+  await until(() => toB.replies !== undefined);
+  assert.deepEqual([toB.replies!.map((r) => r.text), arena.state.agents.find((x) => x.id === 'a')!.status], [['b: add, one line.'], 'working'], 'B answers while A is still working');
+  const toAll = arena.say('Is everyone fine?')!;
+  assert.deepEqual(toAll.waiting, ['a', 'b'], 'with no judge, each agent answers what is said to everyone');
+  const failing = arena.say('Fail this one.', 'a')!;
+  await until(() => toAll.replies?.length === 1);
+  assert.deepEqual(toAll.waiting, ['a']);
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(toAll.replies!.map((r) => r.text).sort(), ['a: add is done.', 'b: here.']);
+  assert.deepEqual([failing.replies![0].failed, failing.replies![0].text], [true, 'It could not answer: the tool crashed']);
+  assert.equal(state.agents.find((x) => x.id === 'a')!.status, 'done', 'an answer that fails does not fail the agent');
+  assert.ok(state.notes.every((n) => n.waiting === undefined), 'nothing is left unanswered when the run closes');
+  await removeSandboxes(state.sandboxRoot);
+
+  // A stop ends the wait: what could not be answered says so.
+  let stopping!: Arena;
+  stopping = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig({ ...base, agents: [base.agents[0]] }),
+    agentFactory: factory({
+      a: (_phase, req) => new Promise<TurnResult>((resolve) => req.signal?.addEventListener('abort', () => resolve({ ok: false, text: '', error: 'stopped' }))),
+      judge: (phase) => {
+        assert.equal(phase, 'steer');
+        return ok('Stopping it.\n\n```json\n{"tell": [], "stop": true}\n```');
+      },
+    }),
+  });
+  const ending = stopping.run();
+  await until(() => stopping.state.agents.find((x) => x.id === 'a')!.activity === 'solving');
+  const asked = stopping.say('stop everything', 'judge')!;
+  const stopped = await ending;
+  assert.equal(stopped.status, 'stopped');
+  assert.deepEqual([asked.replies![0].text, asked.did], ['Stopping it.', { stopped: true }]);
+  await removeSandboxes(stopped.sandboxRoot);
+});
+
+test('a new task that asks the agents to talk something over becomes a discussion: nobody builds first', async () => {
+  const phases: string[] = [];
+  const arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Have a discussion about how to make the calculator smaller.', interactive: true, config: resolveConfig({ ...base, ask: 'never' }),
+    agentFactory: factory({
+      a: (phase) => { phases.push('a ' + phase); return ok('Drop sub.\n\n```json\n{"done": true}\n```'); },
+      b: (phase) => { phases.push('b ' + phase); return ok('Agreed.\n\n```json\n{"done": true}\n```'); },
+      judge: (phase, req) => {
+        phases.push('judge ' + phase);
+        if (phase === 'intake') {
+          assert.match(req.prompt, /set `"discussion": true`/);
+          return ok('They are asked to talk.\n\n```json\n{"discussion": true, "questions": [{"question": "Dropped, since questions are off?", "why": "x"}]}\n```');
+        }
+        return ok('They agree.\n\n```json\n{"agreed": ["drop sub"], "open": [], "recommend": "Drop it.", "act": ""}\n```');
+      },
+    }),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(state.kind, 'talk');
+  assert.deepEqual(phases, ['judge intake', 'a discuss', 'b discuss', 'judge summary']);
+  assert.deepEqual([state.candidates.length, state.talk!.map((m) => m.from), state.outcome?.agreed, state.pending], [0, ['a', 'b'], ['drop sub'], undefined]);
+  await removeSandboxes(state.sandboxRoot);
+
+  // One agent cannot have a discussion, and is not offered one.
+  const alone = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Discuss it.', interactive: true, config: resolveConfig({ ...base, agents: [base.agents[0]] }),
+    agentFactory: factory({
+      a: (phase, req) => { if (phase === 'propose') fix(req.cwd, 'add'); return ok('done'); },
+      judge: (phase, req) => {
+        if (phase === 'intake') {
+          assert.doesNotMatch(req.prompt, /"discussion"/);
+          return ok('```json\n{"discussion": true, "questions": []}\n```');
+        }
+        return ok(json({ winner: 'a', reasons: 'ok' }));
+      },
+    }),
+  }).run();
+  assert.deepEqual([alone.status, alone.kind, alone.candidates.length], ['done', undefined, 1]);
+  await removeSandboxes(alone.sandboxRoot);
+});
+
+test('in a shared folder, a job an agent leaves running ends with its turn', async (t) => {
+  const ws = sharedRepo();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-shared-'));
+  const why = await shareable(ws, root, 'working');
+  if (why) {
+    t.skip(why);
+    return;
+  }
+  const dir = path.join(root, 'a');
+  await createSandbox({ workspace: ws, dir, base: 'working', link: [], shared: true });
+  const mark = String(70000 + Math.floor(Math.random() * 20000));
+  const left = (): string => {
+    try {
+      return execFileSync('pgrep', ['-f', `^sleep ${mark}$`], { encoding: 'utf8' }).trim();
+    } catch {
+      return '';
+    }
+  };
+  // Detached from the turn in every way a shell can: a new session, no hang-up, its output elsewhere.
+  const r = await runIn(dir, 'sh', ['-c', `setsid nohup sleep ${mark} >/dev/null 2>&1 & sleep 0.2; pgrep -f '^sleep ${mark}$' >/dev/null && echo running`]);
+  assert.match(r.stdout, /running/);
+  await sleep(300);
+  assert.equal(left(), '', 'nothing of the turn is still running');
+  await removeSandboxes(root);
 });

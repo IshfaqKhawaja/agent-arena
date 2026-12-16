@@ -408,3 +408,22 @@ button.tiny { padding: 1px 8px; font-size: 11px; }
 .outcome ul { margin: 0; padding-left: 20px; }
 .outcome .actions { margin-top: 12px; gap: 8px; }
 .saybox button.talktoggle { white-space: nowrap; }
+
+/* Settings button: the options before a run and the details of a run live behind it, nowhere else. */
+button.gear { white-space: nowrap; }
+button.gear.on { border-color: var(--vscode-focusBorder, #0078d4); }
+.settingshead { align-items: center; margin-bottom: 10px; }
+.settingshead h3 { margin: 0; }
+.rundetails { display: flex; flex-direction: column; gap: 12px; }
+.rundetails .settingshead { margin-bottom: 0; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 0.95em; }
+
+/* What you said during a run, and the answers. */
+.chat { display: flex; flex-direction: column; gap: 8px; }
+.chat .bubble.them.failed { border-style: dashed; }
+.chatnote { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
+.passed { align-self: flex-start; max-width: 92%; padding: 6px 12px; border-left: 2px solid var(--line, rgba(127,127,127,.35)); color: var(--dim); }
+.passed .label { display: block; font-size: 0.75em; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.8; margin-bottom: 2px; }
+.passed .said { margin-top: 0; }
+.item.user.byjudge { align-self: flex-start; border-radius: 10px 10px 10px 2px; }
+.promptbar button.gear { margin-left: auto; }

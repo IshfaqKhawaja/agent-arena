@@ -118,7 +118,9 @@ function view(dir: string, s: Shared, kind: 'work' | 'base', harness = false): {
   // or its records would miss them outside the view. So it gets the store as the project has it.
   const objects = path.join(s.workspace, '.git', 'objects');
   if (harness && fs.existsSync(objects)) args.push('--ro-bind', objects, objects);
-  args.push('--chdir', s.workspace, '--die-with-parent', '--');
+  // A process space of its own: whatever the command leaves running, detached or not, ends with it.
+  // So a stopped run leaves nothing behind, and no job of one turn runs on into the next.
+  args.push('--unshare-pid', '--proc', '/proc', '--chdir', s.workspace, '--die-with-parent', '--');
   return { args, done };
 }
 
@@ -545,6 +547,18 @@ export async function sharedDiscard(dir: string, s: Shared): Promise<boolean> {
  * Where a file or folder of the agent's view is on disk, for reading it from outside the view:
  * in the highest layer that has it, else in the project. Nothing when the agent deleted it.
  */
+/** The files the agent has written so far, in any of its layers: path in the project, and where it can be read. */
+export function sharedTouched(dir: string, s: Shared): { rel: string; at: string }[] {
+  const { kinds } = scan(dir, 1, s.sealed + 1);
+  const out: { rel: string; at: string }[] = [];
+  for (const [rel, kind] of kinds) {
+    if (kind !== 'file') continue;
+    const at = sharedPath(dir, s, rel);
+    if (at) out.push({ rel, at });
+  }
+  return out;
+}
+
 export function sharedPath(dir: string, s: Shared, rel: string): string | undefined {
   for (let n = s.sealed + 1; n >= 1; n--) {
     const p = path.join(upOf(dir, n), rel);

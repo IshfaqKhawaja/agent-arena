@@ -142,6 +142,8 @@ private layer that holds only the files that agent changed, added or deleted.
   works for the agents and for the test command; `sandbox.link` is not needed.
 - **Your files are never written.** What an agent changes exists only in its layer until you apply
   a result. The other agents do not see it, and neither does your editor.
+- **Nothing is left running.** Each turn has a process space of its own. A job an agent starts and
+  walks away from, detached or in the background, ends when the turn ends, and Stop ends all of it.
 - **A result is exactly what the agent touched,** compared with what the project had: changed, new
   and deleted files, tracked by git or not. Files git ignores are left out, as with copies.
 
@@ -268,19 +270,39 @@ model remembered: every step is given everything it needs.
   agent in its own column; **Timeline** shows everything from every agent in the order it happened.
 - **The agents talked it over** is what they said to each other after reviewing, as one
   conversation; a discussion you started is shown the same way, with what came of it under it.
-- **Details** holds the rest, folded: the scores, each result, the reviews and votes, and the models
-  used with their cost.
+- **⚙ Settings**, at the top right, holds the rest and keeps it off the page until you want it: how
+  the run was set up, the scores, each result, the reviews and votes, and the models used with
+  their cost. On the start screen the same button opens the settings for the next run.
 - Thinking appears as soon as the tool reports it. Claude gives a summary of its thinking; Codex
   gives a short summary line per reasoning step. Long thinking is cut to a few lines; click it for
   the rest. A custom agent shows thinking only if its command prints it as ordinary output.
 
 ### Saying something while they work
 
-The box at the bottom of a run sends a message to every agent or to one of them. An agent that is in
-the middle of a step gets the message when that step ends, in the same session, and redoes the step
-with it; an agent that is waiting gets it with its next step. Every later step, and the judge, carry
-it too. While the agents are talking to each other it is a turn of their conversation instead, and
-nobody redoes anything. **Reviews and discussion** lists what you said and who has been given it.
+The box at the bottom of a run is for talking to the team while it works. Nothing stops for it.
+
+**To the judge** (where the box points when there is a judge): the judge answers right away, beside
+the agents' work. Before it answers it is shown what every agent is doing: its current step, the
+last things it did, the files it has written so far and where to read them, and its result if it
+has one. You do not have to word things well. "whats codex doing, is everything getting fixed??" is
+enough: the judge works out what you are after, answers you, and where an agent has to do or tell
+something it writes that for the agent itself, as a complete instruction or question. What it puts
+to an agent is shown under its answer, and so is that agent's reply. Through the judge you can
+change what the agents do, ask what they found, close their conversation, or stop the run.
+
+**To one agent:** it answers you itself. An agent with nothing to do answers at once; one in the
+middle of a step takes the message into that step first (in the same session, redoing what the
+message changes) and answers when the step ends. The box says which it will be.
+
+**To everyone:** every agent takes it in as above, and the judge answers you. Without a judge each
+agent answers.
+
+Every later step, and the judge's decision, carry what you said. A question the judge puts to an
+agent is only answered; it changes nobody's work. While the agents are talking to each other, a
+message to them is a turn of their conversation instead, and nobody redoes anything.
+
+An answer is a turn of its own: it resumes the agent's session, changes no files, and leaves the
+agent's work where it was. A run does not close while an answer is still owed.
 
 After the run the same box takes a follow-up, and the conversation stays on screen: what you asked
 before and what came of it are above, and a click on an earlier result opens it. The follow-up goes
@@ -294,6 +316,11 @@ With a judge, the judge reads the follow-up first, alone, and decides how much w
 | A small or clear change | The judge gives it to one agent, usually the author of the result. The others sit it out. |
 | A new piece of work | Everyone works on it, as in a first run. |
 | Something to discuss ("argue about…", "what do you each think of…") | The agents talk it over with each other and the judge sums it up. Nothing is built. |
+
+A first task is read the same way. "Have a discussion about how to make this run in the browser"
+starts a discussion at once: the agents talk in turns, checking the project as they go, and the
+judge sums it up. Without that, each agent would first build a result of its own and only then
+talk. This needs a judge and at least two agents.
 
 Without a judge every agent works on it. **💬 Discuss** next to Send makes it a discussion whatever
 the judge would have decided (see "The agents talking to each other"). **Change agents first** under the box takes the follow-up
@@ -439,8 +466,14 @@ and reply in `turns/`.
   folder Codex records is the project itself, and that entry stays.
 - **An exported `ANTHROPIC_API_KEY` overrides the claude.ai login.** If the key is refused, the
   Claude adapter retries with the login and says so in the agent's lane.
-- **A message sent mid-run costs a turn** for every agent that was working when you sent it, because
-  each redoes its step with it.
+- **A message sent mid-run costs turns.** The answer is one turn. An agent that was in the middle of
+  a step when an instruction reached it also redoes that step with it. A question costs only the
+  answer.
+- **The judge answers at once only while it has nothing else to do,** which is most of a run: the
+  agents work, are tested and review each other without it. While it is itself in a step (reading
+  the task, deciding, judging) the answer comes when that step ends.
+- **An agent in the middle of a step answers when the step ends,** not before. Ask the judge when
+  you want to know now what an agent is doing: it can see the agent's activity and files.
 - **A run does not survive a window reload.** It is marked interrupted; its finished candidates and
   transcripts stay readable.
 

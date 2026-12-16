@@ -160,9 +160,9 @@ export interface StreamItem {
   t: number;
   /**
    * `thinking`: the model's reasoning, as far as its CLI gives it out. `user`: a message the user
-   * sent during the run. `phase`: the start of a turn.
+   * sent during the run. `judge`: what the judge put to this agent on the user's behalf. `phase`: the start of a turn.
    */
-  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user';
+  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user' | 'judge';
   text: string;
 }
 
@@ -181,6 +181,28 @@ export interface UserNote {
   attachedText?: string;
   /** Said while the agents were talking to each other: it is a turn of that conversation. */
   inTalk?: boolean;
+  /** Written by the judge for the user, after the user wrote to the judge: the judge's id. */
+  via?: string;
+  /** For a message the judge wrote: the id of the user's message it came from. */
+  about?: number;
+  /** A question only: the agent answers it, and its work goes on as it was. */
+  ask?: boolean;
+  /** Agents that still owe the user an answer to this message. */
+  waiting?: string[];
+  /** The answers, in the order they came. */
+  replies?: NoteReply[];
+  /** What the judge did about it besides answering. */
+  did?: { wrapped?: boolean; stopped?: boolean };
+}
+
+/** An agent's answer to something said during the run. */
+export interface NoteReply {
+  t: number;
+  /** Agent id. */
+  by: string;
+  text: string;
+  /** It could not answer; `text` says why. */
+  failed?: boolean;
 }
 
 export interface TurnRequest {
