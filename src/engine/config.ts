@@ -12,6 +12,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   mode: 'solve',
   maxRounds: 2,
   discussion: 2,
+  talkLimit: 12,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
   writeup: true,
@@ -28,8 +29,10 @@ export const SAMPLE_CONFIG = {
   ask: 'always',
   mode: 'solve',
   maxRounds: 2,
-  '// discussion': 'After the reviews the agents talk to each other, for at most this many rounds. 0 turns it off.',
+  '// discussion': 'After the reviews the agents talk to each other, one at a time, for at most this many messages each. 0 turns it off.',
   discussion: 2,
+  '// talkLimit': 'A discussion you start yourself ends after this many messages, unless it ends by itself first.',
+  talkLimit: 12,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
   lead: 'auto',
   '// routing': 'For seats whose model is "auto": how strong a model each step gets (strong, balanced, cheap).',
@@ -158,7 +161,11 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   }
   if (typeof limits.retries !== 'number' || limits.retries < 0) throw new Error('"limits.retries" must be 0 or more');
 
-  return { agents: checked, judge, ask, mode, maxRounds, discussion, lead, routing, writeup, branch, apply, test, sandbox, limits };
+  const talkLimit = r.talkLimit ?? d.talkLimit;
+  if (typeof talkLimit !== 'number' || !Number.isInteger(talkLimit) || talkLimit < 2 || talkLimit > 40) {
+    throw new Error('"talkLimit" must be a whole number from 2 to 40');
+  }
+  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }
 
 /** Read `<workspace>/.arena.json`; a missing file means defaults. */

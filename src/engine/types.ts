@@ -1,7 +1,7 @@
 /** Shared types of the arena engine. Nothing in src/engine imports `vscode`. */
 
 export type Mode = 'solve' | 'discuss';
-export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
+export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
 /** How strong a model a step needs. */
 export type Tier = 'strong' | 'balanced' | 'cheap';
 /** The kinds of work an agent turn can be. */
@@ -115,10 +115,13 @@ export interface ArenaConfig {
   /** After the verdict, have the cheapest model write a commit message and PR text for the winner (solve mode). */
   writeup: boolean;
   /**
-   * After the reviews the agents talk to each other: each answers what the others said about its
-   * work and puts its own doubts to them. At most this many rounds; 0 turns the discussion off.
+   * After the reviews the agents talk to each other, one at a time: each answers what the others
+   * said about its work and puts its own doubts to them. At most this many messages per agent; 0
+   * turns the discussion off.
    */
   discussion: number;
+  /** A discussion the user starts on a topic ends after this many messages, unless it ends by itself first. */
+  talkLimit: number;
   /** Put the winning result on a new branch of the project when the run ends (git projects only). */
   branch: boolean;
   /**
@@ -162,6 +165,8 @@ export interface UserNote {
   attached?: Attached[];
   /** How the agents are told about those attachments. */
   attachedText?: string;
+  /** Said while the agents were talking to each other: it is a turn of that conversation. */
+  inTalk?: boolean;
 }
 
 export interface TurnRequest {
@@ -243,14 +248,19 @@ export interface Review {
   best?: string;
 }
 
-/** Something one agent said to the others in the discussion after the reviews. */
+/** Something said in a conversation between the agents: by one of them, or by the user. */
 export interface TalkMessage {
   id: number;
   t: number;
+  /** 1 until every agent has had a turn, 2 until every agent has had a second one, and so on. */
   round: number;
-  /** Agent id of the speaker. */
+  /** Agent id of the speaker, or `user`. */
   from: string;
+  /** Who it is put to: an agent id, or `all`. */
+  to?: string;
   text: string;
+  /** For the agents only: how a user's message names what was attached to it. */
+  extra?: string;
   /** The speaker has nothing more to add unless someone raises something new. */
   done: boolean;
 }
@@ -382,12 +392,22 @@ export interface RunState {
   candidates: Candidate[];
   reviews: Review[];
   votes: Vote[];
-  /** What the agents said to each other after the reviews, in order. */
+  /** `talk`: the user asked the agents to discuss something. No results, no verdict: a conversation and what came of it. */
+  kind?: 'talk';
+  /** What the agents said to each other, and what the user said to them meanwhile, in order. */
   talk?: TalkMessage[];
+  /** How that conversation ended: nobody had more to add, the limit was reached, the user or the judge closed it. */
+  talkEnd?: { how: 'settled' | 'limit' | 'user' | 'judge'; why?: string };
+  /** What came of a discussion the user started, as the judge summed it up. `act`: the instruction that would carry it out. */
+  outcome?: { by: string; text: string; agreed: string[]; open: string[]; recommend: string; act: string };
+  /** Each agent's copy of the project, by agent id. A later discussion carries on in them. */
+  copies?: Record<string, string>;
+  /** Each agent's sessions with its tool, so a later discussion carries on where the agent left off. */
+  sessions?: Record<string, string>;
   verdict?: Verdict;
   writeup?: Writeup;
   /** A follow-up: how the judge decided to handle it. */
-  route?: { handle: 'answer' | 'one' | 'all'; agent?: string; why: string };
+  route?: { handle: 'answer' | 'one' | 'all' | 'talk'; agent?: string; why: string };
   /** A follow-up the judge answered itself. The run ends with it: no candidates, no verdict. */
   reply?: { by: string; text: string };
   /** The branch of the project the winning result was put on, by itself, when the run ended. */

@@ -27,8 +27,10 @@ Options for run:
   --mode solve|discuss  solve: change code and score it. discuss: answer a question
   --test "<command>"    test command, overriding the config
   --rounds <n>          merge/vote rounds
-  --discuss <n>         after the reviews the agents talk to each other, for at most n rounds
-                        (default 2; 0 turns it off)
+  --discuss <n>         after the reviews the agents talk to each other, one at a time, for at
+                        most n messages each (default 2; 0 turns it off)
+  --talk                the agents discuss the prompt among themselves and the judge sums it up;
+                        nothing is built (needs two agents)
   --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
                         separated (steps: ${JOBS.join(', ')})
   --attach <paths>      files and folders for the agents to read, comma separated (images too)
@@ -167,7 +169,9 @@ async function main(): Promise<number> {
     if (!fs.existsSync(full)) throw new Error(`--attach: ${p} does not exist`);
     return { name: path.basename(full), path: full };
   });
-  const arena = new Arena({ workspace, runDir, config, prompt, runId, interactive, attachments });
+  const talk = flags.has('talk');
+  if (talk && config.agents.filter((a) => a.enabled !== false).length < 2) throw new Error('--talk needs at least two agents');
+  const arena = new Arena({ workspace, runDir, config, prompt, runId, interactive, attachments, talk });
   const quiet = flags.has('quiet');
   const seen = new Set<string>();
   let asking = 0;
@@ -231,6 +235,18 @@ async function main(): Promise<number> {
     console.log(`${c.id} (${c.author}, ${c.status}): ${c.changedFiles.length} files, +${c.insertions} -${c.deletions}${c.patchFile ? '  ' + c.patchFile : ''}`);
   }
   if (state.reply) console.log(`\n${state.reply.text}`);
+  if (state.kind === 'talk') {
+    const name = (id: string): string => (id === 'user' ? 'You' : state.agents.find((a) => a.id === id)?.label ?? id);
+    for (const m of state.talk ?? []) console.log(`\n${name(m.from)}${m.to && m.to !== 'all' ? ' to ' + name(m.to) : ''}:\n${m.text}`);
+    const o = state.outcome;
+    if (o) {
+      console.log(`\nSummed up by ${name(o.by)}:\n${o.text}`);
+      if (o.agreed.length) console.log('Agreed:\n' + o.agreed.map((x) => '  - ' + x).join('\n'));
+      if (o.open.length) console.log('Still open:\n' + o.open.map((x) => '  - ' + x).join('\n'));
+      if (o.recommend) console.log(`Recommended: ${o.recommend}`);
+      if (o.act) console.log(`To carry it out, run: arena run ${JSON.stringify(o.act)}`);
+    }
+  }
   const v = state.verdict;
   if (v) {
     console.log(`\nWinner: ${v.winner} (decided by ${v.decidedBy}${v.consensus ? ', agents agreed' : ''})\n${v.reasons}`);

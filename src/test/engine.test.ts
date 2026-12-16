@@ -37,7 +37,7 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
   if (prompt.startsWith('The user sent this while you were working')) return 'note';
@@ -46,6 +46,8 @@ function phaseOf(prompt: string): Phase {
   if (prompt.includes('Decide whether a common')) return 'plan';
   if (prompt.includes('decide whether the user must be asked anything')) return 'intake';
   if (prompt.includes('You decide what the user is actually asked')) return 'triage';
+  if (prompt.includes('you are moderating a conversation')) return 'moderate';
+  if (prompt.includes('Sum it up for the user')) return 'summary';
   if (prompt.startsWith('You are the judge')) return 'judge';
   if (prompt.includes('You are writing the common')) return 'merge';
   if (prompt.includes('Decide whether you accept it')) return 'vote';
@@ -1090,15 +1092,20 @@ test('picking by hand: nobody names a winner; a result can be applied and taken 
   await removeSandboxes(state.sandboxRoot);
 });
 
-test('after the reviews the agents talk to each other until nobody has more to add, and the next steps are shown it', async () => {
+/** The parts of a conversation prompt an agent is shown. */
+const shownTo = (prompt: string): { reviews: string; thread: string } => ({
+  reviews: prompt.includes('in their reviews') ? prompt.split('in their reviews')[1].split('# The conversation so far')[0] : '',
+  thread: prompt.split('# The conversation so far')[1].split('# What to do')[0],
+});
+
+test('after the reviews the agents talk one at a time, each seeing everything said so far, until nobody has more to add', async () => {
   const ws = makeRepo();
   const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
-  const heard: Record<string, string[]> = { a: [], b: [] };
-  const said = (prompt: string): string => prompt.split('# What the others said')[1].split('# What to do')[0];
+  const heard: Record<string, { reviews: string; thread: string }[]> = { a: [], b: [] };
   const speak = (id: 'a' | 'b', req: TurnRequest, n: number): TurnResult => {
-    heard[id].push(said(req.prompt));
+    heard[id].push(shownTo(req.prompt));
     fs.writeFileSync(path.join(req.cwd, 'stray.txt'), 'talking must not leave files');
-    if (id === 'a') return ok(n === 1 ? 'B, you are right that mul was wrong in mine.\n\n```json\n{"done": false, "best": "b"}\n```' : 'Nothing to add.\n\n```json\n{"done": true, "best": "b"}\n```');
+    if (id === 'a') return ok(n === 1 ? 'B, you are right that mul was wrong in mine.\n\n```json\n{"done": false, "to": "b", "best": "b"}\n```' : 'Nothing to add.\n\n```json\n{"done": true, "best": "b"}\n```');
     return ok(n === 1 ? 'A, does your sub handle negatives?\n\n```json\n{"done": false, "best": "b"}\n```' : 'Agreed, then.\n\n```json\n{"done": true}\n```');
   };
   // Whoever writes the common solution is shown the whole discussion.
@@ -1128,7 +1135,7 @@ test('after the reviews the agents talk to each other until nobody has more to a
         throw new Error('b should not ' + phase);
       },
       judge: (phase, req) => {
-        assert.equal(phase, 'judge');
+        assert.equal(phase, 'judge', 'after the reviews nobody moderates: the judge is only asked for the verdict');
         assert.match(req.prompt, /# What the agents said to each other after the reviews[\s\S]*A, does your sub handle negatives\?/);
         return ok(json({ winner: 'merged-r1', confidence: 0.9, reasons: 'all pass', risks: [], followups: [] }));
       },
@@ -1136,21 +1143,215 @@ test('after the reviews the agents talk to each other until nobody has more to a
   });
   const state = await arena.run();
   assert.equal(state.status, 'done', state.error);
-  // Two rounds of the three allowed: in the second both said they were done.
-  assert.deepEqual(state.phases.filter((p) => p.name === 'discuss').map((p) => [p.round, p.status, p.note]), [[1, 'done', '2 messages'], [2, 'done', '2 messages']]);
-  assert.deepEqual(state.talk!.map((m) => [m.round, m.from, m.done]).sort(), [[1, 'a', false], [1, 'b', false], [2, 'a', true], [2, 'b', true]]);
-  assert.equal(state.talk!.find((m) => m.from === 'a' && m.round === 1)!.text, 'B, you are right that mul was wrong in mine.', 'the JSON block is not part of what was said');
-  // Round 1: each is handed the other's review, not its own, and without the JSON. Round 2: only what the other said since.
-  assert.match(heard.a[0], /in their reviews[\s\S]*REVIEW-BY-B/);
-  assert.doesNotMatch(heard.a[0], /REVIEW-BY-A|"best"/);
-  assert.match(heard.a[1], /since you last spoke[\s\S]*A, does your sub handle negatives\?/);
-  assert.doesNotMatch(heard.a[1], /REVIEW-BY-B|B, you are right/);
-  assert.match(heard.b[1], /B, you are right that mul was wrong in mine\./);
+  // One step, four messages, in turn: the six allowed were not needed.
+  assert.deepEqual(state.phases.filter((p) => p.name === 'discuss').map((p) => [p.round, p.status, p.note]), [[1, 'done', '4 messages, nobody had more to add']]);
+  assert.deepEqual(state.talk!.map((m) => [m.round, m.from, m.to, m.done]), [[1, 'a', 'b', false], [1, 'b', 'all', false], [2, 'a', 'all', true], [2, 'b', 'all', true]]);
+  assert.deepEqual(state.talkEnd, { how: 'settled' });
+  assert.equal(state.talk![0].text, 'B, you are right that mul was wrong in mine.', 'the JSON block is not part of what was said');
+  // The first time, each is handed the other's review, not its own, and without the JSON.
+  assert.match(heard.a[0].reviews, /REVIEW-BY-B/);
+  assert.doesNotMatch(heard.a[0].reviews, /REVIEW-BY-A|"best"/);
+  assert.match(heard.a[0].thread, /Nobody has spoken yet/);
+  // B speaks second and already sees what A just said: nobody waits a round for an answer.
+  assert.match(heard.b[0].reviews, /REVIEW-BY-A/);
+  assert.match(heard.b[0].thread, /### a, to b\s+B, you are right that mul was wrong in mine\./);
+  // Later turns: no reviews again, the whole conversation, and a mark where the new part begins.
+  assert.equal(heard.a[1].reviews, '');
+  assert.match(heard.a[1].thread, /B, you are right[\s\S]*new since you last spoke[\s\S]*A, does your sub handle negatives\?/);
+  assert.match(heard.b[1].thread, /A, does your sub[\s\S]*new since you last spoke[\s\S]*Nothing to add\./);
   assert.ok(seen.filter((s) => s.phase === 'discuss').every((s) => s.readOnly && s.resume), 'talking is read-only and continues each agent\'s session');
-  assert.equal(seen.filter((s) => s.phase === 'discuss').length, 4);
+  assert.deepEqual(seen.filter((s) => s.phase === 'discuss').map((s) => s.id), ['a', 'b', 'a', 'b']);
   // A changed mind is recorded: a now says it would build on b.
   assert.equal(state.reviews.find((r) => r.agentId === 'a')?.best, 'b');
   assert.equal(state.candidates.find((c) => c.id === 'merged-r1')?.test?.passed, 3);
+  // The copies and sessions are kept with the run, for a discussion that carries on later.
+  assert.deepEqual(Object.keys(state.copies!).sort(), ['a', 'b', 'judge']);
+  assert.equal(state.sessions![`a\n${state.copies!.a}\n`], 'a-session');
   assert.throws(() => resolveConfig({ ...base, discussion: 9 }), /"discussion" must be a whole number from 0 to 5/);
+  assert.throws(() => resolveConfig({ ...base, talkLimit: 1 }), /"talkLimit" must be a whole number from 2 to 40/);
+  assert.equal(resolveConfig(base).talkLimit, 12);
   await removeSandboxes(state.sandboxRoot);
+});
+
+test('what the user says while the agents talk is a turn of the conversation: nobody redoes a reply, and the agent it is put to answers next', async () => {
+  const ws = makeRepo();
+  const order: string[] = [];
+  let arena!: Arena;
+  let bSaw = '';
+  const proposeAndReview = (id: string, names: string[], phase: Phase, req: TurnRequest): TurnResult | undefined => {
+    if (phase === 'propose') { fix(req.cwd, ...names); return ok('## Approach\n' + names.join(' and ')); }
+    if (phase === 'review') return ok(`REVIEW-BY-${id}\n\n` + json({ best: id }).trim());
+    if (phase === 'vote') return ok(json({ approve: true, blocking: [], comments: 'fine' }));
+    return undefined;
+  };
+  arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, discussion: 3, maxRounds: 1 }),
+    agentFactory: factory({
+      a: (phase, req, n) => {
+        const r = proposeAndReview('a', ['add', 'sub'], phase, req);
+        if (r) return r;
+        if (phase === 'discuss') { order.push('a' + n); return ok(n === 1 ? 'I fixed add and sub.\n\n```json\n{"done": false}\n```' : 'Fine by me.\n\n```json\n{"done": true}\n```'); }
+        if (phase === 'merge') {
+          // Later steps carry what the user said: in the discussion they read, and as part of the task.
+          assert.match(req.prompt, /# What the agents said to each other after the reviews[\s\S]*### The user, to b\s+B, keep the function names\./);
+          assert.match(req.prompt, /# Messages from the user during this run[\s\S]*B, keep the function names\./);
+          fix(req.cwd, 'mul');
+          return ok('## Taken from each candidate\nmul');
+        }
+        throw new Error('a should not ' + phase);
+      },
+      b: (phase, req, n) => {
+        const r = proposeAndReview('b', ['add', 'mul'], phase, req);
+        if (r) return r;
+        if (phase === 'discuss') {
+          order.push('b' + n);
+          if (n === 1) {
+            // The user speaks to b while b is in the middle of its turn.
+            assert.ok(arena.say('B, keep the function names.', 'b'));
+            return ok('I fixed add and mul.\n\n```json\n{"done": false}\n```');
+          }
+          bSaw = shownTo(req.prompt).thread;
+          assert.doesNotMatch(req.prompt, /# Messages from the user during this run/, 'in the conversation the message is not repeated as a note');
+          return ok('Understood: the names stay.\n\n```json\n{"done": true}\n```');
+        }
+        if (phase === 'merge') { fix(req.cwd, 'sub'); return ok('## Taken from each candidate\nsub'); }
+        throw new Error('b should not ' + phase + ': a message in a conversation makes nobody redo a reply');
+      },
+      judge: () => ok(json({ winner: 'merged-r1', confidence: 0.9, reasons: 'all pass', risks: [], followups: [] })),
+    }),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  // b was spoken to, so b answers before a gets its second turn.
+  assert.deepEqual(order, ['a1', 'b1', 'b2', 'a2']);
+  assert.deepEqual(state.talk!.map((m) => [m.from, m.to]), [['a', 'all'], ['user', 'b'], ['b', 'all'], ['b', 'all'], ['a', 'all']]);
+  assert.match(bSaw, /new since you last spoke[\s\S]*### The user, to b\s+B, keep the function names\./);
+  assert.deepEqual(state.notes.map((n) => [n.text, n.to, n.inTalk]), [['B, keep the function names.', 'b', true]]);
+  assert.equal(arena.wrapUp(), false, 'nothing to close once the conversation is over');
+  await removeSandboxes(state.sandboxRoot);
+});
+
+test('a discussion the user starts carries on in the copies and sessions the agents have; the judge moderates and sums it up', async () => {
+  const ws = makeRepo();
+  // The run the discussion is about.
+  const first = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, maxRounds: 0, lead: 'best' }),
+    agentFactory: factory({
+      a: (phase, req) => { if (phase === 'propose') { fix(req.cwd, 'add', 'sub', 'mul'); return ok('all three'); } return ok('REVIEW\n\n' + json({ best: 'a' }).trim()); },
+      b: (phase, req) => { if (phase === 'propose') { fix(req.cwd, 'add'); return ok('add only'); } return ok('REVIEW\n\n' + json({ best: 'a' }).trim()); },
+      judge: () => ok(json({ winner: 'a', confidence: 0.9, reasons: 'all pass', risks: [], followups: [] })),
+    }),
+  }).run();
+  assert.equal(first.status, 'done', first.error);
+  const copies = first.copies!;
+  // Something of the user's own in a's copy: a discussion must not sweep it away.
+  fs.writeFileSync(path.join(copies.a, 'mine.txt'), 'left here by hand');
+
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const cwds: Record<string, string> = {};
+  const prompts: string[] = [];
+  const arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'B, tell a why its mul is wrong, then settle on one approach.', parent: first.id, context: EARLIER, interactive: true,
+    talk: true, carry: { copies, sessions: first.sessions }, config: resolveConfig({ ...base, talkLimit: 10 }),
+    agentFactory: factory({
+      a: (phase, req, n) => {
+        assert.equal(phase, 'discuss');
+        cwds.a = req.cwd;
+        prompts.push(req.prompt);
+        return ok(`a says ${n}\n\n` + '```json\n{"done": false, "to": "b"}\n```');
+      },
+      b: (phase, req, n) => {
+        assert.equal(phase, 'discuss');
+        cwds.b = req.cwd;
+        prompts.push(req.prompt);
+        fs.writeFileSync(path.join(req.cwd, 'stray.txt'), 'talking must not leave files');
+        return ok(`b says ${n}\n\n` + '```json\n{"done": false}\n```');
+      },
+      judge: (phase, req) => {
+        if (phase === 'moderate') {
+          assert.match(req.prompt, /b says 1[\s\S]*a says 1[\s\S]*b says 2[\s\S]*a says 2/);
+          return ok('```json\n{"continue": false, "next": "", "why": "They are repeating themselves."}\n```');
+        }
+        assert.equal(phase, 'summary');
+        assert.match(req.prompt, /the conversation is over \(you closed it\)[\s\S]*B, tell a why[\s\S]*a says 2/);
+        return ok('They settled on a\'s approach.\n\n```json\n{"agreed": ["Keep a\'s mul."], "open": ["Negative numbers."], "recommend": "Apply a\'s result.", "act": "Make mul multiply, as in a\'s result."}\n```');
+      },
+    }, seen),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(state.kind, 'talk');
+  // The user called on b by name, so b opens; then they take turns until the judge closes it at its first look.
+  assert.deepEqual(state.talk!.map((m) => m.text), ['b says 1', 'a says 1', 'b says 2', 'a says 2']);
+  assert.deepEqual(state.talkEnd, { how: 'judge', why: 'They are repeating themselves.' });
+  assert.deepEqual(state.outcome, { by: 'judge', text: 'They settled on a\'s approach.', agreed: ['Keep a\'s mul.'], open: ['Negative numbers.'], recommend: 'Apply a\'s result.', act: 'Make mul multiply, as in a\'s result.' });
+  assert.deepEqual(state.phases.map((p) => p.name), ['setup', 'discuss', 'summary']);
+  assert.equal(state.candidates.length, 0);
+  assert.equal(state.verdict, undefined);
+  // Same copies, same sessions: nothing was copied again, and each agent carries on where it was.
+  assert.deepEqual(cwds, { a: copies.a, b: copies.b });
+  assert.ok(seen.every((s) => s.readOnly && s.resume === `${s.id}-session`), JSON.stringify(seen));
+  assert.ok(!fs.existsSync(state.sandboxRoot), 'no new copy of the project was made');
+  // A copy that was clean is restored after a turn; one the user had changed is left exactly as it was.
+  assert.ok(!fs.existsSync(path.join(copies.b, 'stray.txt')));
+  assert.equal(fs.readFileSync(path.join(copies.a, 'mine.txt'), 'utf8'), 'left here by hand');
+  // The topic and what came before are in every turn; there are no reviews to hand over.
+  assert.match(prompts[0], /The user has asked you and a \(id `a`\) to discuss something among yourselves[\s\S]*B, tell a why[\s\S]*# Earlier in this conversation/);
+  assert.doesNotMatch(prompts[0], /in their reviews|"best"/);
+  assert.match(prompts[0], /At most 9 more messages will follow yours/);
+  assert.throws(() => new Arena({ workspace: ws, runDir: runsDir(), prompt: 'Discuss.', talk: true, config: resolveConfig(solo), agentFactory: factory({}) }), /A discussion needs at least two agents/);
+  await removeSandboxes(first.sandboxRoot);
+});
+
+test('a follow-up the judge reads as something to discuss becomes a discussion; without a judge it runs to its limit or until the user closes it', async () => {
+  const ws = makeRepo();
+  const order: string[] = [];
+  const routed = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Argue about whether sub should accept strings.', parent: 'earlier-run', context: EARLIER, interactive: true, config: resolveConfig(base),
+    agentFactory: factory({
+      a: (phase) => { assert.equal(phase, 'discuss'); order.push('a'); return ok('It should not.\n\n```json\n{"done": true}\n```'); },
+      b: (phase) => { assert.equal(phase, 'discuss'); order.push('b'); return ok('It should not, agreed.\n\n```json\n{"done": true}\n```'); },
+      judge: (phase, req) => {
+        if (phase === 'route') {
+          assert.match(req.prompt, /`talk`: the user wants the agents to discuss/);
+          return ok('```json\n{"handle": "talk", "agent": "b", "why": "They are asked to argue it out."}\n```');
+        }
+        assert.equal(phase, 'summary', 'a conversation that settles in two messages needs no moderating');
+        return ok('Both say no.\n\n```json\n{"agreed": ["sub takes numbers only"], "open": [], "recommend": "Leave it.", "act": ""}\n```');
+      },
+    }),
+  });
+  const state = await routed.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(state.route, { handle: 'talk', agent: 'b', why: 'They are asked to argue it out.' });
+  assert.equal(state.kind, 'talk');
+  assert.deepEqual(order, ['b', 'a'], 'the agent the judge named opens');
+  assert.deepEqual(state.talkEnd, { how: 'settled' });
+  assert.deepEqual([state.outcome!.text, state.outcome!.act], ['Both say no.', '']);
+  assert.ok(fs.existsSync(path.join(state.sandboxRoot, 'a')), 'with nothing to carry on in, the agents get fresh copies');
+  await removeSandboxes(state.sandboxRoot);
+
+  // No judge: nobody moderates and nobody sums up. It stops at the limit.
+  const never = (text: string) => (): TurnResult => ok(`${text}\n\n` + '```json\n{"done": false}\n```');
+  const limited = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Discuss the calculator.', talk: true, config: resolveConfig({ ...base, judge: null, talkLimit: 3 }),
+    agentFactory: factory({ a: never('a again'), b: never('b again') }),
+  }).run();
+  assert.equal(limited.status, 'done', limited.error);
+  assert.deepEqual(limited.talk!.map((m) => m.from), ['a', 'b', 'a']);
+  assert.deepEqual(limited.talkEnd, { how: 'limit' });
+  assert.equal(limited.outcome, undefined);
+  await removeSandboxes(limited.sandboxRoot);
+
+  // The user closes it: whoever is speaking finishes, and that is the end.
+  let closing!: Arena;
+  closing = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Discuss the calculator.', talk: true, config: resolveConfig({ ...base, judge: null }),
+    agentFactory: factory({ a: () => { assert.equal(closing.wrapUp(), true); return never('a once')(); }, b: never('b never') }),
+  });
+  const closed = await closing.run();
+  assert.equal(closed.status, 'done', closed.error);
+  assert.deepEqual(closed.talk!.map((m) => m.text), ['a once']);
+  assert.deepEqual(closed.talkEnd, { how: 'user' });
+  await removeSandboxes(closed.sandboxRoot);
 });

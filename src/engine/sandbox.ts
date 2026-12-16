@@ -255,6 +255,12 @@ export async function snapshot(dir: string, label: string): Promise<Snapshot> {
   return { commit, patch, changedFiles, insertions, deletions };
 }
 
+/** Whether anything in the copy differs from its last snapshot. */
+export async function hasChanges(dir: string): Promise<boolean> {
+  const status = await git(dir, ['status', '--porcelain']);
+  return status.code !== 0 || status.stdout.trim().length > 0;
+}
+
 /** Drop anything changed since the last snapshot (used after turns that must not edit). */
 export async function discardChanges(dir: string): Promise<boolean> {
   const status = await git(dir, ['status', '--porcelain']);

@@ -33,6 +33,8 @@ interface StartMessage {
   lead?: string;
   /** Run id this one follows up on. */
   followUp?: string;
+  /** The agents discuss the prompt among themselves instead of working on it. */
+  talk?: boolean;
   /** Files, folders and text attached to the task. */
   attachments?: Attachment[];
 }
@@ -71,6 +73,21 @@ function earlier(chain: RunState[]): string {
       lines.push('The judge answered it directly:', '', clip(run.reply.text.trim(), last ? 4000 : 1200), '');
       return;
     }
+    if (run.kind === 'talk') {
+      const name = (id: string): string => (id === 'user' ? 'The user' : run.agents.find((a) => a.id === id)?.label ?? id);
+      const said = run.talk ?? [];
+      lines.push(said.length ? 'The agents discussed it among themselves:' : 'The agents were to discuss it, but nothing was said.', '');
+      for (const t of said) lines.push(`- ${name(t.from)}: ${clip(t.text.replace(/\s+/g, ' ').trim(), last ? 900 : 300)}`);
+      const o = run.outcome;
+      if (o) {
+        lines.push('', 'The judge summed it up:', '', clip(o.text, last ? 2000 : 600));
+        if (o.agreed.length) lines.push('', 'Agreed:', ...o.agreed.map((x) => `- ${x}`));
+        if (o.open.length) lines.push('', 'Still open:', ...o.open.map((x) => `- ${x}`));
+        if (o.recommend) lines.push('', `The judge recommended: ${o.recommend}`);
+      }
+      lines.push('');
+      return;
+    }
     if (!v || !winner) {
       lines.push(`That ended as "${run.status}" without a result.`, '');
       return;
@@ -90,10 +107,17 @@ function earlier(chain: RunState[]): string {
 }
 
 /** One earlier exchange of a conversation, as the panel shows it above the run on screen. */
-function exchange(run: RunState): { id: string; prompt: string; attached: string[]; kind: 'reply' | 'result' | 'none'; by: string; text: string; facts: string } {
+function exchange(run: RunState): { id: string; prompt: string; attached: string[]; kind: 'reply' | 'result' | 'talk' | 'none'; by: string; text: string; facts: string } {
   const label = (id: string): string => run.agents.find((a) => a.id === id)?.label ?? id;
   const base = { id: run.id, prompt: clip(run.prompt.trim(), 1200), attached: [...(run.attachments ?? []), ...(run.notes ?? []).flatMap((n) => n.attached ?? [])].map((a) => a.name) };
   if (run.reply) return { ...base, kind: 'reply', by: label(run.reply.by), text: clip(run.reply.text.trim(), 3000), facts: '' };
+  if (run.kind === 'talk') {
+    const said = (run.talk ?? []).filter((t) => t.from !== 'user');
+    const who = [...new Set(said.map((t) => label(t.from)))];
+    const facts = said.length ? `${said.length} message${said.length === 1 ? '' : 's'} between ${who.join(' and ')}` : '';
+    const text = run.outcome?.text || (said.length ? clip(said[said.length - 1].text.trim(), 600) : run.status === 'stopped' ? 'Stopped before anyone spoke.' : run.error || 'Nothing was said.');
+    return { ...base, kind: 'talk', by: 'Discussion', text: clip(text, 1500), facts };
+  }
   const v = run.verdict;
   const winner = v && run.candidates.find((c) => c.id === v.winner);
   if (!v || !winner) return { ...base, kind: 'none', by: '', text: run.status === 'stopped' ? 'Stopped before there was a result.' : run.error || 'Ended without a result.', facts: '' };
@@ -116,7 +140,8 @@ type FromView =
   | { type: 'openConfig' }
   | { type: 'rescan' }
   | { type: 'openRun' | 'deleteRun' | 'followUp'; id: string }
-  | { type: 'continue'; id: string; text: string; attachments?: Attachment[] }
+  | { type: 'continue'; id: string; text: string; attachments?: Attachment[]; talk?: boolean }
+  | { type: 'wrapUp' }
   | { type: 'answer'; answers: Record<string, string> | null }
   | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
   | { type: 'copy'; text: string; what?: string }
@@ -426,7 +451,10 @@ class Controller {
         return;
       }
       case 'continue':
-        await this.continueRun(m.id, m.text, m.attachments);
+        await this.continueRun(m.id, m.text, m.attachments, m.talk === true);
+        return;
+      case 'wrapUp':
+        if (!(this.arena && this.shown === this.arena.state && this.arena.wrapUp())) this.notice('error', 'The agents are not talking right now, so there is nothing to wrap up.');
         return;
       case 'followUp':
         this.followUp = this.load(path.join(this.runsRoot(), m.id));
@@ -564,7 +592,7 @@ class Controller {
    * A follow-up sent from under a finished run: it starts at once, with the team and settings that
    * run had, and stays in the same conversation.
    */
-  private async continueRun(id: string, text: string, attachments?: Attachment[]): Promise<void> {
+  private async continueRun(id: string, text: string, attachments?: Attachment[], talk = false): Promise<void> {
     const parent = this.load(path.join(this.runsRoot(), id));
     if (!parent) {
       this.notice('error', 'That run is no longer on disk, so it cannot be continued.');
@@ -588,7 +616,7 @@ class Controller {
         mode: parent.mode, rounds: this.config().config?.maxRounds ?? 2, test: parent.testCommand, ask: judge ? 'always' : 'never', access: 'full',
       };
     }
-    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments });
+    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments, talk });
   }
 
   private async start(m: StartMessage): Promise<void> {
@@ -638,6 +666,10 @@ class Controller {
       this.notice('error', 'Add at least one agent.');
       return;
     }
+    if (m.talk && picked.length < 2) {
+      this.notice('error', 'A discussion needs at least two agents. This conversation has one.');
+      return;
+    }
     config.agents = picked;
     config.judge = (m.judge && build(m.judge, 'judge')) || null;
     config.ask = m.ask;
@@ -661,9 +693,16 @@ class Controller {
     let arena: Arena;
     try {
       const parent = m.followUp ? this.load(path.join(this.runsRoot(), m.followUp)) : undefined;
+      const chain = parent ? this.chain(parent) : [];
+      // What the earlier runs of this conversation left: a discussion carries on in the same copies and sessions.
+      const carry = { copies: {} as Record<string, string>, sessions: {} as Record<string, string> };
+      for (const run of chain) {
+        Object.assign(carry.copies, run.copies ?? {});
+        Object.assign(carry.sessions, run.sessions ?? {});
+      }
       arena = new Arena({
         workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true,
-        parent: parent?.id, context: parent && earlier(this.chain(parent)),
+        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, carry,
         // A follow-up keeps what the run before it was given, so "the image" still means something.
         attachments: [...(parent ? carried(parent) : []), ...attachmentsOf(m.attachments)]
           .filter((a, i, all) => all.findIndex((x) => x.path === a.path && x.text === a.text && x.from === a.from) === i),
@@ -675,7 +714,7 @@ class Controller {
     }
     // How this run was started, so a follow-up can go to the same team with the same settings.
     try {
-      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined }));
+      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined, talk: undefined }));
     } catch {
       // the follow-up then rebuilds the team from the run's record
     }
@@ -704,6 +743,7 @@ class Controller {
         });
       };
       if (state.status === 'done' && state.reply) return tell('Agent Arena: the judge answered your follow-up.');
+      if (state.status === 'done' && state.kind === 'talk') return tell(state.outcome ? 'Agent Arena: the agents finished discussing, and the judge summed it up.' : 'Agent Arena: the agents finished discussing.');
       if (state.status !== 'done') return tell(`Agent Arena ${state.status}${state.error ? ': ' + state.error : ''}`);
       if (applyMode === 'manual' && !v && state.mode === 'solve') return tell('Agent Arena finished: the results are ready for you to pick one.');
       if (!changes) return tell('Agent Arena finished.');

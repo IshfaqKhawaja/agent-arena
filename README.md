@@ -34,7 +34,7 @@ extension can hand it a task.
 | Propose | All agents work at the same time, without seeing each other. |
 | Test | The test command runs in every copy. Results are recorded per case. |
 | Review | Each agent reads the others' diffs, reports and the scoreboard, says what the common solution should keep, and may raise a question only you can decide. |
-| Talk it over | The agents talk to each other. Each is handed what the others wrote about its work and answers them directly: concedes a point, defends a choice, asks a question. Then each reads the replies and answers again, until nobody has more to add or the rounds you allowed are used. Nothing is changed in this step. |
+| Talk it over | The agents talk to each other, one at a time. Each is handed what the others wrote about its work and everything said so far, and answers directly: concedes a point, defends a choice, asks a question. It goes on until nobody has more to add or the messages you allowed are used. Nothing is changed in this step. |
 | Questions | The judge answers the agents' questions where the evidence settles them, and puts only the rest to you. |
 | Plan | The judge decides whether a common solution is worth writing at all, and who writes it: one of the agents, or the judge itself. Tell it in the prompt or in a message if you want it a certain way ("merge using Claude", "judge, merge it yourself", "do not merge"). |
 | Common solution | The chosen writer edits the candidates into one solution that takes the best of each. Without a judge: always, by the author of the leading candidate. |
@@ -51,28 +51,60 @@ first), or by itself if you set that. Applying commits nothing.
 
 ### The agents talking to each other
 
-Without this step every agent speaks once about the others (its review) and never hears the answer.
-With it, the models answer each other, whichever tools they are: Claude reads what Codex said about
-its work and replies, Codex reads that reply and answers back.
+The models hold a real conversation, whichever tools they are: Claude reads what Codex said and
+answers it, Codex reads that answer and replies. There are two places it happens.
 
-- **Round 1:** each agent gets the other agents' reviews and answers them.
-- **Later rounds:** each agent gets what the others said since it last spoke. In a round all agents
-  speak at the same time, so an answer to something said in round 1 comes in round 2.
-- **It ends** when every agent says it has nothing more to add, when nobody says anything, or after
-  the number of rounds you allowed (two unless you change it).
+**After the reviews, in every run with two or more agents.**
+
+- **One speaks at a time** and sees everything said so far, so an answer comes in the next message,
+  not a round later. The first time an agent speaks it is also handed what the others wrote about
+  its work.
+- **Who speaks next:** an agent a message is put to; otherwise whoever has waited longest and still
+  has something to answer.
+- **It ends** when nobody has anything left to answer, or when every agent has had the number of
+  messages you allowed (two each unless you change it).
 - **Who reads it:** the judge when it decides whether to combine the results and when it picks the
   winner, and whoever writes the combined result. An agent that changes its mind about which result
   to build on says so, and that counts from then on.
-- **You are in it too:** a message you send while they talk is shown in the same conversation and
-  given to the agents.
 
-On screen it is one conversation, **The agents talked it over**, with each agent's name and colour.
-It is open while they talk and folded once the run has ended.
+Choose how much under **Settings → Do the agents talk to each other?** (no, one message each, up to
+two, up to three), with `"discussion": 0` to `5` in the config file, or `--discuss n` on the command
+line.
 
-Each round is one more turn per agent, so two agents talking for two rounds add four turns. Choose
-how much under **Settings → Do the agents talk to each other?** (no, one round, up to two, up to
-three), with `"discussion": 0` to `5` in the config file, or `--discuss n` on the command line. It
-needs at least two agents.
+**Whenever you ask for it: a discussion on a topic of yours.**
+
+Under a finished run, switch on **💬 Discuss** next to Send and write what they should talk about
+("argue about whether to cache this", "Codex, challenge Claude's approach"). A follow-up that plainly
+asks for a discussion becomes one even with Discuss off, because the judge reads it that way.
+
+- **Nothing is built.** No code is changed and no result is picked.
+- **They carry on where they were.** Each agent talks in the copy of the project it already has from
+  the run above, and in the same session with its tool, so it still knows what it built and said. If
+  those are gone (an older run, a deleted copy), it gets a fresh copy and is told what came before.
+- **Who opens:** the agent you call on by name at the start of your message; otherwise the first
+  one in the team.
+- **The judge moderates.** It looks in after every few messages, may name who speaks next, and
+  closes the conversation when the agents agree or go in circles.
+- **It ends** when nobody has anything left to answer, when the judge closes it, after 12 messages
+  (`"talkLimit"` in the config file, 2 to 40), or when you press **Wrap up the discussion**.
+- **What came of it.** The judge sums it up: what they agreed on, what is still open, what it
+  recommends. **Do what they agreed** starts a normal run in the same conversation with the
+  instruction shown under the button. **Keep talking** carries the discussion on with what you say
+  next.
+
+Without a judge the agents still talk; nobody moderates or sums up.
+
+**You take part in both.** A message you send while they talk goes into the conversation as a turn:
+nobody redoes anything, the next speaker reads it, and an agent you address answers next. What you
+say there also counts for the steps that follow.
+
+On screen it is one conversation with each agent's name and colour, who a message is put to, and who
+is writing now. After the reviews it is called **The agents talked it over** and is folded once the
+run has ended; a discussion you started stays open.
+
+Each message is one agent turn. After the reviews, two agents with two messages each add four turns.
+A discussion of your own costs one turn per message, one judge turn for every four messages or so,
+and one for the summary.
 
 ### When a result is picked: Approve, Auto or Manual
 
@@ -179,7 +211,8 @@ model remembered: every step is given everything it needs.
 - **Agents** has one row per agent: what it is doing, the last thing it thought or did, and what it
   has produced. Click a row to see everything it thought, did and said. **Side by side** puts every
   agent in its own column; **Timeline** shows everything from every agent in the order it happened.
-- **The agents talked it over** is what they said to each other after reviewing, as one conversation.
+- **The agents talked it over** is what they said to each other after reviewing, as one
+  conversation; a discussion you started is shown the same way, with what came of it under it.
 - **Details** holds the rest, folded: the scores, each result, the reviews and votes, and the models
   used with their cost.
 - Thinking appears as soon as the tool reports it. Claude gives a summary of its thinking; Codex
@@ -191,7 +224,8 @@ model remembered: every step is given everything it needs.
 The box at the bottom of a run sends a message to every agent or to one of them. An agent that is in
 the middle of a step gets the message when that step ends, in the same session, and redoes the step
 with it; an agent that is waiting gets it with its next step. Every later step, and the judge, carry
-it too. **Reviews and discussion** lists what you said and who has been given it.
+it too. While the agents are talking to each other it is a turn of their conversation instead, and
+nobody redoes anything. **Reviews and discussion** lists what you said and who has been given it.
 
 After the run the same box takes a follow-up, and the conversation stays on screen: what you asked
 before and what came of it are above, and a click on an earlier result opens it. The follow-up goes
@@ -204,8 +238,10 @@ With a judge, the judge reads the follow-up first, alone, and decides how much w
 | A question ("where is my PDF?", "why this way?") | The judge answers it itself. No other agent runs and no other copy is made. |
 | A small or clear change | The judge gives it to one agent, usually the author of the result. The others sit it out. |
 | A new piece of work | Everyone works on it, as in a first run. |
+| Something to discuss ("argue about…", "what do you each think of…") | The agents talk it over with each other and the judge sums it up. Nothing is built. |
 
-Without a judge every agent works on it. **Change agents first** under the box takes the follow-up
+Without a judge every agent works on it. **💬 Discuss** next to Send makes it a discussion whatever
+the judge would have decided (see "The agents talking to each other"). **Change agents first** under the box takes the follow-up
 to the start screen instead, where you can pick another team or other settings.
 
 The 📎 in that box attaches to the message, the same ways as on the start screen (files, a folder,
@@ -241,6 +277,7 @@ writes a sample.
   "mode": "solve",
   "maxRounds": 2,
   "discussion": 2,
+  "talkLimit": 12,
   "lead": "auto",
   "writeup": true,
   "branch": true,
@@ -279,8 +316,9 @@ says who writes the common solution: `auto` (the judge decides whether one is wr
 `best` (always, by the author of the leading candidate), `judge` (always, by the judge), or an agent
 id. `routing` changes the strength a step asks of seats on `auto`: the steps are `ask`, `propose`,
 `review`, `plan`, `merge`, `vote`, `judge` and `writeup`; the strengths `strong`, `balanced` and
-`cheap`. `discussion` is how many rounds the agents may talk to each other after reviewing (0 to 5;
-0 turns it off); it runs at the strength of the `review` step. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+`cheap`. `discussion` is how many messages each agent may add when they talk to each other after reviewing
+(0 to 5; 0 turns it off); `talkLimit` is where a discussion you start yourself ends (2 to 40
+messages). Both run at the strength of the `review` step. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
 branch the result is saved on.
 
 ### Tests
@@ -322,7 +360,8 @@ node out/cli.js clean
 ```
 
 Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `--apply`, `--quiet`,
-`--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--discuss n`, `--no-writeup`,
+`--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--discuss n`, `--talk` (the
+agents discuss the prompt and the judge sums it up; nothing is built), `--no-writeup`,
 `--no-branch` and
 `--attach file.png,notes/` (files and folders for the agents to read). A seat written
 `claude:auto` (the default) changes model with the step; `claude:opus:high` keeps one.
@@ -355,6 +394,8 @@ and reply in `turns/`.
   Auto picks within each seat's own tool.
 - **Extensions without a command line** (Copilot Chat, Cline, ...). They would need an agent loop
   written on VS Code's language-model API.
+- **Agents consulting each other while they work.** They talk after reviewing and when you start a
+  discussion; an agent cannot yet ask another one something in the middle of its own step.
 - **Interrupting an agent mid-step.** A message waits for the step in progress to end; it does not
   cut it short.
 - **Windows** is untested.

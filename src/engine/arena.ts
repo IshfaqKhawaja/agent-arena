@@ -6,18 +6,18 @@ import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { run as runProcess, tail } from './proc';
 import {
-  discussPrompt, intakePrompt, judgePrompt, mergePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, triagePrompt, votePrompt, writeupPrompt,
+  intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, talkPrompt, triagePrompt, votePrompt, writeupPrompt,
   type PromptContext,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, modelRefused, sameChoice } from './routing';
-import { branchSlug, createSandbox, defaultSandboxRoot, discardChanges, markBase, resultBranch, snapshot } from './sandbox';
+import { branchSlug, createSandbox, defaultSandboxRoot, discardChanges, hasChanges, markBase, resultBranch, snapshot } from './sandbox';
 import { compareCandidates, lostCases, rank } from './score';
 import { runTests } from './tests';
 import type {
   Attached,
   Attachment,
   Agent, AgentConfig, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
-  RunState, StreamItem, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+  RunState, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
 export interface ArenaOptions {
@@ -40,6 +40,16 @@ export interface ArenaOptions {
    * `answer()`. false: the judge is never asked for questions.
    */
   interactive?: boolean;
+  /**
+   * The user wants the agents to discuss the prompt among themselves: they talk to each other, one
+   * at a time, the judge sums it up, and nothing is built. Needs at least two agents.
+   */
+  talk?: boolean;
+  /**
+   * Copies and sessions left by earlier runs of this conversation, by agent id and by session key.
+   * A discussion carries on in them, so each agent still has what it built and what it said.
+   */
+  carry?: { copies?: Record<string, string>; sessions?: Record<string, string> };
 }
 
 class Stopped extends Error {
@@ -109,6 +119,15 @@ export class Arena extends EventEmitter {
   private readonly attachedNames = new Set<string>();
   /** Questions the agents raised for the user in review, waiting for the judge to sort them. */
   private readonly raised: { agentId: string; question: string }[] = [];
+  /** This run is a discussion the user asked for (from the start, or because the judge read the follow-up that way). */
+  private talking: boolean;
+  private readonly carry: { copies: Record<string, string>; sessions: Record<string, string> };
+  /** Agents working in a copy an earlier run left: it is restored only if it was clean before the turn. */
+  private readonly borrowed = new Set<string>();
+  /** Set while the agents are talking to each other: who takes part. What the user says then is a turn of the conversation. */
+  private speakers: string[] | undefined;
+  /** The user asked for the conversation to be closed. */
+  private wrap = false;
 
   constructor(opts: ArenaOptions) {
     super();
@@ -117,7 +136,11 @@ export class Arena extends EventEmitter {
     this.judge = this.config.judge ?? null;
     this.interactive = opts.interactive === true;
     this.attachments = opts.attachments ?? [];
+    this.talking = opts.talk === true;
+    this.carry = { copies: opts.carry?.copies ?? {}, sessions: opts.carry?.sessions ?? {} };
+    for (const [key, session] of Object.entries(this.carry.sessions)) this.sessions.set(key, session);
     if (!this.contestants.length) throw new Error('No agent is enabled for this run');
+    if (this.talking && this.contestants.length < 2) throw new Error('A discussion needs at least two agents');
     const ids = [...this.contestants, ...(this.judge ? [this.judge] : [])].map((a) => a.id);
     const twice = ids.find((id, i) => ids.indexOf(id) !== i);
     if (twice) throw new Error(`Agent id "${twice}" is used twice`);
@@ -135,6 +158,7 @@ export class Arena extends EventEmitter {
     this.state = {
       id,
       parent: opts.parent,
+      kind: this.talking ? 'talk' : undefined,
       prompt: opts.prompt,
       mode: this.config.mode,
       workspace: path.resolve(opts.workspace),
@@ -176,6 +200,16 @@ export class Arena extends EventEmitter {
     this.aborter.abort();
   }
 
+  /**
+   * Close the conversation the agents are having: whoever is speaking finishes, then the run goes
+   * on to what comes next. false when nobody is talking.
+   */
+  wrapUp(): boolean {
+    if (!this.speakers || this.state.status !== 'running') return false;
+    this.wrap = true;
+    return true;
+  }
+
   /** The user's reply to `state.pending`: answers by question id, or null to let the agents decide. */
   answer(answers: Record<string, string> | null): void {
     const resolve = this.resolveAnswer;
@@ -186,6 +220,8 @@ export class Arena extends EventEmitter {
   /**
    * Something the user says while the run is going. An agent that is working gets it as soon as its
    * current turn ends, in the same session, and redoes its reply; every later turn carries it too.
+   * While the agents are talking to each other it is a turn of their conversation instead: nobody
+   * redoes anything, the next speaker reads it, and an agent it is put to answers next.
    * `to`: one agent's id, or `all`. Returns undefined when the run is over or the text is empty.
    */
   say(text: string, to = 'all', attachments: Attachment[] = []): UserNote | undefined {
@@ -198,6 +234,15 @@ export class Arena extends EventEmitter {
       note.id = this.state.notes.length + 1;
       this.state.notes.push(note);
       const shown = note.attached?.length ? `${body}\n(attached: ${note.attached.map((x) => x.name).join(', ')})` : body;
+      const speakers = this.speakers;
+      if (speakers && (target === 'all' || speakers.includes(target))) {
+        note.inTalk = true;
+        // The speakers read it in the conversation, so none of them redoes a reply for it.
+        for (const id of speakers) if (target === 'all' || target === id) note.seenBy.push(id);
+        const talk = this.state.talk!;
+        const spoken = talk.filter((m) => m.from !== 'user').length;
+        talk.push({ id: talk.length + 1, t: note.t, round: Math.floor(spoken / speakers.length) + 1, from: 'user', to: target, text: shown, extra: note.attachedText, done: false });
+      }
       for (const a of this.state.agents) {
         if (target === 'all' || target === a.id) this.stream(a.id, 'user', shown);
       }
@@ -239,6 +284,9 @@ export class Arena extends EventEmitter {
   private save(): void {
     try {
       const file = path.join(this.state.runDir, 'state.json');
+      // Kept with the run so a later discussion can carry on in the same copies and sessions.
+      this.state.copies = Object.fromEntries(this.sandboxes);
+      this.state.sessions = Object.fromEntries(this.sessions);
       fs.writeFileSync(file + '.tmp', JSON.stringify(this.state, null, 1));
       fs.renameSync(file + '.tmp', file);
     } catch {
@@ -338,7 +386,8 @@ export class Arena extends EventEmitter {
     let key = `${agentId}\n${cwd}\n${pick?.choice.model ?? ''}`;
     // What the user said so far goes into every prompt: an agent may have no memory of earlier turns.
     const withNotes = (): string => {
-      const notes = this.notesFor(agentId, false);
+      // In a conversation, what the user said in it is in the conversation itself.
+      const notes = this.notesFor(agentId, false).filter((n) => !(this.speakers && n.inTalk));
       for (const n of notes) if (!n.seenBy.includes(agentId)) n.seenBy.push(agentId);
       if (!notes.length) return prompt;
       return `${prompt}\n\n# Messages from the user during this run\n\nThe user sent these after the run started. They are part of the task; where they differ from the task above, they win.\n\n${Arena.noteLines(notes)}\n`;
@@ -454,7 +503,7 @@ export class Arena extends EventEmitter {
   async run(): Promise<RunState> {
     this.changed();
     try {
-      if (this.state.parent !== undefined && this.judge) {
+      if (this.state.parent !== undefined && this.judge && !this.talking) {
         // A follow-up goes to the judge first, alone: it may be answered without anyone else.
         await this.setup([this.judge.id], 0, false);
         await this.route();
@@ -465,7 +514,13 @@ export class Arena extends EventEmitter {
         await this.setup(this.contestants.map((a) => a.id), 1, true);
       } else {
         await this.setup([...this.contestants.map((a) => a.id), ...(this.judge ? [this.judge.id] : [])], 0, true);
-        await this.intake();
+        if (!this.talking) await this.intake();
+      }
+      if (this.talking) {
+        // A discussion: the agents talk, the judge sums it up, nothing is built.
+        await this.openTalk();
+        this.state.status = 'done';
+        return this.state;
       }
       await this.propose();
       if (!this.ready().length) {
@@ -512,6 +567,13 @@ export class Arena extends EventEmitter {
       const before = new Set(this.sandboxes.values());
       await Promise.all(
         ids.map(async (id) => {
+          // A discussion carries on where the agent was: in the copy an earlier run of this conversation left.
+          const had = this.talking ? this.carry.copies[id] : undefined;
+          if (had && fs.existsSync(path.join(had, '.git'))) {
+            this.sandboxes.set(id, had);
+            this.borrowed.add(id);
+            return;
+          }
           const dir = path.join(this.state.sandboxRoot, id);
           this.setAgent(id, 'working', 'getting its own copy of the project');
           try {
@@ -590,6 +652,15 @@ export class Arena extends EventEmitter {
           this.changed();
           return;
         }
+      }
+      if (j.handle === 'talk' && this.contestants.length > 1) {
+        const first = this.contestants.find((a) => a.id === j.agent);
+        this.state.route = { handle: 'talk', agent: first?.id, why };
+        this.state.kind = 'talk';
+        this.talking = true;
+        p.note = 'the agents discuss it';
+        this.log('info', `The judge read the follow-up as something for the agents to discuss${why ? `: ${why}` : '.'}`);
+        return;
       }
       const pick = j.handle === 'one' ? this.contestants.find((a) => a.id === j.agent) : undefined;
       if (pick && this.contestants.length > 1) {
@@ -890,53 +961,201 @@ export class Arena extends EventEmitter {
   }
 
   /**
-   * After the reviews the agents talk to each other. In the first round each is handed the others'
-   * reviews and answers them; after that each is handed what the others said since it last spoke.
-   * Everyone speaks at the same time within a round. It ends after `discussion` rounds, or sooner
-   * when nobody has anything left to add. Whoever decides or writes next is shown all of it.
+   * After the reviews the agents talk to each other, one at a time: each is handed what the others
+   * wrote about its work and everything said so far, and answers. It goes on until nobody has more
+   * to add or every agent has had as many turns as the run allows. Nobody changes files; the judge
+   * and whoever writes the common solution read the whole discussion.
    */
   private async discuss(): Promise<void> {
-    const rounds = this.config.discussion;
-    const speakers = [...this.alive].filter((id) => this.sandboxes.has(id));
-    if (rounds < 1 || speakers.length < 2 || !this.state.reviews.length) return;
+    const each = this.config.discussion;
+    // In the order of the seats, so who opens does not depend on who finished a step first.
+    const speakers = this.contestants.map((a) => a.id).filter((id) => this.alive.has(id) && this.sandboxes.has(id));
+    if (each < 1 || speakers.length < 2 || !this.state.reviews.length) return;
+    await this.phase('discuss', 1, async (p) => {
+      await this.converse({ speakers, limit: each * speakers.length, onTopic: false, moderated: false });
+      p.note = this.talkNote();
+    });
+  }
+
+  /**
+   * A discussion the user asked for: the agents talk about the prompt, the judge keeps it moving
+   * and sums it up at the end. No candidates, no verdict.
+   */
+  private async openTalk(): Promise<void> {
+    const speakers = this.contestants.map((a) => a.id).filter((id) => this.sandboxes.has(id));
+    if (speakers.length < 2) throw new Error('A discussion needs at least two agents, and fewer than two could be given a copy of the project.');
+    const judge = this.judge && this.sandboxes.has(this.judge.id) ? this.judge : undefined;
+    // Who opens: the agent the judge named, else one the user called on by name at the start of the message.
+    const called = /^\s*@?([A-Za-z][\w.-]*)\s*[,:]/.exec(this.state.prompt)?.[1].toLowerCase();
+    const byName = called ? speakers.filter((id) => id.toLowerCase() === called || this.ctx.labels[id].toLowerCase().split(/\s+/)[0] === called) : [];
+    const first = this.state.route?.agent ?? (byName.length === 1 ? byName[0] : undefined);
+    await this.phase('discuss', 1, async (p) => {
+      await this.converse({ speakers, limit: this.config.talkLimit, onTopic: true, moderated: judge !== undefined, first });
+      p.note = this.talkNote();
+    });
+    if (!judge) return;
+    const said = this.state.talk!;
+    if (!said.some((m) => m.from !== 'user')) return;
+    await this.phase('summary', 1, async (p) => {
+      const dir = this.sandboxes.get(judge.id)!;
+      const how = { settled: 'nobody had more to add', limit: 'it reached the number of messages allowed', user: 'the user closed it', judge: 'you closed it' }[this.state.talkEnd?.how ?? 'settled'];
+      const clean = !this.borrowed.has(judge.id) || !(await hasChanges(dir));
+      const result = await this.turn(judge.id, 'plan', 'summing up the discussion', outcomePrompt(this.ctx, { speakers, thread: said, how }), dir, true);
+      if (clean) await discardChanges(dir);
+      if (!result.ok) {
+        p.note = `the judge could not sum it up: ${result.error ?? ''}`;
+        this.log('warn', `The judge could not sum up the discussion (${result.error ?? 'no reply'}). The conversation itself is complete.`);
+        this.setAgent(judge.id, 'idle', '');
+        return;
+      }
+      const j = extractJson(result.text) ?? {};
+      const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+      this.state.outcome = { by: judge.id, text: withoutJson(result.text).trim(), agreed: asStringList(j.agreed), open: asStringList(j.open), recommend: str(j.recommend), act: str(j.act) };
+      this.changed();
+    });
+  }
+
+  private talkNote(): string {
+    const n = this.state.talk!.filter((m) => m.from !== 'user').length;
+    const end = this.state.talkEnd;
+    const how = !end ? '' : { settled: 'nobody had more to add', limit: 'the limit was reached', user: 'you closed it', judge: 'the judge closed it' }[end.how];
+    return n ? `${n} message${n === 1 ? '' : 's'}${how ? `, ${how}` : ''}` : 'nobody had anything to add';
+  }
+
+  /**
+   * A conversation between `speakers`. One speaks at a time and is shown everything said so far. An
+   * agent a message is put to speaks next; otherwise whoever has waited longest and still has
+   * something to answer. It ends when nobody has anything to answer, after `limit` messages, when
+   * the user closes it, or when the moderating judge does.
+   */
+  private async converse(o: { speakers: string[]; limit: number; onTopic: boolean; moderated: boolean; first?: string }): Promise<void> {
     const talk = this.state.talk!;
-    const all = this.ready('proposal');
-    /** How much of the talk each speaker has been handed. */
+    const candidates = this.ready('proposal');
+    /** Still taking part: an agent whose turn fails drops out. */
+    const here = [...o.speakers];
+    /** How much of the conversation each speaker had been shown when it last spoke. */
     const heard = new Map<string, number>();
-    for (let round = 1; round <= rounds; round++) {
-      this.check();
-      const upTo = talk.length;
-      let open = 0;
-      await this.phase('discuss', round, async (p) => {
-        await Promise.all(
-          speakers.map(async (id) => {
-            const incoming =
-              round === 1
-                ? this.state.reviews.filter((r) => r.agentId !== id).map((r) => ({ from: r.agentId, text: withoutJson(r.text) }))
-                : talk.slice(heard.get(id) ?? 0, upTo).filter((m) => m.from !== id).map((m) => ({ from: m.from, text: m.text }));
-            heard.set(id, upTo);
-            if (!incoming.length) return;
-            const dir = this.sandboxes.get(id)!;
-            const result = await this.turn(id, 'review', 'talking it over with the others', discussPrompt(this.ctx, id, { round, rounds, incoming }), dir, true);
-            if (await discardChanges(dir)) this.stream(id, 'info', 'Files changed during the discussion were restored.');
-            if (!result.ok) return;
-            const j = extractJson(result.text);
-            const text = withoutJson(result.text).trim();
-            const done = asBool(j?.done) === true;
-            if (!done) open++;
-            if (text) talk.push({ id: talk.length + 1, t: Date.now(), round, from: id, text, done });
-            // A change of mind about which candidate to build on counts from here on.
-            const best = j?.best;
-            const review = this.state.reviews.find((r) => r.agentId === id);
-            if (review && typeof best === 'string' && all.some((c) => c.id === best)) review.best = best;
-            this.changed();
-          }),
-        );
-        const said = talk.length - upTo;
-        p.note = said ? `${said} message${said === 1 ? '' : 's'}` : 'nobody had anything to add';
-      });
-      if (!open || talk.length === upTo) break;
+    const said = (): number => talk.filter((m) => m.from !== 'user').length;
+    // The judge looks in after every lap, and not more often than every fourth message.
+    const lap = Math.max(o.speakers.length, 4);
+    let checkAt = o.moderated ? lap : Infinity;
+    let hint = o.first;
+    let end: RunState['talkEnd'];
+    this.speakers = here;
+    this.wrap = false;
+    try {
+      while (!end) {
+        this.check();
+        if (this.wrap) end = { how: 'user' };
+        else if (said() >= o.limit) end = { how: 'limit' };
+        else if (here.length < 2) end = { how: 'settled', why: 'only one agent was left in the conversation' };
+        if (end) break;
+        let id = this.nextSpeaker(here, heard, hint);
+        if (!id) {
+          end = { how: 'settled' };
+          break;
+        }
+        if (said() >= checkAt) {
+          checkAt = said() + lap;
+          const m = await this.moderate(here, o.limit - said());
+          if (this.wrap) continue;
+          if (m && !m.go) {
+            end = { how: 'judge', why: m.why };
+            break;
+          }
+          // The user may have spoken meanwhile, and the judge may have named someone.
+          id = this.nextSpeaker(here, heard, m?.next ?? hint) ?? id;
+        }
+        hint = undefined;
+        const shown = talk.length;
+        const seen = heard.get(id) ?? 0;
+        const reviews = !o.onTopic && !heard.has(id)
+          ? this.state.reviews.filter((r) => r.agentId !== id).map((r) => ({ from: r.agentId, text: withoutJson(r.text) }))
+          : undefined;
+        const dir = this.sandboxes.get(id)!;
+        // A copy left by an earlier run is put back only if this turn is what changed it.
+        const clean = !this.borrowed.has(id) || !(await hasChanges(dir));
+        const prompt = talkPrompt(this.ctx, id, { speakers: here, thread: talk.slice(0, shown), seen, left: o.limit - said() - 1, reviews, onTopic: o.onTopic });
+        const result = await this.turn(id, 'review', 'talking with the others', prompt, dir, true);
+        if (clean && (await discardChanges(dir))) this.stream(id, 'info', 'Files changed during the discussion were restored.');
+        heard.set(id, shown);
+        if (!result.ok) {
+          here.splice(here.indexOf(id), 1);
+          this.log('warn', `${this.ctx.labels[id]} dropped out of the discussion: ${result.error ?? 'no reply'}`);
+          continue;
+        }
+        const j = extractJson(result.text);
+        const text = withoutJson(result.text).trim();
+        const to = typeof j?.to === 'string' && j.to !== id && here.includes(j.to) ? j.to : 'all';
+        if (text) talk.push({ id: talk.length + 1, t: Date.now(), round: Math.floor(said() / o.speakers.length) + 1, from: id, to, text, done: asBool(j?.done) === true });
+        // A change of mind about which candidate to build on counts from here on.
+        const best = j?.best;
+        const review = this.state.reviews.find((r) => r.agentId === id);
+        if (review && typeof best === 'string' && candidates.some((c) => c.id === best)) review.best = best;
+        this.changed();
+      }
+    } finally {
+      this.speakers = undefined;
     }
+    this.state.talkEnd = end;
+    this.changed();
+  }
+
+  /**
+   * Who speaks next, or undefined when nobody has anything to answer. In order: an agent the user
+   * spoke to; the one the judge (or the user's opening words) named; an agent another agent put a
+   * point to; then whoever has waited longest.
+   */
+  private nextSpeaker(here: string[], heard: Map<string, number>, hint: string | undefined): string | undefined {
+    const talk = this.state.talk!;
+    const unseen = (id: string): TalkMessage[] => talk.slice(heard.get(id) ?? 0).filter((m) => m.from !== id);
+    /** Has something to answer: has not spoken yet, or something new came that is more than "nothing to add". */
+    const open = (id: string): boolean => {
+      if (!heard.has(id)) return true;
+      const news = unseen(id);
+      if (!news.length) return false;
+      const mine = [...talk].reverse().find((m) => m.from === id);
+      return mine?.done ? news.some((m) => m.from === 'user' || !m.done) : true;
+    };
+    const putTo = (byUser: boolean): string | undefined => {
+      for (let i = talk.length - 1; i >= 0; i--) {
+        const m = talk[i];
+        if ((m.from === 'user') !== byUser || !m.to || m.to === 'all' || m.to === m.from || !here.includes(m.to)) continue;
+        if (i < (heard.get(m.to) ?? 0)) continue;
+        if (byUser || (!m.done && open(m.to))) return m.to;
+      }
+      return undefined;
+    };
+    const asked = putTo(true);
+    if (asked) return asked;
+    if (hint && here.includes(hint) && open(hint)) return hint;
+    const answered = putTo(false);
+    if (answered) return answered;
+    const waiting = here.filter(open);
+    // Those who have not spoken come first, in their order; then whoever spoke longest ago.
+    waiting.sort((a, b) => (heard.get(a) ?? -1) - (heard.get(b) ?? -1));
+    return waiting[0];
+  }
+
+  /** The judge between turns of a discussion: go on or stop, and who next. undefined when it could not be asked. */
+  private async moderate(here: string[], left: number): Promise<{ go: boolean; next?: string; why: string } | undefined> {
+    const judge = this.judge;
+    const dir = judge && this.sandboxes.get(judge.id);
+    if (!judge || !dir) return undefined;
+    const clean = !this.borrowed.has(judge.id) || !(await hasChanges(dir));
+    const result = await this.turn(judge.id, 'ask', 'following the discussion', moderatePrompt(this.ctx, { speakers: here, thread: this.state.talk!, left }), dir, true);
+    if (clean) await discardChanges(dir);
+    if (!result.ok) {
+      // A judge that cannot be asked must not end the conversation: it goes on by the usual order.
+      this.setAgent(judge.id, 'idle', '');
+      return undefined;
+    }
+    const j = extractJson(result.text) ?? {};
+    const go = asBool(j.continue) !== false;
+    const next = typeof j.next === 'string' && here.includes(j.next) ? j.next : undefined;
+    const why = typeof j.why === 'string' ? j.why.trim() : '';
+    if (!go) this.stream(judge.id, 'info', `Closed the discussion${why ? `: ${why}` : '.'}`);
+    return { go, next, why };
   }
 
   /** Who writes the common solution, and a sentence telling them why. */

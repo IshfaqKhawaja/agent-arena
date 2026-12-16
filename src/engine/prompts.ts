@@ -38,8 +38,8 @@ function taskBlock(ctx: PromptContext): string {
 /** The agents' discussion after the reviews, for whoever decides or writes next. Empty when there was none. */
 function talkBlock(ctx: PromptContext): string {
   if (!ctx.talk.length) return '';
-  const said = ctx.talk.map((m) => `### ${who(ctx, m.from)}, round ${m.round}\n\n${clip(m.text.trim(), 3000)}`).join('\n\n');
-  return `\n\n# What the agents said to each other after the reviews\n\nLater messages may withdraw or settle earlier points: go by where the discussion ended.\n\n${said}`;
+  const said = ctx.talk.map((m) => talkLine(ctx, m, 3000)).join('\n\n');
+  return `\n\n# What the agents said to each other after the reviews\n\nLater messages may withdraw or settle earlier points: go by where the discussion ended. What the user said in it is settled.\n\n${said}`;
 }
 
 function testLine(ctx: PromptContext): string {
@@ -148,27 +148,117 @@ and then, as the last thing in your message, a JSON block:
  * The discussion after the reviews: an agent is handed what the others said (their reviews in the
  * first round, their replies after that) and answers them directly.
  */
-export function discussPrompt(ctx: PromptContext, self: string, d: { round: number; rounds: number; incoming: { from: string; text: string }[] }): string {
+/** One message of a conversation, as the next speaker reads it. */
+function talkLine(ctx: PromptContext, m: TalkMessage, max: number, self?: string): string {
+  const from = m.from === 'user' ? 'The user' : who(ctx, m.from) + (m.from === self ? ' (you)' : '');
+  const to = m.to && m.to !== 'all' ? `, to ${who(ctx, m.to)}` : m.from === 'user' ? ', to everyone' : '';
+  const body = m.extra ? `${m.text.trim()}\n\n${m.extra.trim()}` : m.text.trim();
+  return `### ${from}${to}\n\n${clip(body, max)}`;
+}
+
+/** The conversation so far, with a mark where what this speaker has not seen yet begins. */
+function threadBlock(ctx: PromptContext, thread: TalkMessage[], seen: number, self?: string): string {
+  if (!thread.length) return '(Nobody has spoken yet. You open the conversation.)';
+  const lines = thread.map((m) => talkLine(ctx, m, 6000, self));
+  // What this speaker said itself right after what it had been shown is not news to it.
+  const mark = self !== undefined && thread[seen]?.from === self ? seen + 1 : seen;
+  if (mark > 0 && mark < thread.length) lines.splice(mark, 0, '--- Everything below is new since you last spoke ---');
+  return lines.join('\n\n');
+}
+
+export interface TalkTurn {
+  /** Everyone taking part, this speaker included. */
+  speakers: string[];
+  /** Everything said so far. */
+  thread: TalkMessage[];
+  /** How much of `thread` this speaker had seen when it last spoke. */
+  seen: number;
+  /** Messages still allowed after this one. */
+  left: number;
+  /** The first time this speaker talks after the reviews: what the others wrote about its work. */
+  reviews?: { from: string; text: string }[];
+  /** The user asked for this conversation: the task above is its topic. */
+  onTopic: boolean;
+}
+
+/** One turn of a conversation between the agents: the speaker sees everything said so far and answers. */
+export function talkPrompt(ctx: PromptContext, self: string, t: TalkTurn): string {
   const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
-  return `You are ${who(ctx, self)}. You and the other agents are now talking to each other about your ${thing}s, before the common one is decided. This is round ${d.round} of at most ${d.rounds}. Speak for yourself and say what you think now, not what you thought when you started.
+  const others = t.speakers.filter((id) => id !== self).map((id) => `${who(ctx, id)} (id \`${id}\`)`).join(', ');
+  const intro = t.onTopic
+    ? `You are ${who(ctx, self)}. The user has asked you and ${others} to discuss something among yourselves. You are now talking to each other; the user is following the conversation and may join in. One of you speaks at a time, and it is your turn.\n\n${taskBlock(ctx)}\nThe first part of the task above is what to discuss; anything under "Earlier in this conversation" is what came before.\n`
+    : `You are ${who(ctx, self)}. You and ${others} are now talking to each other about your ${thing}s, before the common one is decided. One of you speaks at a time, and it is your turn. Speak for yourself and say what you think now, not what you thought when you started.\n`;
+  const reviews = t.reviews?.length
+    ? `\n# What the others said about the work in their reviews\n\n${t.reviews.map((m) => `### ${who(ctx, m.from)}\n\n${clip(m.text.trim(), 6000)}`).join('\n\n')}\n`
+    : '';
+  const stance = t.onTopic
+    ? `- Take a position and give your reasons with evidence from the project: the code, a test, a concrete case. Check a claim before you make it.\n- Where another agent is right, say so plainly. Where you disagree, show why. Do not agree just to end the conversation.`
+    : `- Where a criticism of your own ${thing} is right, concede it plainly and say what should be done instead. Where it is wrong, show why with evidence: the code, a test, a concrete case.\n- Put to the others what you still doubt in their work, as a concrete question or a concrete case, not as a general remark.`;
+  const best = t.onTopic ? '' : `, "best": "<id of the candidate you would now build the common ${thing} on>"`;
+  return `${intro}${reviews}
+# The conversation so far
 
-# What the others said ${d.round === 1 ? 'in their reviews' : 'since you last spoke'}
-
-${d.incoming.map((m) => `### ${who(ctx, m.from)}\n\n${clip(m.text.trim(), 6000)}`).join('\n\n')}
+${threadBlock(ctx, t.thread, t.seen, self)}
 
 # What to do
 
 - Do not change files in this turn. You may read and run things to check a claim.
-- Reply to the others directly, by name.
-- Where a criticism of your own ${thing} is right, concede it plainly and say what should be done instead. Where it is wrong, show why with evidence: the code, a test, a concrete case.
-- Put to them what you still doubt in their work, as a concrete question or a concrete case, not as a general remark.
-- Do not repeat your review or theirs. Say only what moves the group toward one ${thing}: a point settled, a point still open, a change of mind.
-- Keep it short: a few short paragraphs at most. If nothing here changes anything and you have nothing new, say so in one line.
+- Speak to the others directly, by name. If the last message was put to you, answer it first.
+- A message from the user is part of the conversation. Answer it when it is put to you or to everyone; what the user decides is settled.
+${stance}
+- Do not repeat what was already said, by you or by anyone. Say only what moves the group forward: a point settled, a point still open, a change of mind.
+- Keep it short: a few short paragraphs at most. If you have nothing new, say so in one line.
+- ${t.left <= 0 ? 'This is the last message of the conversation: say where you stand.' : `At most ${t.left} more message${t.left === 1 ? '' : 's'} will follow yours, so say what matters most.`}
 
 End your message with a JSON block:
 
 \`\`\`json
-{"done": <true when you have nothing more to add unless someone raises something new, else false>, "best": "<id of the candidate you would now build the common ${thing} on>"}
+{"done": <true when you have nothing more to add unless someone raises something new, else false>, "to": "<id of the one agent who should answer you next, or all>"${best}}
+\`\`\``;
+}
+
+/** The judge, between turns of a discussion the user started: does it go on, and who speaks next? */
+export function moderatePrompt(ctx: PromptContext, m: { speakers: string[]; thread: TalkMessage[]; left: number }): string {
+  return `You are the judge, and you are moderating a conversation between ${m.speakers.map((id) => `${who(ctx, id)} (id \`${id}\`)`).join(', ')}. The user asked them to discuss something among themselves.
+
+${taskBlock(ctx)}
+# The conversation so far
+
+${threadBlock(ctx, m.thread, 0)}
+
+# What to do
+
+- Do not change files. Do not take part in the discussion yourself.
+- Decide whether the conversation should go on. Stop it when the agents agree, when they are repeating themselves, or when what is left can only be decided by the user. Let it go on while a real point is still being worked out. At most ${m.left} more message${m.left === 1 ? '' : 's'} can follow.
+- If it goes on, you may name who should speak next: the agent who has a point to answer, or who has said least.
+
+Reply with a JSON block and nothing else that matters:
+
+\`\`\`json
+{"continue": <true or false>, "next": "<agent id, or empty to leave the order as it is>", "why": "<one sentence>"}
+\`\`\``;
+}
+
+/** The judge closes a discussion the user started: what came of it, for the user. */
+export function outcomePrompt(ctx: PromptContext, o: { speakers: string[]; thread: TalkMessage[]; how: string }): string {
+  return `You are the judge. ${o.speakers.map((id) => who(ctx, id)).join(' and ')} have discussed what the user asked them to, and the conversation is over (${o.how}). Sum it up for the user, who may not have read all of it.
+
+${taskBlock(ctx)}
+# The conversation
+
+${threadBlock(ctx, o.thread, 0)}
+
+# What to do
+
+- Do not change files. You may look at the project to check a claim the agents made.
+- Write a short summary for the user as your message, in plain words: what the discussion came to, and whose argument carried it where they disagreed. A few sentences. Do not retell the conversation.
+- Then list what they agreed on, what is still open, and what you recommend the user do. Say plainly when you think the agents agreed on something wrong.
+- If something should now be changed in the project, write the instruction that would have the agents carry it out. It must be complete on its own: a reader who has not seen this conversation must know what to build. Leave it empty when there is nothing to change.
+
+End your message with a JSON block:
+
+\`\`\`json
+{"agreed": ["<one point per item>"], "open": ["<one point per item>"], "recommend": "<one or two sentences>", "act": "<the instruction, or empty>"}
 \`\`\``;
 }
 
@@ -395,12 +485,12 @@ ${taskBlock(ctx)}
   - \`answer\`: it is a question, or asks where something is, what was done, why, or how to use it, and no file has to change. You answer it yourself, now and in full. Check facts in the project before you state them (whether a file exists and where, what a function does). Your answer is all the user gets: nobody else works on it.
   - \`one\`: it asks for a change that one agent can make well: a fix, a tweak, a missing piece, the same thing in another format. Name the agent best placed, usually the author of the result being continued.
   - \`all\`: it is a new piece of work where several independent attempts are worth their cost.
-- When the user asks for something that needs a file created or changed, do not choose \`answer\` and tell them how to do it themselves: choose \`one\` or \`all\`.
+${agents.length > 1 ? '  - `talk`: the user wants the agents to discuss, debate, argue or compare views among themselves, and nothing has to be changed yet. They talk to each other, one at a time, and you sum it up at the end. If the user singled out who should open, name that agent.\n' : ''}- When the user asks for something that needs a file created or changed, do not choose \`answer\` and tell them how to do it themselves: choose \`one\` or \`all\`.
 ${canAsk ? '- For `one` or `all` you may put questions to the user first, under the same rule as always: only what changes what gets built and only the user can decide. At most 4, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives.\n' : ''}
 For \`answer\`, write your whole answer to the user as your message, in plain words, as you would say it to them. Then, in every case, end your message with a JSON block:
 
 \`\`\`json
-{"handle": "answer" | "one" | "all", "agent": "<agent id, only for one>", "why": "<one sentence>"${canAsk ? `, "questions": [${QUESTION_SHAPE}]` : ''}}
+{"handle": "answer" | "one" | "all"${agents.length > 1 ? ' | "talk"' : ''}, "agent": "<agent id: for one, who does it${agents.length > 1 ? '; for talk, who opens, or empty' : ''}>", "why": "<one sentence>"${canAsk ? `, "questions": [${QUESTION_SHAPE}]` : ''}}
 \`\`\``;
 }
 
