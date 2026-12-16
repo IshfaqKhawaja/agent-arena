@@ -4,7 +4,8 @@
   "description": "Several coding agents (Claude Code, Codex, or any CLI agent, in any mix of models) work on one prompt in private copies of the project, are scored case by case, review each other, and converge on one common solution. A judge asks you what the agents need to know and names the winner.",
   "version": "0.9.0",
   "publisher": "local",
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/IshfaqKhawaja/agent-arena.git" },
   "private": true,
   "engines": {
     "vscode": "^1.90.0",
@@ -140,7 +141,7 @@
     "build": "tsc -p .",
     "watch": "tsc -p . --watch",
     "test": "tsc -p . && node --test out/test/engine.test.js",
-    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license"
+    "package": "npm run build && vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

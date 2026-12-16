@@ -368,3 +368,7 @@ npm run package   # builds agent-arena-<version>.vsix
 ```
 
 `src/engine/` has no dependency on VS Code. `src/extension.ts` is the panel host, `media/` the panel.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
