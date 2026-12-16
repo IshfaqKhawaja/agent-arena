@@ -388,3 +388,12 @@ button.tiny { padding: 1px 8px; font-size: 11px; }
 
 /* picking a result by hand */
 .pickrow { gap: 8px; padding: 8px 0; border-top: 1px solid var(--line, rgba(127,127,127,.2)); flex-wrap: wrap; align-items: center; }
+
+/* what the agents said to each other */
+.talk > summary { cursor: pointer; font-weight: 600; }
+.talkthread { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; max-height: 460px; overflow: auto; padding-right: 4px; }
+.talkmsg { padding: 8px 12px; border-radius: 4px 12px 12px 12px; border: 1px solid var(--line, rgba(127,127,127,.22)); border-left-width: 3px; max-width: 92%; align-self: flex-start; }
+.talkmsg .row { gap: 8px; align-items: baseline; margin-bottom: 2px; }
+.talkmsg.you { align-self: flex-end; border-left-width: 1px; border-radius: 12px 12px 4px 12px; background: var(--vscode-button-secondaryBackground, var(--soft)); }
+.talkmsg.c1 { border-left-color: var(--c1); } .talkmsg.c2 { border-left-color: var(--c2); } .talkmsg.c3 { border-left-color: var(--c3); }
+.talkmsg.c4 { border-left-color: var(--c4); } .talkmsg.c5 { border-left-color: var(--c5); } .talkmsg.c6 { border-left-color: var(--c6); }

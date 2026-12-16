@@ -11,6 +11,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   ask: 'always',
   mode: 'solve',
   maxRounds: 2,
+  discussion: 2,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
   writeup: true,
@@ -27,6 +28,8 @@ export const SAMPLE_CONFIG = {
   ask: 'always',
   mode: 'solve',
   maxRounds: 2,
+  '// discussion': 'After the reviews the agents talk to each other, for at most this many rounds. 0 turns it off.',
+  discussion: 2,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
   lead: 'auto',
   '// routing': 'For seats whose model is "auto": how strong a model each step gets (strong, balanced, cheap).',
@@ -107,6 +110,10 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   if (typeof maxRounds !== 'number' || !Number.isInteger(maxRounds) || maxRounds < 0 || maxRounds > 10) {
     throw new Error('"maxRounds" must be a whole number from 0 to 10');
   }
+  const discussion = r.discussion ?? d.discussion;
+  if (typeof discussion !== 'number' || !Number.isInteger(discussion) || discussion < 0 || discussion > 5) {
+    throw new Error('"discussion" must be a whole number from 0 to 5');
+  }
   const lead = r.lead ?? d.lead;
   if (typeof lead !== 'string') throw new Error('"lead" must be "auto", "best", "judge" or an agent id');
   if (!['auto', 'best', 'judge'].includes(lead) && checked.length > 0 && !checked.some((a) => a.id === lead)) {
@@ -151,7 +158,7 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   }
   if (typeof limits.retries !== 'number' || limits.retries < 0) throw new Error('"limits.retries" must be 0 or more');
 
-  return { agents: checked, judge, ask, mode, maxRounds, lead, routing, writeup, branch, apply, test, sandbox, limits };
+  return { agents: checked, judge, ask, mode, maxRounds, discussion, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }
 
 /** Read `<workspace>/.arena.json`; a missing file means defaults. */

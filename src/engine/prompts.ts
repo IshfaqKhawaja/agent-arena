@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import { scoreboardText } from './score';
-import type { Candidate, Clarification, Mode, Review, UserQuestion, Verdict, Vote } from './types';
+import type { Candidate, Clarification, Mode, Review, TalkMessage, UserQuestion, Verdict, Vote } from './types';
 
 /** Everything a prompt may need. Every prompt is complete on its own: an agent may have no memory of earlier turns. */
 export interface PromptContext {
@@ -13,6 +13,8 @@ export interface PromptContext {
   labels: Record<string, string>;
   /** What the user (or the judge for them) settled so far. Grows during the run. */
   clarifications: Clarification[];
+  /** What the agents said to each other after the reviews. Grows during the run. */
+  talk: TalkMessage[];
 }
 
 const OUTWARD =
@@ -31,6 +33,13 @@ function taskBlock(ctx: PromptContext): string {
     ? `\n# Settled for this task\n\n${ctx.clarifications.map((c) => `- ${c.question}\n  ${c.by === 'user' ? 'The user' : 'The judge'}: ${c.answer}`).join('\n')}\n`
     : '';
   return `# The task\n\n${ctx.task.trim()}\n${settled}`;
+}
+
+/** The agents' discussion after the reviews, for whoever decides or writes next. Empty when there was none. */
+function talkBlock(ctx: PromptContext): string {
+  if (!ctx.talk.length) return '';
+  const said = ctx.talk.map((m) => `### ${who(ctx, m.from)}, round ${m.round}\n\n${clip(m.text.trim(), 3000)}`).join('\n\n');
+  return `\n\n# What the agents said to each other after the reviews\n\nLater messages may withdraw or settle earlier points: go by where the discussion ended.\n\n${said}`;
 }
 
 function testLine(ctx: PromptContext): string {
@@ -135,6 +144,34 @@ and then, as the last thing in your message, a JSON block:
 \`\`\``;
 }
 
+/**
+ * The discussion after the reviews: an agent is handed what the others said (their reviews in the
+ * first round, their replies after that) and answers them directly.
+ */
+export function discussPrompt(ctx: PromptContext, self: string, d: { round: number; rounds: number; incoming: { from: string; text: string }[] }): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  return `You are ${who(ctx, self)}. You and the other agents are now talking to each other about your ${thing}s, before the common one is decided. This is round ${d.round} of at most ${d.rounds}. Speak for yourself and say what you think now, not what you thought when you started.
+
+# What the others said ${d.round === 1 ? 'in their reviews' : 'since you last spoke'}
+
+${d.incoming.map((m) => `### ${who(ctx, m.from)}\n\n${clip(m.text.trim(), 6000)}`).join('\n\n')}
+
+# What to do
+
+- Do not change files in this turn. You may read and run things to check a claim.
+- Reply to the others directly, by name.
+- Where a criticism of your own ${thing} is right, concede it plainly and say what should be done instead. Where it is wrong, show why with evidence: the code, a test, a concrete case.
+- Put to them what you still doubt in their work, as a concrete question or a concrete case, not as a general remark.
+- Do not repeat your review or theirs. Say only what moves the group toward one ${thing}: a point settled, a point still open, a change of mind.
+- Keep it short: a few short paragraphs at most. If nothing here changes anything and you have nothing new, say so in one line.
+
+End your message with a JSON block:
+
+\`\`\`json
+{"done": <true when you have nothing more to add unless someone raises something new, else false>, "best": "<id of the candidate you would now build the common ${thing} on>"}
+\`\`\``;
+}
+
 export interface MergeInputs {
   round: number;
   /** The candidate now in the lead's copy. */
@@ -183,7 +220,7 @@ ${m.others.map((c) => candidateBlock(ctx, c)).join('\n\n') || '(none)'}
 
 # What every agent said in review
 
-${reviews}
+${reviews}${talkBlock(ctx)}
 
 ${feedback}# What to do
 
@@ -244,7 +281,7 @@ ${j.candidates.map((c) => candidateBlock(ctx, c)).join('\n\n')}
 
 # What the agents said about each other
 
-${j.reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 6000)}`).join('\n\n') || '(no reviews)'}
+${j.reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 6000)}`).join('\n\n') || '(no reviews)'}${talkBlock(ctx)}
 
 # Votes on the common ${thing}
 
@@ -278,7 +315,7 @@ ${candidates.map((c) => candidateBlock(ctx, c)).join('\n\n')}
 
 # What the agents said about each other
 
-${reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 6000)}`).join('\n\n') || '(no reviews)'}
+${reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.trim(), 6000)}`).join('\n\n') || '(no reviews)'}${talkBlock(ctx)}
 
 # How to decide
 

@@ -5,9 +5,11 @@
   const saved = vscode.getState() || {};
 
   let host = { providers: [], unsupported: [], roster: null, config: null, workspace: '', state: null, busy: false, history: [], followUp: null, jobs: [] };
+  /** The discussion card: null follows the run (open while it is going), true or false once you toggled it. */
+  let talkOpen = null;
   let transcripts = {};
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
-  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, lead: null, attachments: [] }, saved.draft || {});
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, discussion: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
   let showAllCases = false;
   let menu = null; // which popover is open: 'add', 'judge', 'seat:<n>'
@@ -249,6 +251,7 @@
     const writeup = draft.writeup === null || draft.writeup === undefined ? cfg.writeup : draft.writeup;
     const branch = draft.branch === null || draft.branch === undefined ? cfg.branch !== false : draft.branch;
     const apply = draft.apply || cfg.apply || 'approve';
+    const discussion = draft.discussion === null || draft.discussion === undefined ? (cfg.discussion === undefined ? 2 : cfg.discussion) : draft.discussion;
     const anyAuto = draft.agents.concat(draft.judge ? [draft.judge] : []).some((e) => e.model === 'auto');
     // In the panel the judge decides unless you say otherwise here; a config file that names one agent is offered too.
     const named = !['auto', 'best', 'judge'].includes(cfg.lead) ? cfg.lead : null;
@@ -258,7 +261,7 @@
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
-      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: Number(discussion), apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
       draft.prompt = '';
       draft.attachments = [];
       persist();
@@ -332,6 +335,13 @@
               el('option', { value: 'full', text: 'Everything they normally can', selected: draft.access === 'full' }),
               el('option', { value: 'restricted', text: 'Only the files in their copy', selected: draft.access === 'restricted' })),
             'Everything: the web and the tools you have connected to them.'),
+          field('Do the agents talk to each other?',
+            el('select', { 'aria-label': 'Do the agents talk to each other', disabled: draft.agents.length < 2, onchange: (e) => { draft.discussion = Number(e.target.value); persist(); render(); } },
+              el('option', { value: '0', text: 'No, each only reviews the others once', selected: Number(discussion) === 0 }),
+              el('option', { value: '1', text: 'Briefly: one round of replies', selected: Number(discussion) === 1 }),
+              el('option', { value: '2', text: 'Yes: up to two rounds', selected: Number(discussion) === 2 }),
+              el('option', { value: '3', text: 'At length: up to three rounds', selected: Number(discussion) >= 3 })),
+            draft.agents.length < 2 ? 'Needs at least two agents.' : 'After reviewing, each answers what the others said about its work. It stops early when nobody has more to add. Each round is one more turn per agent.'),
           mode === 'solve' ? field('When a result is picked',
             el('select', { 'aria-label': 'When a result is picked', onchange: (e) => { draft.apply = e.target.value; persist(); render(); } },
               el('option', { value: 'approve', text: 'Approve: ask me before it goes into my project', selected: apply === 'approve' }),
@@ -395,7 +405,7 @@
 
   // ----------------------------------------------------------------- run
 
-  const STEP = { setup: 'Getting ready', ask: 'Questions', propose: 'Working', test: 'Checking', review: 'Reviewing', plan: 'Deciding', merge: 'Combining', vote: 'Agreeing', judge: 'Picking the best', writeup: 'Writing it up' };
+  const STEP = { setup: 'Getting ready', ask: 'Questions', propose: 'Working', test: 'Checking', review: 'Reviewing', discuss: 'Talking it over', plan: 'Deciding', merge: 'Combining', vote: 'Agreeing', judge: 'Picking the best', writeup: 'Writing it up' };
 
   /** The steps so far, in plain words. Steps that were not needed are left out. */
   function stepper(state) {
@@ -419,6 +429,7 @@
       propose: n === 1 ? 'The agent is working on it…' : `${n} agents are working on it, each on its own…`,
       test: 'Checking each result…',
       review: 'The agents are reading each other\'s work…',
+      discuss: 'The agents are talking it over with each other…',
       plan: 'The judge is deciding whether to combine the results…',
       merge: `${who.length === 1 ? who[0] + ' is' : 'The agents are'} combining the best parts into one result…`,
       vote: 'The others are checking the combined result…',
@@ -580,7 +591,7 @@
     const said = state.notes || [];
     const plan = state.plan;
     if (!state.reviews.length && !state.votes.length && !state.clarifications.length && !said.length && !plan) return null;
-    return fold('d:talk', 'Reviews and discussion', { class: 'card' }, [
+    return fold('d:talk', 'Reviews and votes', { class: 'card' }, [
       plan ? el('div', { class: 'block' }, el('h4', { text: 'Combining the results' }),
         el('div', {}, el('span', { class: 'tag ' + (plan.merge ? 'live' : ''), text: plan.merge ? `${labelOf(plan.lead)} combines them` : 'not needed' }), ' ' + plan.why)) : null,
       said.length ? el('div', { class: 'block' }, el('h4', { text: 'What you told the agents' }),
@@ -861,6 +872,35 @@
     ];
   }
 
+  /**
+   * What the agents said to each other after the reviews, as one conversation. Anything you said
+   * while they were talking is in it too. Open while the run is going, folded once it has ended,
+   * unless you opened or closed it yourself.
+   */
+  function talkCard(state) {
+    const talk = state.talk || [];
+    if (!talk.length) return null;
+    const rounds = state.phases.filter((p) => p.name === 'discuss');
+    const from = rounds.length ? rounds[0].startedAt : talk[0].t;
+    const until = rounds.length && rounds[rounds.length - 1].endedAt ? rounds[rounds.length - 1].endedAt : Infinity;
+    const yours = (state.notes || []).filter((n) => n.t >= from && n.t <= until).map((n) => ({ t: n.t, you: true, text: n.text, to: n.to }));
+    const all = talk.map((m) => Object.assign({ you: false }, m)).concat(yours).sort((a, b) => a.t - b.t);
+    const settled = talk.length && talk.filter((m) => m.round === talk[talk.length - 1].round).every((m) => m.done);
+    const live = state.status === 'running';
+    const d = el('details', { class: 'card talk' },
+      el('summary', {}, el('span', { text: live && rounds.some((p) => p.status === 'running') ? 'The agents are talking it over' : 'The agents talked it over' }),
+        el('span', { class: 'muted small', text: `  ${talk.length} message${talk.length === 1 ? '' : 's'}` + (live && rounds.some((p) => p.status === 'running') ? ' so far' : settled ? ' · nobody had more to add' : '') })),
+      el('div', { class: 'talkthread' }, all.map((m) => m.you
+        ? el('div', { class: 'talkmsg you' }, el('div', { class: 'row' }, el('strong', { text: 'You' }), el('span', { class: 'muted small', text: (m.to === 'all' ? 'to everyone' : 'to ' + labelOf(m.to)) + ' · ' + clock(m.t) })), el('div', { text: m.text }))
+        : el('div', { class: 'talkmsg ' + colorOf(m.from) },
+          el('div', { class: 'row' }, dot(m.from), el('strong', { text: labelOf(m.from) }), el('span', { class: 'muted small', text: clock(m.t) }),
+            m.done ? el('span', { class: 'tag', text: 'nothing more to add' }) : null),
+          prose(m.text)))));
+    d.open = talkOpen === null ? live : talkOpen;
+    d.addEventListener('toggle', () => { if (d.open !== (talkOpen === null ? live : talkOpen)) talkOpen = d.open; });
+    return d;
+  }
+
   /** Picking by hand: the run ended with nobody naming a winner, so every result is offered. */
   function pickCard(state) {
     if (state.verdict || state.reply || state.status !== 'done' || state.mode !== 'solve') return null;
@@ -914,6 +954,7 @@
       replyCard(state),
       pickCard(state),
       verdictCard(state),
+      talkCard(state),
       state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
       agentsSection(state),
       details.length ? el('h3', { class: 'sectiontitle', text: 'Details' }) : null,

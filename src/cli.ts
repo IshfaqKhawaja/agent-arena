@@ -27,6 +27,8 @@ Options for run:
   --mode solve|discuss  solve: change code and score it. discuss: answer a question
   --test "<command>"    test command, overriding the config
   --rounds <n>          merge/vote rounds
+  --discuss <n>         after the reviews the agents talk to each other, for at most n rounds
+                        (default 2; 0 turns it off)
   --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
                         separated (steps: ${JOBS.join(', ')})
   --attach <paths>      files and folders for the agents to read, comma separated (images too)
@@ -43,7 +45,7 @@ Options for run:
 function parse(argv: string[]): { cmd: string; rest: string[]; flags: Map<string, string | true> } {
   const flags = new Map<string, string | true>();
   const rest: string[] = [];
-  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'runs', 'route', 'lead', 'attach']);
+  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach']);
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -143,6 +145,7 @@ async function main(): Promise<number> {
   }
   if (flags.has('test')) config.test.command = String(flags.get('test'));
   if (flags.has('rounds')) config.maxRounds = Math.max(0, Number(flags.get('rounds')) || 0);
+  if (flags.has('discuss')) config.discussion = Math.max(0, Math.min(5, Math.round(Number(flags.get('discuss')) || 0)));
   if (flags.has('no-judge')) config.judge = null;
   if (flags.has('no-writeup')) config.writeup = false;
   if (flags.has('no-branch')) config.branch = false;

@@ -1,7 +1,7 @@
 /** Shared types of the arena engine. Nothing in src/engine imports `vscode`. */
 
 export type Mode = 'solve' | 'discuss';
-export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
+export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
 /** How strong a model a step needs. */
 export type Tier = 'strong' | 'balanced' | 'cheap';
 /** The kinds of work an agent turn can be. */
@@ -114,6 +114,11 @@ export interface ArenaConfig {
   routing: Record<Job, Tier>;
   /** After the verdict, have the cheapest model write a commit message and PR text for the winner (solve mode). */
   writeup: boolean;
+  /**
+   * After the reviews the agents talk to each other: each answers what the others said about its
+   * work and puts its own doubts to them. At most this many rounds; 0 turns the discussion off.
+   */
+  discussion: number;
   /** Put the winning result on a new branch of the project when the run ends (git projects only). */
   branch: boolean;
   /**
@@ -236,6 +241,18 @@ export interface Review {
   text: string;
   /** Candidate the reviewer would build on. */
   best?: string;
+}
+
+/** Something one agent said to the others in the discussion after the reviews. */
+export interface TalkMessage {
+  id: number;
+  t: number;
+  round: number;
+  /** Agent id of the speaker. */
+  from: string;
+  text: string;
+  /** The speaker has nothing more to add unless someone raises something new. */
+  done: boolean;
 }
 
 export interface Vote {
@@ -365,6 +382,8 @@ export interface RunState {
   candidates: Candidate[];
   reviews: Review[];
   votes: Vote[];
+  /** What the agents said to each other after the reviews, in order. */
+  talk?: TalkMessage[];
   verdict?: Verdict;
   writeup?: Writeup;
   /** A follow-up: how the judge decided to handle it. */

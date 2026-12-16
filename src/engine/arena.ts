@@ -6,7 +6,7 @@ import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { run as runProcess, tail } from './proc';
 import {
-  intakePrompt, judgePrompt, mergePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, triagePrompt, votePrompt, writeupPrompt,
+  discussPrompt, intakePrompt, judgePrompt, mergePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, triagePrompt, votePrompt, writeupPrompt,
   type PromptContext,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, modelRefused, sameChoice } from './routing';
@@ -151,6 +151,7 @@ export class Arena extends EventEmitter {
       candidates: [],
       reviews: [],
       votes: [],
+      talk: [],
       routing: this.config.routing,
       clarifications: [],
       notes: [],
@@ -164,6 +165,7 @@ export class Arena extends EventEmitter {
       diffChars: this.config.limits.diffChars,
       labels: Object.fromEntries(all.map((a) => [a.id, agentLabel(a)])),
       clarifications: this.state.clarifications,
+      talk: this.state.talk!,
     };
     for (const dir of ['transcripts', 'patches', 'tests', 'turns', 'scratch']) {
       fs.mkdirSync(path.join(this.state.runDir, dir), { recursive: true });
@@ -473,6 +475,7 @@ export class Arena extends EventEmitter {
       await this.testAll(this.ready('proposal'), 0);
       if (this.ready().length >= 2 && this.alive.size >= 2) {
         await this.review();
+        await this.discuss();
         await this.triage();
         await this.converge();
       } else {
@@ -884,6 +887,56 @@ export class Arena extends EventEmitter {
         }),
       );
     });
+  }
+
+  /**
+   * After the reviews the agents talk to each other. In the first round each is handed the others'
+   * reviews and answers them; after that each is handed what the others said since it last spoke.
+   * Everyone speaks at the same time within a round. It ends after `discussion` rounds, or sooner
+   * when nobody has anything left to add. Whoever decides or writes next is shown all of it.
+   */
+  private async discuss(): Promise<void> {
+    const rounds = this.config.discussion;
+    const speakers = [...this.alive].filter((id) => this.sandboxes.has(id));
+    if (rounds < 1 || speakers.length < 2 || !this.state.reviews.length) return;
+    const talk = this.state.talk!;
+    const all = this.ready('proposal');
+    /** How much of the talk each speaker has been handed. */
+    const heard = new Map<string, number>();
+    for (let round = 1; round <= rounds; round++) {
+      this.check();
+      const upTo = talk.length;
+      let open = 0;
+      await this.phase('discuss', round, async (p) => {
+        await Promise.all(
+          speakers.map(async (id) => {
+            const incoming =
+              round === 1
+                ? this.state.reviews.filter((r) => r.agentId !== id).map((r) => ({ from: r.agentId, text: withoutJson(r.text) }))
+                : talk.slice(heard.get(id) ?? 0, upTo).filter((m) => m.from !== id).map((m) => ({ from: m.from, text: m.text }));
+            heard.set(id, upTo);
+            if (!incoming.length) return;
+            const dir = this.sandboxes.get(id)!;
+            const result = await this.turn(id, 'review', 'talking it over with the others', discussPrompt(this.ctx, id, { round, rounds, incoming }), dir, true);
+            if (await discardChanges(dir)) this.stream(id, 'info', 'Files changed during the discussion were restored.');
+            if (!result.ok) return;
+            const j = extractJson(result.text);
+            const text = withoutJson(result.text).trim();
+            const done = asBool(j?.done) === true;
+            if (!done) open++;
+            if (text) talk.push({ id: talk.length + 1, t: Date.now(), round, from: id, text, done });
+            // A change of mind about which candidate to build on counts from here on.
+            const best = j?.best;
+            const review = this.state.reviews.find((r) => r.agentId === id);
+            if (review && typeof best === 'string' && all.some((c) => c.id === best)) review.best = best;
+            this.changed();
+          }),
+        );
+        const said = talk.length - upTo;
+        p.note = said ? `${said} message${said === 1 ? '' : 's'}` : 'nobody had anything to add';
+      });
+      if (!open || talk.length === upTo) break;
+    }
   }
 
   /** Who writes the common solution, and a sentence telling them why. */

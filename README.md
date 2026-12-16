@@ -34,6 +34,7 @@ extension can hand it a task.
 | Propose | All agents work at the same time, without seeing each other. |
 | Test | The test command runs in every copy. Results are recorded per case. |
 | Review | Each agent reads the others' diffs, reports and the scoreboard, says what the common solution should keep, and may raise a question only you can decide. |
+| Talk it over | The agents talk to each other. Each is handed what the others wrote about its work and answers them directly: concedes a point, defends a choice, asks a question. Then each reads the replies and answers again, until nobody has more to add or the rounds you allowed are used. Nothing is changed in this step. |
 | Questions | The judge answers the agents' questions where the evidence settles them, and puts only the rest to you. |
 | Plan | The judge decides whether a common solution is worth writing at all, and who writes it: one of the agents, or the judge itself. Tell it in the prompt or in a message if you want it a certain way ("merge using Claude", "judge, merge it yourself", "do not merge"). |
 | Common solution | The chosen writer edits the candidates into one solution that takes the best of each. Without a judge: always, by the author of the leading candidate. |
@@ -47,6 +48,31 @@ Two modes: **Solve** (agents change code; candidates are patches, scored by your
 
 Your files do not change until a result is applied: when you press **Apply to my project** (it asks
 first), or by itself if you set that. Applying commits nothing.
+
+### The agents talking to each other
+
+Without this step every agent speaks once about the others (its review) and never hears the answer.
+With it, the models answer each other, whichever tools they are: Claude reads what Codex said about
+its work and replies, Codex reads that reply and answers back.
+
+- **Round 1:** each agent gets the other agents' reviews and answers them.
+- **Later rounds:** each agent gets what the others said since it last spoke. In a round all agents
+  speak at the same time, so an answer to something said in round 1 comes in round 2.
+- **It ends** when every agent says it has nothing more to add, when nobody says anything, or after
+  the number of rounds you allowed (two unless you change it).
+- **Who reads it:** the judge when it decides whether to combine the results and when it picks the
+  winner, and whoever writes the combined result. An agent that changes its mind about which result
+  to build on says so, and that counts from then on.
+- **You are in it too:** a message you send while they talk is shown in the same conversation and
+  given to the agents.
+
+On screen it is one conversation, **The agents talked it over**, with each agent's name and colour.
+It is open while they talk and folded once the run has ended.
+
+Each round is one more turn per agent, so two agents talking for two rounds add four turns. Choose
+how much under **Settings → Do the agents talk to each other?** (no, one round, up to two, up to
+three), with `"discussion": 0` to `5` in the config file, or `--discuss n` on the command line. It
+needs at least two agents.
 
 ### When a result is picked: Approve, Auto or Manual
 
@@ -153,6 +179,7 @@ model remembered: every step is given everything it needs.
 - **Agents** has one row per agent: what it is doing, the last thing it thought or did, and what it
   has produced. Click a row to see everything it thought, did and said. **Side by side** puts every
   agent in its own column; **Timeline** shows everything from every agent in the order it happened.
+- **The agents talked it over** is what they said to each other after reviewing, as one conversation.
 - **Details** holds the rest, folded: the scores, each result, the reviews and votes, and the models
   used with their cost.
 - Thinking appears as soon as the tool reports it. Claude gives a summary of its thinking; Codex
@@ -213,6 +240,7 @@ writes a sample.
   "ask": "always",
   "mode": "solve",
   "maxRounds": 2,
+  "discussion": 2,
   "lead": "auto",
   "writeup": true,
   "branch": true,
@@ -251,7 +279,8 @@ says who writes the common solution: `auto` (the judge decides whether one is wr
 `best` (always, by the author of the leading candidate), `judge` (always, by the judge), or an agent
 id. `routing` changes the strength a step asks of seats on `auto`: the steps are `ask`, `propose`,
 `review`, `plan`, `merge`, `vote`, `judge` and `writeup`; the strengths `strong`, `balanced` and
-`cheap`. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+`cheap`. `discussion` is how many rounds the agents may talk to each other after reviewing (0 to 5;
+0 turns it off); it runs at the strength of the `review` step. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
 branch the result is saved on.
 
 ### Tests
@@ -293,7 +322,8 @@ node out/cli.js clean
 ```
 
 Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `--apply`, `--quiet`,
-`--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--no-writeup`, `--no-branch` and
+`--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--discuss n`, `--no-writeup`,
+`--no-branch` and
 `--attach file.png,notes/` (files and folders for the agents to read). A seat written
 `claude:auto` (the default) changes model with the step; `claude:opus:high` keeps one.
 In a terminal the judge's questions are asked on the command line, and a line you type while the
@@ -303,8 +333,8 @@ and reply in `turns/`.
 
 ## What to know before relying on it
 
-- **Cost.** A run is roughly 3 turns per agent, plus one per extra round, plus 2 to 4 judge turns.
-  Each turn is a full agent session.
+- **Cost.** A run is roughly 3 turns per agent, plus up to 2 for talking it over, plus one per extra
+  round, plus 2 to 4 judge turns. Each turn is a full agent session.
 - **Overfitting.** Agents see the test cases they are scored on. Keep a second set they never see
   for the final check.
 - **Codex records every folder it runs in** as trusted in `~/.codex/config.toml`. Deleting a run or

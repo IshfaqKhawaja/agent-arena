@@ -37,7 +37,7 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
   if (prompt.startsWith('The user sent this while you were working')) return 'note';
@@ -49,6 +49,7 @@ function phaseOf(prompt: string): Phase {
   if (prompt.startsWith('You are the judge')) return 'judge';
   if (prompt.includes('You are writing the common')) return 'merge';
   if (prompt.includes('Decide whether you accept it')) return 'vote';
+  if (prompt.includes('are now talking to each other')) return 'discuss';
   if (prompt.includes('Now review the others')) return 'review';
   return 'propose';
 }
@@ -95,6 +96,7 @@ const base = {
   limits: { retries: 0 },
   lead: 'best',
   writeup: false,
+  discussion: 0,
 };
 
 test('two partial solutions become one that passes everything', async () => {
@@ -1085,5 +1087,70 @@ test('picking by hand: nobody names a winner; a result can be applied and taken 
   // Taking out what is no longer there is refused, and changes nothing.
   assert.equal((await applyToWorkspace(ws, patch, true)).ok, false);
   assert.equal(fs.readFileSync(path.join(ws, 'calc.js'), 'utf8'), CALC);
+  await removeSandboxes(state.sandboxRoot);
+});
+
+test('after the reviews the agents talk to each other until nobody has more to add, and the next steps are shown it', async () => {
+  const ws = makeRepo();
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const heard: Record<string, string[]> = { a: [], b: [] };
+  const said = (prompt: string): string => prompt.split('# What the others said')[1].split('# What to do')[0];
+  const speak = (id: 'a' | 'b', req: TurnRequest, n: number): TurnResult => {
+    heard[id].push(said(req.prompt));
+    fs.writeFileSync(path.join(req.cwd, 'stray.txt'), 'talking must not leave files');
+    if (id === 'a') return ok(n === 1 ? 'B, you are right that mul was wrong in mine.\n\n```json\n{"done": false, "best": "b"}\n```' : 'Nothing to add.\n\n```json\n{"done": true, "best": "b"}\n```');
+    return ok(n === 1 ? 'A, does your sub handle negatives?\n\n```json\n{"done": false, "best": "b"}\n```' : 'Agreed, then.\n\n```json\n{"done": true}\n```');
+  };
+  // Whoever writes the common solution is shown the whole discussion.
+  const merge = (req: TurnRequest, missing: string): TurnResult => {
+    assert.match(req.prompt, /# What the agents said to each other after the reviews[\s\S]*B, you are right that mul was wrong in mine\.[\s\S]*Agreed, then\./);
+    assert.ok(!fs.existsSync(path.join(req.cwd, 'stray.txt')), 'files written while talking are discarded');
+    fix(req.cwd, missing);
+    return ok('## Taken from each candidate\nthe missing fix');
+  };
+  const arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, discussion: 3, maxRounds: 1 }),
+    agentFactory: factory({
+      a: (phase, req, n) => {
+        if (phase === 'propose') { fix(req.cwd, 'add', 'sub'); return ok('## Approach\nadd and sub'); }
+        if (phase === 'review') return ok('REVIEW-BY-A: b fixed mul.\n\n' + json({ best: 'a' }).trim());
+        if (phase === 'discuss') return speak('a', req, n);
+        if (phase === 'merge') return merge(req, 'mul');
+        if (phase === 'vote') return ok(json({ approve: true, blocking: [], comments: 'fine' }));
+        throw new Error('a should not ' + phase);
+      },
+      b: (phase, req, n) => {
+        if (phase === 'propose') { fix(req.cwd, 'add', 'mul'); return ok('## Approach\nadd and mul'); }
+        if (phase === 'review') return ok('REVIEW-BY-B: a left mul broken.\n\n' + json({ best: 'b' }).trim());
+        if (phase === 'discuss') return speak('b', req, n);
+        if (phase === 'merge') return merge(req, 'sub');
+        if (phase === 'vote') return ok(json({ approve: true, blocking: [], comments: 'fine' }));
+        throw new Error('b should not ' + phase);
+      },
+      judge: (phase, req) => {
+        assert.equal(phase, 'judge');
+        assert.match(req.prompt, /# What the agents said to each other after the reviews[\s\S]*A, does your sub handle negatives\?/);
+        return ok(json({ winner: 'merged-r1', confidence: 0.9, reasons: 'all pass', risks: [], followups: [] }));
+      },
+    }, seen),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  // Two rounds of the three allowed: in the second both said they were done.
+  assert.deepEqual(state.phases.filter((p) => p.name === 'discuss').map((p) => [p.round, p.status, p.note]), [[1, 'done', '2 messages'], [2, 'done', '2 messages']]);
+  assert.deepEqual(state.talk!.map((m) => [m.round, m.from, m.done]).sort(), [[1, 'a', false], [1, 'b', false], [2, 'a', true], [2, 'b', true]]);
+  assert.equal(state.talk!.find((m) => m.from === 'a' && m.round === 1)!.text, 'B, you are right that mul was wrong in mine.', 'the JSON block is not part of what was said');
+  // Round 1: each is handed the other's review, not its own, and without the JSON. Round 2: only what the other said since.
+  assert.match(heard.a[0], /in their reviews[\s\S]*REVIEW-BY-B/);
+  assert.doesNotMatch(heard.a[0], /REVIEW-BY-A|"best"/);
+  assert.match(heard.a[1], /since you last spoke[\s\S]*A, does your sub handle negatives\?/);
+  assert.doesNotMatch(heard.a[1], /REVIEW-BY-B|B, you are right/);
+  assert.match(heard.b[1], /B, you are right that mul was wrong in mine\./);
+  assert.ok(seen.filter((s) => s.phase === 'discuss').every((s) => s.readOnly && s.resume), 'talking is read-only and continues each agent\'s session');
+  assert.equal(seen.filter((s) => s.phase === 'discuss').length, 4);
+  // A changed mind is recorded: a now says it would build on b.
+  assert.equal(state.reviews.find((r) => r.agentId === 'a')?.best, 'b');
+  assert.equal(state.candidates.find((c) => c.id === 'merged-r1')?.test?.passed, 3);
+  assert.throws(() => resolveConfig({ ...base, discussion: 9 }), /"discussion" must be a whole number from 0 to 5/);
   await removeSandboxes(state.sandboxRoot);
 });
