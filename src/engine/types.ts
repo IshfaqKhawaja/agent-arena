@@ -203,6 +203,8 @@ export interface NoteReply {
   text: string;
   /** It could not answer; `text` says why. */
   failed?: boolean;
+  /** Not the agent's words: a line from the run about what the agent did for this message, to be read after its name. */
+  auto?: boolean;
 }
 
 export interface TurnRequest {
@@ -221,6 +223,11 @@ export interface TurnRequest {
   /** A folder the adapter may use for its own files (prompt file, last-message file). */
   scratchDir: string;
   onEvent: (item: StreamItem) => void;
+  /**
+   * Something about the machine or the account, not about this agent's work (which login is used,
+   * a mode that is not available). It goes to the run's notes, once, and not into the agent's lane.
+   */
+  onNotice?: (text: string) => void;
 }
 
 export interface TurnResult {

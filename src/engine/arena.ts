@@ -6,7 +6,7 @@ import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { tail } from './proc';
 import {
-  answerPrompt, intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, writeupPrompt,
+  answerPrompt, intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, modelRefused, sameChoice } from './routing';
@@ -176,6 +176,11 @@ export class Arena extends EventEmitter {
   private readonly answering = new Set<Promise<void>>();
   /** The run's own work is over: no new message is taken. */
   private closing = false;
+  /**
+   * Agents whose own result is finished while others still build theirs, with the messages each
+   * said its result has to change for. An instruction that reaches one of them reworks its result.
+   */
+  private readonly standby = new Map<string, UserNote[]>();
   /** The user asked for the conversation to be closed. */
   private wrap = false;
 
@@ -387,6 +392,8 @@ export class Arena extends EventEmitter {
       this.changed();
     };
     const stopped = 'The run was stopped before it answered.';
+    /** The agent's result is finished and this is new to it: its answer says whether the result has to change. */
+    let decides = false;
     try {
       const dir = await this.placeOf(agentId);
       if (!dir) return settle(this.aborter.signal.aborted ? stopped : 'It is not taking part in this run, so it did not answer.', true);
@@ -396,17 +403,31 @@ export class Arena extends EventEmitter {
         const clean = !(await dirtyNow(dir));
         const job = this.lastJob.get(`${agentId}\n${dir}`) ?? (judge ? 'ask' : 'review');
         const text = note.attachedText ? `${note.text}\n\n${note.attachedText}` : note.text;
+        decides = !judge && !note.ask && this.standby.has(agentId) && !note.seenBy.includes(agentId);
         const prompt = judge
           ? steerPrompt(this.ctx, await this.picture(note, text))
           : answerPrompt(this.ctx, {
-            self: agentId, from: note.via, message: text, ask: note.ask === true, taken: note.seenBy.includes(agentId),
+            self: agentId, from: note.via, message: text, ask: note.ask === true, taken: note.seenBy.includes(agentId), mayRework: decides,
             result: [...this.state.candidates].reverse().find((c) => c.author === agentId && c.status === 'ready')?.summary,
           });
         const r = await this.turnNow(agentId, job, note.via ? 'answering what the judge put to it' : 'answering your message', prompt, dir, true, true);
         if (clean) await dropNow(dir).catch(() => false);
         return r;
       });
-      if (!result.ok) return settle(`It could not answer: ${result.error ?? 'no reply'}`, true);
+      if (!result.ok) {
+        // It could not say whether its finished result has to change, so it takes the message into it.
+        if (decides) {
+          note.seenBy.push(agentId);
+          this.standby.get(agentId)?.push(note);
+        }
+        return settle(`It could not answer: ${result.error ?? 'no reply'}`, true);
+      }
+      if (decides) {
+        note.seenBy.push(agentId);
+        // Unless it says its result stands, it reworks it: the step it finished is still open for that.
+        if (asBool(extractJson(result.text)?.rework) !== false) this.standby.get(agentId)?.push(note);
+        return settle(withoutJson(result.text).trim() || '(It sent an empty answer.)');
+      }
       if (!judge) return settle(result.text.trim() || '(It sent an empty answer.)');
       const j = extractJson(result.text) ?? {};
       let told = 0;
@@ -635,6 +656,9 @@ export class Arena extends EventEmitter {
           workspace: this.state.workspace,
           scratchDir: path.join(this.state.runDir, 'scratch'),
           onEvent: (item) => this.push(agentId, item),
+          onNotice: (text) => {
+            if (!this.state.log.some((l) => l.text === text)) this.log('info', text);
+          },
         });
       } catch (e) {
         r = { ok: false, text: '', error: `adapter error: ${(e as Error).message}` };
@@ -1165,28 +1189,93 @@ export class Arena extends EventEmitter {
   private async propose(): Promise<void> {
     await this.phase('propose', 0, async () => {
       const active = this.contestants.filter((a) => this.sandboxes.has(a.id));
-      await Promise.all(
-        active.map(async (a) => {
-          const c: Candidate = {
-            id: a.id, author: a.id, kind: 'proposal', round: 0, status: 'building', sandbox: this.sandboxes.get(a.id)!,
-            summary: '', changedFiles: [], insertions: 0, deletions: 0,
-          };
-          this.state.candidates.push(c);
-          this.changed();
-          const others = active.filter((o) => o.id !== a.id).map((o) => o.id);
-          const result = await this.turn(a.id, 'propose', this.solving ? 'solving' : 'answering', proposePrompt(this.ctx, a.id, others), c.sandbox, !this.solving);
-          try {
-            await this.capture(c, result, `proposal by ${a.id}`);
-          } catch (e) {
-            c.status = 'failed';
-            c.error = (e as Error).message;
-          }
-          if (c.status === 'ready') this.alive.add(a.id);
-          else this.stream(a.id, 'error', `No usable ${this.solving ? 'solution' : 'answer'}: ${c.error ?? 'unknown error'}`);
-          this.changed();
-        }),
-      );
+      /** Agents still building, or reworking. The step is open until none is. */
+      const busy = new Set(active.map((a) => a.id));
+      const judge = this.judge?.id;
+      try {
+        await Promise.all(
+          active.map(async (a) => {
+            const c: Candidate = {
+              id: a.id, author: a.id, kind: 'proposal', round: 0, status: 'building', sandbox: this.sandboxes.get(a.id)!,
+              summary: '', changedFiles: [], insertions: 0, deletions: 0,
+            };
+            this.state.candidates.push(c);
+            this.changed();
+            const others = active.filter((o) => o.id !== a.id).map((o) => o.id);
+            const prompt = proposePrompt(this.ctx, a.id, others);
+            const result = await this.turn(a.id, 'propose', this.solving ? 'solving' : 'answering', prompt, c.sandbox, !this.solving);
+            try {
+              await this.capture(c, result, `proposal by ${a.id}`);
+            } catch (e) {
+              c.status = 'failed';
+              c.error = (e as Error).message;
+            }
+            if (c.status === 'ready') this.alive.add(a.id);
+            else this.stream(a.id, 'error', `No usable ${this.solving ? 'solution' : 'answer'}: ${c.error ?? 'unknown error'}`);
+            this.changed();
+            busy.delete(a.id);
+            if (c.status !== 'ready') return;
+            // Finished, while others still build: what reaches this agent now can still change its result.
+            const said: UserNote[] = [];
+            this.standby.set(a.id, said);
+            const answers = (n: UserNote): boolean => n.waiting?.includes(a.id) === true || n.replies?.some((r) => r.by === a.id) === true;
+            for (;;) {
+              this.check();
+              // Said to everyone with a judge to answer it: nobody asks this agent, it takes it in as a working agent does.
+              const plain = this.notesFor(a.id, true).filter((n) => !answers(n));
+              const mine = said.splice(0);
+              if (plain.length || mine.length) {
+                busy.add(a.id);
+                await this.rework(c, prompt, [...mine, ...plain]);
+                busy.delete(a.id);
+                continue;
+              }
+              // An answer still being written may end in "my result has to change", and the judge's may bring an instruction.
+              const open = this.state.notes.some((n) => !n.inTalk && n.waiting?.some((id) => id === judge || (!n.ask && this.standby.has(id))));
+              if (!busy.size && !open) break;
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            this.standby.delete(a.id);
+          }),
+        );
+      } finally {
+        this.standby.clear();
+      }
     });
+  }
+
+  /** A finished result is taken up again for what reached its author afterwards. If that fails, the result stands as it was. */
+  private async rework(c: Candidate, prompt: string, notes: UserNote[]): Promise<void> {
+    const id = c.author;
+    for (const n of notes) if (!n.seenBy.includes(id)) n.seenBy.push(id);
+    const line = (text: string, failed = false): void => {
+      for (const n of notes) {
+        const r: NoteReply = { t: Date.now(), by: id, text, auto: true };
+        if (failed) r.failed = true;
+        (n.replies ??= []).push(r);
+      }
+      this.changed();
+    };
+    const stands = (why: string): void => {
+      this.stream(id, 'error', `Could not rework the result (${why}); the earlier one stands.`);
+      line(`could not rework its result (${why}); its earlier result stands.`, true);
+    };
+    const result = await this.turn(id, 'propose', 'reworking its result for your message', reworkPrompt(prompt, Arena.noteLines(notes), this.solving), c.sandbox, !this.solving);
+    if (!result.ok) {
+      // What a failed turn left in the folder is not part of the result that stands.
+      if (this.solving) await discardChanges(c.sandbox).catch(() => false);
+      this.setAgent(id, 'idle', '');
+      return stands(result.error ?? 'no reply');
+    }
+    const was = c.summary;
+    try {
+      await this.capture(c, result, `proposal by ${id}, reworked`);
+      line('reworked its result for this.');
+    } catch (e) {
+      c.summary = was;
+      c.status = 'ready';
+      stands((e as Error).message);
+    }
   }
 
   private async testAll(candidates: Candidate[], round: number): Promise<void> {

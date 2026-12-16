@@ -549,7 +549,7 @@ ${i.message.trim()}
 - Check the agents first. Read above what each one is doing and has done, and open their files where the answer depends on what is in them. Do not change any file.
 - Then answer the user: briefly, plainly, in the user's own terms. Say what is going on, what you found, and what you did about their message. If you cannot know something yet, say so, and say who you asked.
 - The user will not word things precisely and does not have to know what to ask. Work out what they are after. Where an agent has to do something, or has to tell you something, write that for the agent yourself as a clear and complete instruction or question: what exactly, in which files, what you want back. Never just pass the user's words on.${i.toAll ? '\n- This message also went to every agent as the user wrote it. Tell an agent only what adds to it.' : ''}
-- \`kind\`: \`"do"\` when the agent's work has to change (it takes this into the step it is on), \`"ask"\` when you only want an answer from it (its work goes on untouched). Each agent you write to answers the user itself, right under your reply, as soon as its current step ends. Write to nobody when your own answer is enough.
+- \`kind\`: \`"do"\` when the agent's work has to change (it takes this into the step it is on; one that has finished its own result takes it up again, as long as the others are still on theirs), \`"ask"\` when you only want an answer from it (its work goes on untouched). Each agent you write to answers the user itself, right under your reply, as soon as its current step ends. Write to nobody when your own answer is enough.
 - \`stop\`: true only when the user asks for the whole run to be stopped.${i.talking ? ' `wrap`: true to bring the agents\' conversation to a close now.' : ''}
 
 Reply with your answer to the user as plain text, and end with a JSON block:
@@ -562,13 +562,18 @@ Use \`"tell": []\` when no agent has to hear anything.`;
 }
 
 /** An agent answers something said to it during the run: by the user, or by the judge for the user. */
-export function answerPrompt(ctx: PromptContext, a: { self: string; from?: string; message: string; ask: boolean; taken: boolean; result?: string }): string {
+export function answerPrompt(ctx: PromptContext, a: { self: string; from?: string; message: string; ask: boolean; taken: boolean; result?: string; mayRework?: boolean }): string {
   const from = a.from ? `${who(ctx, a.from)}, the judge of this run, has put this to you on the user's behalf` : 'The user has written to you';
   const work = a.ask
     ? 'Nothing about your work changes because of it.'
     : a.taken
       ? 'You were given it in the step you just finished, so your work already takes it in.'
-      : 'It is part of your task from now on: your next step carries it.';
+      : a.mayRework
+        ? 'Your result for the task is finished, and this reached you after it. Do not change it now. If it has to change because of this message, say so: you get a turn to rework it right after this answer.'
+        : 'It is part of your task from now on: your next step carries it.';
+  const shape = a.mayRework && !a.ask && !a.taken
+    ? '- Plain text, no headings. End with a JSON block that says whether your finished result has to change because of this message: `true` if it does, `false` if it already does what is asked or nothing is asked of it.\n\n```json\n{"rework": <true or false>}\n```'
+    : '- Plain text only: no JSON, no headings.';
   return `${from} while the run is going. Answer it now.
 
 # The message
@@ -579,9 +584,22 @@ ${a.message.trim()}
 
 - Answer for the user to read: a few plain sentences, the answer first. Answer a question from what you know and what is in this folder; for an instruction, say what you did about it or will do.
 - This turn is read-only: change no files. ${work}
-- Plain text only: no JSON, no headings.
+${shape}
 
 ${taskBlock(ctx)}${a.result ? `\n# Your result so far, in your own words\n\n${clip(a.result.trim(), 3000)}\n` : ''}`;
+}
+
+/** An agent whose result was finished takes in what reached it afterwards: the task again, and what is new. */
+export function reworkPrompt(task: string, notes: string, solving: boolean): string {
+  return `${task}
+
+# After you finished
+
+You already did this work in this folder, and what you did is still here. After you finished, this reached you:
+
+${notes}
+
+It is part of the task; where it differs from the task, it wins. ${solving ? 'Change your work in this folder where it calls for it' : 'Change your answer where it calls for it'}, and leave the rest as it is. Then give your reply to the instructions above again, complete and in the same format. It replaces your earlier reply.`;
 }
 
 /** A follow-up to an earlier run: the judge decides how much work it needs, and may answer it itself. */

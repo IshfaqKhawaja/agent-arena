@@ -23,7 +23,9 @@
   const openKeys = new Set(saved.open || []);
   const lanes = new Map();
   const FEED = '*'; // the lane that holds every agent's items in the order they happened
-  let laneView = saved.view2 || 'list'; // list: one row per agent, all: side by side, feed: one timeline
+  // all: side by side (the view a run opens in), list: one row per agent, feed: one timeline.
+  // The key changed when the default did, so a panel that only ever had the old default gets the new one.
+  let laneView = saved.view3 || 'all';
   let sayText = '';
   let sayTo = null; // who the next message goes to; null: the judge while the agents work, else everyone
   let settingsOpen = false; // the Settings button: the options before a run, the details of a run
@@ -52,7 +54,7 @@
   }
 
   function persist() {
-    vscode.setState({ draft, open: [...openKeys], view2: laneView });
+    vscode.setState({ draft, open: [...openKeys], view3: laneView });
   }
 
   /** A <details> that stays open or closed across re-renders. */
@@ -809,8 +811,8 @@
       el('span', { class: 'spacer' }),
       laneView === 'list' ? el('button', { class: 'link', text: allOpen ? 'Hide all activity' : 'Show all activity', onclick: () => { for (const a of state.agents) allOpen ? expanded.delete(a.id) : expanded.add(a.id); render(); } }) : null,
       el('div', { class: 'segs', role: 'group', 'aria-label': 'How the agents are shown' },
-        view('list', 'List', 'One agent per row. Click one to see what it thought and did.'),
         view('all', 'Side by side', 'Every agent in its own column'),
+        view('list', 'List', 'One agent per row. Click one to see what it thought and did.'),
         view('feed', 'Timeline', 'Everything every agent thought, did and said, in the order it happened')));
     // Agents the judge did not call on for a follow-up are named in one line, not listed.
     const used = state.agents.filter((a) => !a.skipped);
@@ -1046,7 +1048,7 @@
       return el('div', { class: 'chatnote muted small' }, now ? el('span', { class: 'spinner' }) : null,
         el('span', { text: now ? `${labelOf(id)} is answering…` : a && a.status === 'working' ? `${labelOf(id)} answers as soon as its current step ends.` : `${labelOf(id)} is about to answer…` }));
     });
-    const answer = (r) => el('div', { class: 'bubble them' + (r.failed ? ' failed' : '') },
+    const answer = (r) => r.auto ? el('div', { class: 'chatnote muted small', text: `${labelOf(r.by)} ${r.text}` }) : el('div', { class: 'bubble them' + (r.failed ? ' failed' : '') },
       el('div', { class: 'row' }, el('span', { class: 'label', text: labelOf(r.by) }), el('span', { class: 'spacer' }),
         r.failed ? null : el('button', { class: 'link', text: 'Copy', onclick: () => vscode.postMessage({ type: 'copy', text: r.text, what: 'The answer' }) })),
       r.failed ? el('div', { class: 'muted', text: r.text }) : prose(r.text));

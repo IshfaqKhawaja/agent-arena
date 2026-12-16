@@ -38,6 +38,8 @@ export class ClaudeAgent implements Agent {
   async run(req: TurnRequest): Promise<TurnResult> {
     const env = agentEnv(this.config, NESTED);
     if (keyRefused) delete env.ANTHROPIC_API_KEY;
+    // About the machine, not about this agent: it belongs in the run's notes, not in whichever lane met it first.
+    const notice = req.onNotice ?? ((text: string): void => req.onEvent({ t: Date.now(), kind: 'info', text }));
     const first = await this.once(req, env);
     // An exported API key overrides the claude.ai login. When that key cannot pay, use the login.
     const keyProblem = /credit balance is too low|invalid api key|invalid x-api-key/i.test(`${first.error ?? ''} ${first.text}`);
@@ -45,18 +47,14 @@ export class ClaudeAgent implements Agent {
     // fall back to edits and shell in the copy.
     if (!first.ok && this.full && !autoRefused && /permission.?mode|auto mode|not (available|enabled|supported)/i.test(first.error ?? '') && !first.text) {
       autoRefused = true;
-      req.onEvent({ t: Date.now(), kind: 'info', text: 'Auto permission mode is not available here; continuing with file and shell access only.' });
+      notice('Auto permission mode is not available here; Claude continues with file and shell access only.');
       return this.once(req, env);
     }
     if (!first.ok && keyProblem && env.ANTHROPIC_API_KEY && this.config.env?.ANTHROPIC_API_KEY === undefined) {
       // Said once: seats that start together all meet the same refusal.
       if (!keyRefused) {
         const why = /credit balance/i.test(`${first.error ?? ''} ${first.text}`) ? 'has no credit left' : 'was not accepted';
-        req.onEvent({
-          t: Date.now(),
-          kind: 'info',
-          text: `The API key set on this machine (ANTHROPIC_API_KEY) ${why}, so Claude is using your claude.ai login instead. Nothing is wrong with the run.`,
-        });
+        notice(`The API key set on this machine (ANTHROPIC_API_KEY) ${why}, so Claude is using your claude.ai login instead. Nothing is wrong with the run.`);
       }
       keyRefused = true;
       const withoutKey = { ...env };

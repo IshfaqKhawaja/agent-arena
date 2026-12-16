@@ -265,9 +265,10 @@ model remembered: every step is given everything it needs.
 ### Watching a run
 
 - One sentence at the top says what is happening now, with the steps done so far.
-- **Agents** has one row per agent: what it is doing, the last thing it thought or did, and what it
-  has produced. Click a row to see everything it thought, did and said. **Side by side** puts every
-  agent in its own column; **Timeline** shows everything from every agent in the order it happened.
+- **Agents** opens **Side by side**: every agent in its own column, with everything it thinks, does
+  and says as it happens. **List** has one row per agent (what it is doing, the last thing it
+  thought or did, what it has produced; click a row for the rest). **Timeline** shows everything
+  from every agent in the order it happened. The view you pick is kept.
 - **The agents talked it over** is what they said to each other after reviewing, as one
   conversation; a discussion you started is shown the same way, with what came of it under it.
 - **⚙ Settings**, at the top right, holds the rest and keeps it off the page until you want it: how
@@ -293,6 +294,13 @@ change what the agents do, ask what they found, close their conversation, or sto
 **To one agent:** it answers you itself. An agent with nothing to do answers at once; one in the
 middle of a step takes the message into that step first (in the same session, redoing what the
 message changes) and answers when the step ends. The box says which it will be.
+
+**An agent that has already finished its result** is not past changing it. While the others are
+still on theirs, what reaches it can still change its result: it says in its answer whether the
+result has to change, and if so it takes it up again at once and the result is recorded anew. A
+result that already does what you asked is left alone, and so is one you only asked a question
+about. If the rework fails, the earlier result stands. Once every agent has finished and the results
+go to testing and review, a message no longer changes them; the later steps and the judge carry it.
 
 **To everyone:** every agent takes it in as above, and the judge answers you. Without a judge each
 agent answers.
@@ -465,10 +473,13 @@ and reply in `turns/`.
   its sandboxes removes exactly those entries again. When the agents share the project folder, the
   folder Codex records is the project itself, and that entry stays.
 - **An exported `ANTHROPIC_API_KEY` overrides the claude.ai login.** If the key is refused, the
-  Claude adapter retries with the login and says so in the agent's lane.
+  Claude adapter retries with the login. The run's notes (under **⚙ Settings**) say so once; nothing
+  about it appears in an agent's lane.
 - **A message sent mid-run costs turns.** The answer is one turn. An agent that was in the middle of
-  a step when an instruction reached it also redoes that step with it. A question costs only the
-  answer.
+  a step when an instruction reached it also redoes that step with it, and one that had finished
+  takes its result up again if it has to change. A question costs only the answer.
+- **The first step stays open for an answer.** When the last agent finishes while the judge or an
+  agent is still answering you, testing waits for that answer, because it may change a result.
 - **The judge answers at once only while it has nothing else to do,** which is most of a run: the
   agents work, are tested and review each other without it. While it is itself in a step (reading
   the task, deciding, judging) the answer comes when that step ends.

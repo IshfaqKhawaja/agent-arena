@@ -38,11 +38,12 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'steer' | 'answer' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'steer' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
   if (prompt.includes('the user has written to you while the run is going')) return 'steer';
   if (prompt.includes('while the run is going. Answer it now.')) return 'answer';
+  if (prompt.includes('# After you finished')) return 'rework';
   if (prompt.startsWith('The user sent this while you were working')) return 'note';
   if (prompt.startsWith('A change to this project is finished')) return 'writeup';
   if (prompt.includes('The user has sent a follow-up')) return 'route';
@@ -1879,9 +1880,11 @@ test('a message to an agent is answered by it: at once when it has nothing to do
           fix(req.cwd, 'add');
           return ok('b first');
         }
+        assert.notEqual(phase, 'rework', 'a question does not rework a finished result');
         if (phase === 'answer') {
           answered.push('b');
-          return ok(/everyone/.test(req.prompt) ? 'b: here.' : 'b: add, one line.');
+          assert.match(req.prompt, /Your result for the task is finished, and this reached you after it\./);
+          return ok((/everyone/.test(req.prompt) ? 'b: here.' : 'b: add, one line.') + '\n\n```json\n{"rework": false}\n```');
         }
         return ok(json({ best: 'a', approve: true }));
       },
@@ -1993,4 +1996,178 @@ test('in a shared folder, a job an agent leaves running ends with its turn', asy
   await sleep(300);
   assert.equal(left(), '', 'nothing of the turn is still running');
   await removeSandboxes(root);
+});
+
+test('an instruction that reaches an agent after its result is finished reworks that result, while the others are still on theirs', async () => {
+  const order: string[] = [];
+  let arena!: Arena;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig({ ...base, agents: [...base.agents, { id: 'c', type: 'custom', command: 'x' }] }),
+    agentFactory: factory({
+      // Still working the whole time.
+      a: async (phase, req) => {
+        if (phase === 'propose') {
+          await gate;
+          fix(req.cwd, 'add');
+          return ok('a first');
+        }
+        if (phase === 'note') {
+          fix(req.cwd, 'mul');
+          return ok('a redone');
+        }
+        if (phase === 'answer') return ok('a: mul is in.');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      // Finished early with add only: it says its result has to change, and gets a turn to change it.
+      b: async (phase, req) => {
+        if (phase === 'propose') {
+          fix(req.cwd, 'add');
+          return ok('b first');
+        }
+        if (phase === 'answer') {
+          assert.equal(req.readOnly, true);
+          assert.match(req.prompt, /Your result for the task is finished, and this reached you after it\. Do not change it now\./);
+          assert.match(req.prompt, /\{"rework": <true or false>\}/);
+          order.push('b answers');
+          return ok('Mul is still wrong in my result. I will fix it.\n\n```json\n{"rework": true}\n```');
+        }
+        if (phase === 'rework') {
+          assert.equal(req.readOnly, false);
+          assert.equal(req.resume, 'b-session');
+          assert.match(req.prompt, /# The task[\s\S]*Fix add\.[\s\S]*# After you finished[\s\S]*Put by the judge, on the user's behalf: Also fix mul in calc\.js\./);
+          assert.ok(fs.readFileSync(path.join(req.cwd, 'calc.js'), 'utf8').includes('a + b;\nexports.sub'), 'its earlier work is still there');
+          fix(req.cwd, 'mul');
+          order.push('b reworks');
+          return ok('b reworked');
+        }
+        return ok(json({ best: 'a', approve: true }));
+      },
+      // Finished early with add and mul already: its result stands, and nothing is redone.
+      c: async (phase, req) => {
+        if (phase === 'propose') {
+          fix(req.cwd, 'add', 'mul');
+          return ok('c first');
+        }
+        if (phase === 'answer') {
+          order.push('c answers');
+          return ok('Mul is already fixed in my result.\n\n```json\n{"rework": false}\n```');
+        }
+        assert.notEqual(phase, 'rework', 'a result that already does what is asked is left alone');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      judge: (phase) => {
+        if (phase === 'steer') return ok('Telling all three.\n\n```json\n' + JSON.stringify({ tell: [{ to: 'all', kind: 'do', message: 'Also fix mul in calc.js.' }], stop: false }) + '\n```');
+        return ok(json({ winner: 'merged-r1', reasons: 'ok' }));
+      },
+    }),
+  });
+  const running = arena.run();
+  const ready = (id: string): boolean => arena.state.candidates.some((x) => x.id === id && x.status === 'ready');
+  await until(() => ready('b') && ready('c'));
+  assert.ok(arena.say('mul too pls', 'judge'));
+  // B's result is reworked and recorded again while A is still on its own.
+  await until(() => arena.state.candidates.find((x) => x.id === 'b')!.summary === 'b reworked');
+  assert.equal(arena.state.agents.find((x) => x.id === 'a')!.activity, 'solving');
+  assert.equal(arena.state.phases.find((p) => p.name === 'propose')!.status, 'running');
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(order.filter((x) => x.startsWith('b')), ['b answers', 'b reworks']);
+  assert.ok(order.includes('c answers'));
+  assert.deepEqual(state.candidates.filter((x) => x.kind === 'proposal').map((x) => [x.id, x.summary, x.test?.passed]), [['a', 'a redone', 2], ['b', 'b reworked', 2], ['c', 'c first', 2]]);
+  const told = state.notes[1];
+  assert.deepEqual([told.to, told.via, [...told.seenBy].sort(), told.waiting], ['all', 'judge', ['a', 'b', 'c', 'judge'], undefined]);
+  assert.deepEqual(told.replies!.filter((r) => r.by === 'b').map((r) => [r.text, r.auto === true]), [['Mul is still wrong in my result. I will fix it.', false], ['reworked its result for this.', true]]);
+  assert.deepEqual(told.replies!.filter((r) => r.by === 'c').map((r) => r.text), ['Mul is already fixed in my result.']);
+  await removeSandboxes(state.sandboxRoot);
+
+  // Said to everyone, with a judge to answer it: a finished agent takes it in without being asked. A rework that fails leaves the result as it was.
+  let second!: Arena;
+  let open!: () => void;
+  const hold = new Promise<void>((r) => (open = r));
+  second = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig(base),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase === 'propose') {
+          await hold;
+          fix(req.cwd, 'add');
+          return ok('a first');
+        }
+        if (phase === 'note') return ok('a first');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: async (phase, req, call) => {
+        if (phase === 'propose') {
+          fix(req.cwd, 'add');
+          return ok('b first');
+        }
+        if (phase === 'rework') {
+          assert.match(req.prompt, /# After you finished[\s\S]*- (Also sub|And break it)\./);
+          if (call === 1) {
+            fix(req.cwd, 'sub');
+            return ok('b with sub');
+          }
+          fs.writeFileSync(path.join(req.cwd, 'calc.js'), 'broken');
+          return { ok: false, text: '', error: 'the tool crashed' };
+        }
+        assert.notEqual(phase, 'answer', 'the judge answers what is said to everyone');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      judge: (phase) => (phase === 'steer' ? ok('Noted.\n\n```json\n{"tell": [], "stop": false}\n```') : ok(json({ winner: 'merged-r1', reasons: 'ok' }))),
+    }),
+  });
+  const going = second.run();
+  await until(() => second.state.candidates.some((x) => x.id === 'b' && x.status === 'ready'));
+  const first = second.say('Also sub.')!;
+  await until(() => second.state.candidates.find((x) => x.id === 'b')!.summary === 'b with sub');
+  const bad = second.say('And break it.')!;
+  await until(() => bad.replies?.some((r) => r.by === 'b') === true);
+  open();
+  const ended = await going;
+  assert.equal(ended.status, 'done', ended.error);
+  assert.deepEqual(first.replies!.map((r) => [r.by, r.text, r.auto === true]).sort(), [['b', 'reworked its result for this.', true], ['judge', 'Noted.', false]]);
+  assert.deepEqual(bad.replies!.filter((r) => r.by === 'b').map((r) => [r.failed, r.text]), [[true, 'could not rework its result (the tool crashed); its earlier result stands.']]);
+  const b = ended.candidates.find((x) => x.id === 'b')!;
+  assert.deepEqual([b.status, b.summary, b.test?.passed, ended.agents.find((x) => x.id === 'b')!.status], ['ready', 'b with sub', 2, 'done'], 'the result recorded before the failed rework stands, and its files are put back');
+  await removeSandboxes(ended.sandboxRoot);
+});
+
+test('an API key that cannot pay is set aside for the login, said once in the run\'s notes and in no agent\'s lane', async () => {
+  const tool = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-cli-')), 'tool');
+  fs.writeFileSync(tool, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  const lines = process.env.ANTHROPIC_API_KEY
+    ? [{ type: 'result', subtype: 'success', is_error: true, result: 'Credit balance is too low', session_id: 's' }]
+    : [{ type: 'system', subtype: 'init', session_id: 's' }, { type: 'assistant', session_id: 's', message: { content: [{ type: 'text', text: 'Twenty-seven.' }] } },
+       { type: 'result', subtype: 'success', is_error: false, result: 'Twenty-seven.', session_id: 's', total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } }];
+  process.stdout.write(lines.map((l) => JSON.stringify(l)).join('\\n') + '\\n');
+});
+`);
+  fs.chmodSync(tool, 0o755);
+  const had = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = 'sk-test-with-no-credit';
+  try {
+    const lanes: string[] = [];
+    const arena = new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'How many sheep?',
+      config: resolveConfig({ mode: 'discuss', agents: [{ id: 'one', type: 'claude', command: tool }, { id: 'two', type: 'claude', command: tool }], judge: { id: 'judge', type: 'claude', command: tool }, limits: { retries: 0 }, discussion: 0, sandbox: { mode: 'copy' } }),
+    });
+    arena.on('event', (e: ArenaEvent) => {
+      if (e.type === 'stream' && /ANTHROPIC_API_KEY/.test(e.item.text)) lanes.push(e.agentId);
+    });
+    const state = await arena.run();
+    assert.deepEqual(state.candidates.filter((c) => c.kind === 'proposal').map((c) => [c.status, c.summary]), [['ready', 'Twenty-seven.'], ['ready', 'Twenty-seven.']], 'every agent got its turn on the login');
+    assert.deepEqual(lanes, [], 'no agent\'s lane carries a line about the machine');
+    assert.deepEqual(state.log.filter((l) => /ANTHROPIC_API_KEY/.test(l.text)).map((l) => [l.level, l.text]), [
+      ['info', 'The API key set on this machine (ANTHROPIC_API_KEY) has no credit left, so Claude is using your claude.ai login instead. Nothing is wrong with the run.'],
+    ]);
+    await removeSandboxes(state.sandboxRoot);
+  } finally {
+    if (had === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = had;
+  }
 });
