@@ -429,7 +429,8 @@ button.gear.on { border-color: var(--vscode-focusBorder, #0078d4); }
 .promptbar button.gear { margin-left: auto; }
 
 /* The conversation and the message box stay at the bottom of the window; the conversation scrolls in its own box. */
-.dock { position: sticky; bottom: 8px; z-index: 5; display: flex; flex-direction: column; gap: 6px; }
+/* The dock is solid down to the window's edge: the columns must not show through its gaps. */
+.dock { position: sticky; bottom: 0; z-index: 5; display: flex; flex-direction: column; gap: 6px; padding: 6px 0 8px; background: var(--vscode-editor-background, #1e1e1e); }
 .dock .saybox { position: static; }
 .chatbox { padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 -8px 20px -12px rgba(0, 0, 0, 0.5); border-radius: 16px; }
 .chatbox.folded { padding-bottom: 8px; }
