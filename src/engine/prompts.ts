@@ -775,7 +775,7 @@ ${peerNote(names)} Check each point against the task and the project.
 }
 
 /** A follow-up to an earlier run: the judge decides how much work it needs, and may answer it itself. */
-export function routePrompt(ctx: PromptContext, agents: string[], canAsk: boolean): string {
+export function routePrompt(ctx: PromptContext, agents: string[], canAsk: boolean, direct = false): string {
   return `You are the judge of a team of ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => `${who(ctx, a)}, id \`${a}\``).join('; ')}). The user has sent a follow-up to work the team did earlier. You decide how it is handled: the user should get what they asked for with no more work than it needs.
 
 ${taskBlock(ctx)}
@@ -788,7 +788,7 @@ ${taskBlock(ctx)}
   - \`one\`: it asks for a change that one agent can make well: a fix, a tweak, a missing piece, the same thing in another format. Name the agent best placed, usually the author of the result being continued.
   - \`all\`: it is a new piece of work where several independent attempts are worth their cost.
 ${agents.length > 1 ? '  - `talk`: the user wants the agents to discuss, debate, argue or compare views among themselves, and nothing has to be changed yet. They talk to each other, one at a time, and you sum it up at the end. If the user singled out who should open, name that agent.\n' : ''}- When the user asks for something that needs a file created or changed, do not choose \`answer\` and tell them how to do it themselves: choose \`one\` or \`all\`.
-${canAsk ? '- For `one` or `all` you may put questions to the user first, under the same rule as always: only what changes what gets built and only the user can decide. At most 4, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives.\n' : ''}
+${direct ? '- The user sent this follow-up to you, the judge, by name. Answer it yourself (`answer`) whenever no file has to change, even where an agent could also answer it.\n' : ''}${canAsk ? '- For `one` or `all` you may put questions to the user first, under the same rule as always: only what changes what gets built and only the user can decide. At most 4, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives.\n' : ''}
 For \`answer\`, write your whole answer to the user as your message, in plain words, as you would say it to them. Then, in every case, end your message with a JSON block:
 
 \`\`\`json

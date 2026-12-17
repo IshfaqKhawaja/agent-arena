@@ -2,7 +2,7 @@
   "name": "agent-arena",
   "displayName": "Agent Arena",
   "description": "Several coding agents (Claude Code, Codex, or any CLI agent, in any mix of models) work on one prompt in private copies of the project, are scored case by case, review each other, and converge on one common solution. A judge asks you what the agents need to know and names the winner.",
-  "version": "0.14.4",
+  "version": "0.14.5",
   "publisher": "IshfaqKhawaja",
   "license": "MIT",
   "repository": {
@@ -56,6 +56,11 @@
         "command": "agentArena.newRun",
         "title": "Agent Arena: New Run",
         "icon": "$(add)"
+      },
+      {
+        "command": "agentArena.newTab",
+        "title": "Agent Arena: New Tab (run another task side by side)",
+        "icon": "$(empty-window)"
       },
       {
         "command": "agentArena.stop",
@@ -115,6 +120,11 @@
           "command": "agentArena.newRun",
           "when": "view == agentArena.runs",
           "group": "navigation@1"
+        },
+        {
+          "command": "agentArena.newTab",
+          "when": "view == agentArena.runs",
+          "group": "navigation@2"
         },
         {
           "command": "agentArena.initConfig",

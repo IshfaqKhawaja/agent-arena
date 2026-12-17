@@ -1134,6 +1134,60 @@ test('a follow-up the judge gives to one agent is done by that one, with the att
   await removeSandboxes(all.state.sandboxRoot);
 });
 
+test('a follow-up the user sends to one agent, to everyone or to the judge goes there without the judge deciding', async () => {
+  const run = async (to: string) => {
+    const seen: { id: string; phase: Phase; readOnly: boolean }[] = [];
+    const prompts: string[] = [];
+    const solve = (phase: Phase, req: TurnRequest) => {
+      if (phase === 'propose') {
+        fix(req.cwd, 'add', 'sub', 'mul');
+        return ok('## Approach\nfixed');
+      }
+      return ok(json({ best: 'a', approve: true }));
+    };
+    const arena = new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Now fix mul too.', parent: 'earlier-run', context: EARLIER, to,
+      config: resolveConfig({ ...base, maxRounds: 0 }),
+      agentFactory: factory({
+        a: solve, b: solve,
+        judge: (phase, req) => {
+          prompts.push(req.prompt);
+          if (phase === 'route') return ok('It is in math.js.\n\n```json\n{"handle": "answer", "why": "a question"}\n```');
+          return ok(json({ winner: 'b', confidence: 0.8, reasons: 'fine', risks: [], followups: [] }));
+        },
+      }, seen),
+    });
+    return { state: await arena.run(), seen, prompts };
+  };
+
+  const one = await run('b');
+  assert.equal(one.state.status, 'done', one.state.error);
+  assert.deepEqual(one.state.route, { handle: 'one', agent: 'b', why: '', by: 'user' });
+  assert.deepEqual(one.seen.map((s) => `${s.id}:${s.phase}`), ['b:propose', 'judge:judge'], 'the judge is not asked who takes it');
+  assert.deepEqual(fs.readdirSync(one.state.sandboxRoot).sort(), ['b', 'judge'], 'the agent left out got no copy');
+  assert.deepEqual(one.state.agents.filter((a) => a.skipped).map((a) => a.id), ['a']);
+  await removeSandboxes(one.state.sandboxRoot);
+
+  const all = await run('all');
+  assert.equal(all.state.status, 'done', all.state.error);
+  assert.deepEqual(all.state.route, { handle: 'all', why: '', by: 'user' });
+  assert.ok(!all.seen.some((s) => s.phase === 'route'));
+  assert.deepEqual(all.seen.filter((s) => s.phase === 'propose').map((s) => s.id).sort(), ['a', 'b']);
+  await removeSandboxes(all.state.sandboxRoot);
+
+  const judge = await run('judge');
+  assert.equal(judge.state.status, 'done', judge.state.error);
+  assert.deepEqual(judge.seen.map((s) => `${s.id}:${s.phase}`), ['judge:route']);
+  assert.match(judge.prompts[0], /The user sent this follow-up to you, the judge, by name/);
+  assert.equal(judge.state.reply?.text, 'It is in math.js.');
+  await removeSandboxes(judge.state.sandboxRoot);
+
+  const unknown = await run('someone-gone');
+  assert.equal(unknown.seen[0].phase, 'route', 'an id not in the run leaves it to the judge');
+  assert.doesNotMatch(unknown.prompts[0], /by name/);
+  await removeSandboxes(unknown.state.sandboxRoot);
+});
+
 test('picking by hand: nobody names a winner; a result can be applied and taken out again', async () => {
   const ws = makeRepo();
   const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];

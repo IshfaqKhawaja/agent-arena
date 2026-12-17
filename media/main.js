@@ -30,6 +30,7 @@
   let laneView = saved.view3 || 'all';
   let sayText = '';
   let sayTo = null; // who the next message goes to; null: the judge while the agents work, else everyone
+  let followTo = null; // who a follow-up is for, once the run has ended: 'auto' (the judge decides), an agent's id or 'all'
   let chatOpen = true; // the conversation above the message box: shown, or folded to its title
   let chatJump = false; // go to the newest message at the next render, wherever the page was scrolled to
   let settingsOpen = false; // the Settings button: the options before a run, the details of a run
@@ -341,6 +342,7 @@
           attachMenu('attach', 'Attach'),
           team,
           el('span', { class: 'spacer' }),
+          host.busy ? newTabButton() : null,
           settingsButton('How the agents work, what they may use, and what happens with the result'),
           el('button', { class: 'primary send', text: host.busy ? 'A run is in progress' : 'Start', title: 'Enter to start, Shift+Enter for a new line', disabled: host.busy || noTools, onclick: start }))),
 
@@ -449,8 +451,13 @@
   }
 
   /** The one place for settings and details: nothing of it is on the page until this is pressed. */
+  /** Another Arena tab, for a task that runs beside this one. */
+  function newTabButton() {
+    return el('button', { class: 'secondary', text: '＋ New tab', title: 'Open another Agent Arena tab, to run another task side by side', onclick: () => vscode.postMessage({ type: 'newTab' }) });
+  }
+
   function settingsButton(title) {
-    return el('button', { class: 'secondary gear' + (settingsOpen ? ' on' : ''), title, 'aria-expanded': String(settingsOpen), onclick: () => { settingsOpen = !settingsOpen; render(); } }, '⚙ Settings');
+    return el('button', { class: 'secondary gear' + (settingsOpen ? ' on' : ''), title, 'aria-expanded': String(settingsOpen), onclick: () => { settingsOpen = !settingsOpen; render(); if (settingsOpen && host.state) window.scrollTo(0, 0); } }, '⚙ Settings');
   }
 
   function settingsHead(text) {
@@ -876,6 +883,16 @@
     const judgeSeat = state.agents.find((a) => a.role === 'judge');
     if (sayTo !== null && sayTo !== 'all' && !agentOf(sayTo)) sayTo = null;
     const to = sayTo !== null ? sayTo : judgeSeat && !talking ? judgeSeat.id : 'all';
+    // Once the run has ended, a follow-up starts new work: you may say who takes it.
+    const contestants = state.agents.filter((a) => a.role === 'contestant');
+    const followOptions = !live && !asTalk ? [
+      judgeSeat ? ['auto', 'The judge decides'] : null,
+      judgeSeat ? [judgeSeat.id, judgeSeat.label] : null,
+      contestants.length > 1 ? ['all', 'Everyone'] : null,
+      ...contestants.map((a) => [a.id, a.label]),
+    ].filter(Boolean) : [];
+    if (followTo !== null && !followOptions.some(([v]) => v === followTo)) followTo = null;
+    const follow = followTo !== null ? followTo : followOptions.length ? followOptions[0][0] : 'auto';
     const send = () => {
       const text = sayText.trim();
       const files = sayAttachments;
@@ -890,7 +907,7 @@
         render();
       } else {
         // It goes out from here, to the same team, and stays in this conversation.
-        vscode.postMessage({ type: 'continue', id: state.id, text: text || 'See what I attached.', attachments: files, talk: asTalk });
+        vscode.postMessage({ type: 'continue', id: state.id, text: text || 'See what I attached.', attachments: files, talk: asTalk, to: asTalk || follow === 'auto' ? undefined : follow });
         sayTalk = null;
         render();
       }
@@ -930,7 +947,7 @@
       : el('div', { class: 'row muted small' },
         el('span', { text: asTalk
           ? `The agents talk about it with each other, one at a time${hasJudge ? ', and the judge sums it up' : ''}. No code is changed.`
-          : hasJudge ? 'Stays in this conversation. The judge reads it first: it answers a question itself, or puts the agents to work.' : 'Stays in this conversation. The same agents work on it.' }),
+          : followHint(state, follow, hasJudge) }),
         el('span', { class: 'spacer' }),
         asTalk ? null : el('button', { class: 'link', text: 'Change agents first', title: 'Pick the agents and settings for this follow-up on the start screen', onclick: elsewhere }));
     return el('section', { class: 'card saybox', ondragover: (e) => { e.preventDefault(); }, ondrop: dropped },
@@ -939,7 +956,9 @@
         attachMenu('sayattach', ''),
         live && state.agents.length > 1 ? el('select', { 'aria-label': 'Send to', onchange: (e) => { sayTo = e.target.value; render(); } },
           el('option', { value: 'all', text: 'Everyone', selected: to === 'all' }),
-          state.agents.map((a) => el('option', { value: a.id, text: a.label, selected: to === a.id }))) : null,
+          state.agents.map((a) => el('option', { value: a.id, text: a.label, selected: to === a.id })))
+          : followOptions.length > 1 ? el('select', { 'aria-label': 'Send the follow-up to', title: 'Who takes this follow-up', onchange: (e) => { followTo = e.target.value; render(); } },
+            followOptions.map(([v, t]) => el('option', { value: v, text: t, selected: follow === v }))) : null,
         el('textarea', {
           class: 'grow', rows: 1, value: sayText, 'aria-label': live ? 'Message to the agents' : 'Follow-up',
           placeholder: live ? (talking ? 'Say something in their conversation…' : 'Message the agents…') : asTalk ? (state.kind === 'talk' ? 'Say something to them…' : 'What should they discuss?') : 'Ask a follow-up…',
@@ -952,6 +971,15 @@
           onclick: () => { sayTalk = !asTalk; render(); } }) : null,
         el('button', { class: 'primary send', text: 'Send', onclick: send })),
       hint);
+  }
+
+  /** What happens to a follow-up sent to `follow`, in one line under the box. */
+  function followHint(state, follow, hasJudge) {
+    const a = agentOf(follow);
+    if (follow === 'auto' || !follow) return hasJudge ? 'Stays in this conversation. The judge reads it first: it answers a question itself, or puts the agents to work.' : 'Stays in this conversation. The same agents work on it.';
+    if (a && a.role === 'judge') return 'The judge answers it itself. If files have to change, it puts the agents to work.';
+    if (follow === 'all') return hasJudge ? 'Every agent works on it, and the judge picks the result.' : 'Every agent works on it.';
+    return a ? `Only ${a.label} works on it${hasJudge ? ', and the judge checks the result' : ''}.` : '';
   }
 
   /** An earlier exchange of the conversation: what you asked and what came of it. Click the outcome to open that run. */
@@ -1190,10 +1218,11 @@
     ].filter(Boolean);
     return [
       el('div', { class: 'row topbar' },
-        el('button', { class: 'secondary', text: '← New task', onclick: () => vscode.postMessage({ type: 'newRun' }) }),
+        el('button', { class: 'secondary', text: '← New task', title: live ? 'Start another task in a new tab: this run keeps going here' : 'Back to the start screen', onclick: () => vscode.postMessage({ type: 'newRun' }) }),
         el('span', { class: 'spacer' }),
         el('span', { class: 'tag big ' + pill[0] }, live && !state.pending ? el('span', { class: 'spinner' }) : null, pill[1]),
         el('span', { class: 'muted small', id: 'elapsed', text: duration(end - state.startedAt) }),
+        newTabButton(),
         settingsButton('How this run was set up, and its details: scores, results, reviews, models, notes'),
         live ? el('button', { class: 'danger', text: 'Stop', onclick: () => vscode.postMessage({ type: 'stop' }) }) : null),
       settingsOpen ? el('section', { class: 'card settings rundetails' }, settingsHead('Settings and details of this run'), setupOf(state), details) : null,
@@ -1207,7 +1236,7 @@
       watchCard(state),
       talkCard(state),
       outcomeCard(state),
-      state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
+      state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: state.route.by === 'user' ? `You gave this to ${labelOf(state.route.agent)} alone.` : `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
       agentsSection(state),
       // The conversation is shown in full, under the agents and right above where you write.
       chat(state),
@@ -1273,6 +1302,7 @@
         menu = null;
         sayText = '';
         sayTo = null;
+        followTo = null;
         settingsOpen = false;
         chatOpen = true;
         sayAttachments = [];

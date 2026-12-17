@@ -515,7 +515,7 @@ export interface RunState {
   verdict?: Verdict;
   writeup?: Writeup;
   /** A follow-up: how the judge decided to handle it. */
-  route?: { handle: 'answer' | 'one' | 'all' | 'talk'; agent?: string; why: string };
+  route?: { handle: 'answer' | 'one' | 'all' | 'talk'; agent?: string; why: string; by?: 'user' };
   /** A follow-up the judge answered itself. The run ends with it: no candidates, no verdict. */
   reply?: { by: string; text: string };
   /** The branch of the project the winning result was put on, by itself, when the run ended. */

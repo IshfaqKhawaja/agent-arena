@@ -328,7 +328,8 @@ details.advanced[open] > summary { margin-bottom: 10px; }
 .hist .dot { margin: 0 2px; }
 .foot { justify-content: center; margin-top: 8px; }
 
-.topbar { gap: 10px; }
+/* The run's top bar stays at the top of the window, as the message box stays at the bottom. */
+.topbar { gap: 10px; position: sticky; top: 0; z-index: 6; padding: 8px 0; background: var(--vscode-editor-background, #1e1e1e); }
 .bubble.you { align-self: stretch; max-width: 100%; padding: 10px 14px; border-radius: 14px 14px 4px 14px; background: var(--vscode-button-secondaryBackground, var(--soft)); color: var(--vscode-button-secondaryForeground, inherit); }
 .bubble .label { display: block; font-size: 0.75em; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.7; margin-bottom: 2px; }
 .now { display: flex; flex-direction: column; gap: 8px; padding: 4px 2px; }

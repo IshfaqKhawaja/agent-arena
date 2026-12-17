@@ -39,6 +39,8 @@ interface StartMessage {
   followUp?: string;
   /** The agents discuss the prompt among themselves instead of working on it. */
   talk?: boolean;
+  /** For a follow-up: who it is for, an agent's id, the judge's id or `all`. Unset: the judge decides. */
+  to?: string;
   /** Files, folders and text attached to the task. */
   attachments?: Attachment[];
 }
@@ -141,10 +143,11 @@ type FromView =
   | StartMessage
   | { type: 'stop' }
   | { type: 'newRun' }
+  | { type: 'newTab' }
   | { type: 'openConfig' }
   | { type: 'rescan' }
   | { type: 'openRun' | 'deleteRun' | 'followUp'; id: string }
-  | { type: 'continue'; id: string; text: string; attachments?: Attachment[]; talk?: boolean }
+  | { type: 'continue'; id: string; text: string; attachments?: Attachment[]; talk?: boolean; to?: string }
   | { type: 'wrapUp' }
   | { type: 'answer'; answers: Record<string, string> | null }
   | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
@@ -189,24 +192,22 @@ class RunsTree implements vscode.TreeDataProvider<RunState> {
   }
 }
 
-class Controller {
-  private panel: vscode.WebviewPanel | undefined;
-  private arena: Arena | undefined;
-  /** The run on screen: the live one, or one loaded from disk. */
-  private shown: RunState | undefined;
-  private pendingStreams: { agentId: string; item: StreamItem }[] = [];
-  private pendingState: RunState | undefined;
-  private flushTimer: NodeJS.Timeout | undefined;
-  readonly tree = new RunsTree(() => this.listRuns());
+/**
+ * What every Arena tab shares: the runs list, the status bar, the agent tools found on this machine,
+ * the editor last in use. Each tab is a Controller with its own run, so tasks run side by side.
+ */
+class Hub {
+  readonly tabs: Controller[] = [];
+  readonly tree: RunsTree;
   private readonly status: vscode.StatusBarItem;
   private detection: Promise<Detection> | undefined;
-  /** The run the next prompt follows up on. */
-  private followUp: RunState | undefined;
-  private notifiedQuestion = 0;
-  /** The text editor last in use: once the panel has the focus, VS Code reports no active editor. */
-  private lastEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
+  /** The tab last in front. */
+  private last: Controller | undefined;
+  /** The text editor last in use: once a panel has the focus, VS Code reports no active editor. */
+  lastEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
 
   constructor(private readonly context: vscode.ExtensionContext) {
+    this.tree = new RunsTree(() => (this.tabs[0] ?? new Controller(context, this)).listRuns());
     context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((e) => {
       if (e && e.document.uri.scheme === 'file') this.lastEditor = e;
     }));
@@ -215,6 +216,127 @@ class Controller {
     this.setStatus();
     this.status.show();
     context.subscriptions.push(this.status);
+  }
+
+  /** Agent tools on this machine: on PATH, or carried by an installed VS Code extension. Found once, then kept. */
+  detected(fresh = false): Promise<Detection> {
+    if (fresh || !this.detection) {
+      const installed = vscode.extensions.all.map((e) => ({ id: e.id.toLowerCase(), dir: e.extensionPath }));
+      this.detection = detect(installed).catch(() => ({ providers: [], unsupported: [] }));
+    }
+    return this.detection;
+  }
+
+  /** The runs going in this window. */
+  running(): Arena[] {
+    return this.tabs.map((t) => t.live()).filter((a): a is Arena => a !== undefined);
+  }
+
+  setStatus(): void {
+    const running = this.running();
+    const waiting = running.filter((a) => a.state.pending !== undefined);
+    const n = running.length;
+    this.status.text = waiting.length ? '$(question) Arena: needs your answer' : n ? `$(sync~spin) Arena: ${n > 1 ? n + ' running' : 'running'}` : '$(organization) Arena';
+    this.status.tooltip = waiting.length ? 'Agent Arena: the judge has a question for you' : n ? `Agent Arena: ${n > 1 ? n + ' runs are' : 'a run is'} in progress` : 'Open Agent Arena';
+    this.status.backgroundColor = waiting.length ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+  }
+
+  focused(tab: Controller): void {
+    this.last = tab;
+  }
+
+  /** The tab a command acts on: the one last in front, else the newest, else a new one. */
+  current(): Controller {
+    return (this.last && this.tabs.includes(this.last) ? this.last : this.tabs.at(-1)) ?? this.newTab(false);
+  }
+
+  /** Another Arena tab, beside the ones open, with the start screen. */
+  newTab(show = true): Controller {
+    const tab = new Controller(this.context, this);
+    this.tabs.push(tab);
+    if (show) tab.newRun();
+    return tab;
+  }
+
+  /** A tab closed with no run going in it is forgotten; one whose run goes on comes back when asked. */
+  closed(tab: Controller): void {
+    if (!tab.live()) this.forget(tab);
+  }
+
+  forget(tab: Controller): void {
+    const i = this.tabs.indexOf(tab);
+    if (i >= 0 && !tab.hasPanel()) this.tabs.splice(i, 1);
+    if (this.last === tab) this.last = undefined;
+  }
+
+  /** Open Agent Arena (the status bar does this): a run waiting on your answer first, then one whose tab was closed while it went on. */
+  open(): void {
+    const waiting = this.tabs.find((t) => t.live()?.state.pending !== undefined);
+    const hidden = this.tabs.find((t) => t.live() && !t.hasPanel());
+    (waiting ?? hidden ?? this.current()).open();
+  }
+
+  /** New task: in the tab in front, or in a new tab when that one has a run going. */
+  newRun(): void {
+    const tab = this.current();
+    if (tab.live()) this.newTab();
+    else tab.newRun();
+  }
+
+  /**
+   * Show a run: in the tab that has it, else in the tab asking (or the one in front) when no run is
+   * going there, else in a new tab, so a run that is going stays on screen.
+   */
+  openRun(id: string, from?: Controller): void {
+    const has = this.tabs.find((t) => t.showing(id));
+    if (has) return has.openRun(id);
+    const here = from ?? this.current();
+    (here.live() ? this.newTab(false) : here).openRun(id);
+  }
+
+  stop(): void {
+    this.current().stop();
+  }
+
+  stopAll(): void {
+    for (const t of this.tabs) t.stop();
+  }
+
+  configSaved(doc: vscode.TextDocument): void {
+    for (const t of this.tabs) t.onConfigSaved(doc);
+  }
+}
+
+class Controller {
+  private panel: vscode.WebviewPanel | undefined;
+  private arena: Arena | undefined;
+  /** The run on screen: the live one, or one loaded from disk. */
+  private shown: RunState | undefined;
+  private pendingStreams: { agentId: string; item: StreamItem }[] = [];
+  private pendingState: RunState | undefined;
+  private flushTimer: NodeJS.Timeout | undefined;
+  /** The run the next prompt follows up on. */
+  private followUp: RunState | undefined;
+  private notifiedQuestion = 0;
+
+  constructor(private readonly context: vscode.ExtensionContext, private readonly hub: Hub) {}
+
+  private get tree(): RunsTree {
+    return this.hub.tree;
+  }
+
+  /** This tab's run, while it is going. */
+  live(): Arena | undefined {
+    return this.arena?.state.status === 'running' ? this.arena : undefined;
+  }
+
+  hasPanel(): boolean {
+    return this.panel !== undefined;
+  }
+
+  /** Whether this tab has that run: on screen, or going. */
+  showing(id: string): boolean {
+    return this.shown?.id === id || this.live()?.state.id === id;
   }
 
   // ------------------------------------------------------------------ storage
@@ -229,7 +351,7 @@ class Controller {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   }
 
-  private listRuns(): RunState[] {
+  listRuns(): RunState[] {
     const root = this.runsRoot();
     const runs: RunState[] = [];
     for (const name of fs.readdirSync(root)) {
@@ -239,8 +361,9 @@ class Controller {
     return runs.sort((a, b) => b.startedAt - a.startedAt);
   }
 
-  /** A stored run. One still marked running that this window does not own was cut off by a reload or a crash. */
+  /** A stored run. One still marked running that no tab of this window owns was cut off by a reload or a crash. */
   private load(runDir: string): RunState | undefined {
+    for (const t of this.hub.tabs) if (t.arena && t.arena.state.runDir === runDir) return t.arena.state;
     if (this.arena && this.arena.state.runDir === runDir) return this.arena.state;
     const state = readState(runDir);
     if (!state) return undefined;
@@ -268,21 +391,18 @@ class Controller {
   // --------------------------------------------------------------------- view
 
   private setStatus(): void {
-    const state = this.arena?.state;
-    const running = state?.status === 'running';
-    const waiting = running && state?.pending !== undefined;
-    this.status.text = waiting ? '$(question) Arena: needs your answer' : running ? '$(sync~spin) Arena: running' : '$(organization) Arena';
-    this.status.tooltip = waiting ? 'Agent Arena: the judge has a question for you' : running ? 'Agent Arena: a run is in progress' : 'Open Agent Arena';
-    this.status.backgroundColor = waiting ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    this.hub.setStatus();
   }
 
-  /** Agent tools on this machine: on PATH, or carried by an installed VS Code extension. Found once, then kept. */
   private detected(fresh = false): Promise<Detection> {
-    if (fresh || !this.detection) {
-      const installed = vscode.extensions.all.map((e) => ({ id: e.id.toLowerCase(), dir: e.extensionPath }));
-      this.detection = detect(installed).catch(() => ({ providers: [], unsupported: [] }));
-    }
-    return this.detection;
+    return this.hub.detected(fresh);
+  }
+
+  /** The tab's title: what its run is about, so tabs side by side can be told apart. */
+  private retitle(): void {
+    if (!this.panel) return;
+    const words = this.shown?.prompt.replace(/\s+/g, ' ').trim() ?? '';
+    this.panel.title = words ? `Arena: ${words.length > 28 ? words.slice(0, 27).trimEnd() + '…' : words}` : 'Agent Arena';
   }
 
   /** Detected tools, plus every agent written out in .arena.json as a provider of its own. */
@@ -333,9 +453,15 @@ class Controller {
     this.panel.webview.onDidReceiveMessage((m: FromView) => {
       this.receive(m).catch((e: Error) => this.notice('error', e.message));
     });
+    this.panel.onDidChangeViewState((e) => {
+      if (e.webviewPanel.active) this.hub.focused(this);
+    });
     this.panel.onDidDispose(() => {
       this.panel = undefined;
+      this.hub.closed(this);
     });
+    this.hub.focused(this);
+    this.retitle();
   }
 
   private post(message: unknown): void {
@@ -352,6 +478,7 @@ class Controller {
   }
 
   private async sendInitAsync(): Promise<void> {
+    this.retitle();
     const { config, error } = this.config();
     const transcripts: Record<string, StreamItem[]> = {};
     if (this.shown) for (const a of this.shown.agents) transcripts[a.id] = readTranscript(this.shown.runDir, a.id);
@@ -439,15 +566,24 @@ class Controller {
         this.stop();
         return;
       case 'newRun':
+        // A run going here stays on screen: the new task gets a tab of its own.
+        if (this.live()) {
+          this.hub.newTab();
+          return;
+        }
         this.shown = undefined;
         this.followUp = undefined;
         this.sendInit();
+        return;
+      case 'newTab':
+        this.hub.newTab();
         return;
       case 'openConfig':
         await this.initConfig();
         return;
       case 'openRun':
-        this.openRun(m.id);
+        if (this.live() && this.live()!.state.id !== m.id) this.hub.openRun(m.id, this);
+        else this.openRun(m.id);
         return;
       case 'deleteRun': {
         const run = this.listRuns().find((r) => r.id === m.id);
@@ -456,7 +592,7 @@ class Controller {
         return;
       }
       case 'continue':
-        await this.continueRun(m.id, m.text, m.attachments, m.talk === true);
+        await this.continueRun(m.id, m.text, m.attachments, m.talk === true, m.to);
         return;
       case 'wrapUp':
         if (!(this.arena && this.shown === this.arena.state && this.arena.wrapUp())) this.notice('error', 'The agents are not talking right now, so there is nothing to wrap up.');
@@ -554,7 +690,8 @@ class Controller {
       for (const u of picked ?? []) items.push(named(u.fsPath));
     } else {
       const open = (e: vscode.TextEditor | undefined): e is vscode.TextEditor => !!e && !e.document.isClosed && e.document.uri.scheme === 'file';
-      const editor = open(this.lastEditor) ? this.lastEditor : vscode.window.visibleTextEditors.find(open);
+      const last = this.hub.lastEditor;
+      const editor = open(last) ? last : vscode.window.visibleTextEditors.find(open);
       if (!editor) {
         this.notice('error', 'No file is open in the editor.');
         return;
@@ -597,7 +734,7 @@ class Controller {
    * A follow-up sent from under a finished run: it starts at once, with the team and settings that
    * run had, and stays in the same conversation.
    */
-  private async continueRun(id: string, text: string, attachments?: Attachment[], talk = false): Promise<void> {
+  private async continueRun(id: string, text: string, attachments?: Attachment[], talk = false, to?: string): Promise<void> {
     const parent = this.load(path.join(this.runsRoot(), id));
     if (!parent) {
       this.notice('error', 'That run is no longer on disk, so it cannot be continued.');
@@ -621,7 +758,7 @@ class Controller {
         mode: parent.mode, rounds: this.config().config?.maxRounds ?? 2, test: parent.testCommand, ask: judge ? 'always' : 'never', access: 'full',
       };
     }
-    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments, talk });
+    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments, talk, to });
   }
 
   private async start(m: StartMessage): Promise<void> {
@@ -710,7 +847,7 @@ class Controller {
       }
       arena = new Arena({
         workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true,
-        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, carry,
+        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry,
         // A follow-up keeps what the run before it was given, so "the image" still means something.
         attachments: [...(parent ? carried(parent) : []), ...attachmentsOf(m.attachments)]
           .filter((a, i, all) => all.findIndex((x) => x.path === a.path && x.text === a.text && x.from === a.from) === i),
@@ -722,7 +859,7 @@ class Controller {
     }
     // How this run was started, so a follow-up can go to the same team with the same settings.
     try {
-      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined, talk: undefined }));
+      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined, talk: undefined, to: undefined }));
     } catch {
       // the follow-up then rebuilds the team from the run's record
     }
@@ -738,6 +875,8 @@ class Controller {
     void arena.run().then((state) => {
       this.flush();
       this.setStatus();
+      // Its tab was closed while it went on: nothing is left to show it in.
+      if (!this.panel) this.hub.forget(this);
       this.tree.refresh();
       if (this.shown === state) this.sendInit();
       const v = state.verdict;
@@ -747,7 +886,7 @@ class Controller {
         void vscode.window.showInformationMessage(text, ...actions, 'Show').then((pick) => {
           if (pick === 'Apply to my project' && changes) void this.apply(state, changes, false);
           else if (pick === 'Undo' && changes) void this.undo(state, changes);
-          else if (pick) this.openRun(state.id);
+          else if (pick) this.hub.openRun(state.id, this);
         });
       };
       if (state.status === 'done' && state.reply) return tell('Agent Arena: the judge answered your follow-up.');
@@ -935,17 +1074,22 @@ class Controller {
   }
 
   async deleteRun(run: RunState): Promise<void> {
-    if (this.arena?.state.id === run.id && run.status === 'running') {
+    if (this.hub.running().some((a) => a.state.id === run.id)) {
       void vscode.window.showWarningMessage('Agent Arena: stop the run before deleting it.');
       return;
     }
     await removeSandboxes(run.sandboxRoot);
     await fs.promises.rm(run.runDir, { recursive: true, force: true });
-    if (this.shown?.id === run.id) {
-      this.shown = undefined;
-      this.sendInit();
-    }
+    for (const t of this.hub.tabs) t.dropped(run.id);
+    this.dropped(run.id);
     this.tree.refresh();
+  }
+
+  /** A run was deleted: a tab showing it goes back to the start screen. */
+  dropped(id: string): void {
+    if (this.shown?.id !== id) return;
+    this.shown = undefined;
+    if (this.panel) this.sendInit();
   }
 
   async cleanSandboxes(): Promise<void> {
@@ -971,20 +1115,21 @@ class Controller {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const c = new Controller(context);
+  const hub = new Hub(context);
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(FILE_SCHEME, new SnapshotFiles()),
-    vscode.window.registerTreeDataProvider('agentArena.runs', c.tree),
-    vscode.commands.registerCommand('agentArena.open', () => c.open()),
-    vscode.commands.registerCommand('agentArena.newRun', () => c.newRun()),
-    vscode.commands.registerCommand('agentArena.stop', () => c.stop()),
-    vscode.commands.registerCommand('agentArena.initConfig', () => c.initConfig()),
-    vscode.commands.registerCommand('agentArena.cleanSandboxes', () => c.cleanSandboxes()),
-    vscode.commands.registerCommand('agentArena.refreshRuns', () => c.tree.refresh()),
-    vscode.commands.registerCommand('agentArena.openRun', (id: string) => c.openRun(id)),
-    vscode.commands.registerCommand('agentArena.deleteRun', (run: RunState) => c.deleteRun(run)),
-    vscode.workspace.onDidSaveTextDocument((doc) => c.onConfigSaved(doc)),
-    { dispose: () => c.stop() },
+    vscode.window.registerTreeDataProvider('agentArena.runs', hub.tree),
+    vscode.commands.registerCommand('agentArena.open', () => hub.open()),
+    vscode.commands.registerCommand('agentArena.newRun', () => hub.newRun()),
+    vscode.commands.registerCommand('agentArena.newTab', () => hub.newTab()),
+    vscode.commands.registerCommand('agentArena.stop', () => hub.stop()),
+    vscode.commands.registerCommand('agentArena.initConfig', () => hub.current().initConfig()),
+    vscode.commands.registerCommand('agentArena.cleanSandboxes', () => hub.current().cleanSandboxes()),
+    vscode.commands.registerCommand('agentArena.refreshRuns', () => hub.tree.refresh()),
+    vscode.commands.registerCommand('agentArena.openRun', (id: string) => hub.openRun(id)),
+    vscode.commands.registerCommand('agentArena.deleteRun', (run: RunState) => hub.current().deleteRun(run)),
+    vscode.workspace.onDidSaveTextDocument((doc) => hub.configSaved(doc)),
+    { dispose: () => hub.stopAll() },
   );
 }
 

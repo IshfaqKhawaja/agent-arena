@@ -393,6 +393,11 @@ With a judge, the judge reads the follow-up first, alone, and decides how much w
 | A new piece of work | Everyone works on it, as in a first run. |
 | Something to discuss ("argue about…", "what do you each think of…") | The agents talk it over with each other and the judge sums it up. Nothing is built. |
 
+That is what **The judge decides**, the first choice of the picker beside the box, does. You can
+also send the follow-up to someone by name: **the judge** answers it itself unless files have to
+change; **Everyone** has every agent work on it; **one agent** has that agent alone work on it,
+with no copy made for the others. Then nobody is asked who takes it.
+
 A first task is read the same way. "Have a discussion about how to make this run in the browser"
 starts a discussion at once: the agents talk in turns, checking the project as they go, and the
 judge sums it up. Without that, each agent would first build a result of its own and only then
@@ -407,6 +412,17 @@ the open file, the selected text, a pasted picture, files dropped with Shift hel
 in every copy before any agent is told about the message, and the message names them. A follow-up
 keeps everything the earlier run was given, on its task and on its messages, and takes what you add
 now; the start screen says how many came from before.
+
+### Tasks side by side
+
+Each Agent Arena tab has a run of its own. **＋ New tab** in a run's top bar (or **Agent Arena: New
+Tab** in the Command Palette, or the window icon on the Runs list) opens another tab with the start
+screen, and a task started there runs beside the first: its own agents, conversation and **Stop**.
+**← New task** under a run that is going opens the new task in a tab of its own, so the run stays on
+screen. Each tab is titled with its task; the status bar counts the runs going and says when one
+of them needs your answer, and a click on it opens that tab. A tab closed while its run goes on
+comes back with its run when you open Agent Arena again. Runs side by side cost what they would
+one after the other, at the same time.
 
 Every run is kept: the prompt, your answers and messages, each agent's whole transcript, every
 candidate, review, vote and the verdict. **Recent** on the start screen and the Runs list in the

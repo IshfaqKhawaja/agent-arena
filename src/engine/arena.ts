@@ -50,6 +50,12 @@ export interface ArenaOptions {
    */
   talk?: boolean;
   /**
+   * Who a follow-up is for, when the user named someone: an agent's id (it alone works on it), the
+   * judge's id (the judge answers it itself unless files must change), or `all` (every agent works
+   * on it). Unset, or an id not in the run: the judge decides, as it always has.
+   */
+  to?: string;
+  /**
    * Copies and sessions left by earlier runs of this conversation, by agent id and by session key.
    * A discussion carries on in them, so each agent still has what it built and what it said.
    */
@@ -146,6 +152,8 @@ export class Arena extends EventEmitter {
   private readonly config: ArenaConfig;
   /** Who works on the task. A follow-up the judge gives to one agent leaves only that one. */
   private contestants: AgentConfig[];
+  /** Who the user sent a follow-up to: see `ArenaOptions.to`. */
+  private readonly to: string | undefined;
   /** The attachments are in the copies made so far, and named in the task. */
   private attached = false;
   private readonly agents = new Map<string, Agent>();
@@ -216,6 +224,7 @@ export class Arena extends EventEmitter {
     this.interactive = opts.interactive === true;
     this.attachments = opts.attachments ?? [];
     this.talking = opts.talk === true;
+    this.to = opts.to;
     this.carry = { copies: opts.carry?.copies ?? {}, sessions: opts.carry?.sessions ?? {} };
     for (const [key, session] of Object.entries(this.carry.sessions)) this.sessions.set(key, session);
     if (!this.contestants.length) throw new Error('No agent is enabled for this run');
@@ -1164,10 +1173,21 @@ export class Arena extends EventEmitter {
 
   /** The run's own steps, start to end. */
   private async work(): Promise<void> {
-    if (this.state.parent !== undefined && this.judge && !this.talking) {
+    const followUp = this.state.parent !== undefined && !this.talking;
+    const pick = followUp ? this.contestants.find((a) => a.id === this.to) : undefined;
+    if (followUp && (pick || this.to === 'all')) {
+      // The user named who works on it: nobody is asked to decide, and nobody else gets a copy.
+      if (pick) {
+        for (const a of this.contestants) if (a.id !== pick.id) this.agentState(a.id).skipped = true;
+        this.contestants = [pick];
+      }
+      this.state.route = pick ? { handle: 'one', agent: pick.id, why: '', by: 'user' } : { handle: 'all', why: '', by: 'user' };
+      this.changed();
+      await this.setup([...this.contestants.map((a) => a.id), ...(this.judge ? [this.judge.id] : [])], 0, true);
+    } else if (followUp && this.judge) {
       // A follow-up goes to the judge first, alone: it may be answered without anyone else.
       await this.setup([this.judge.id], 0, false);
-      await this.route();
+      await this.route(this.to === this.judge.id);
       if (this.state.reply) {
         return;
       }
@@ -1313,13 +1333,14 @@ export class Arena extends EventEmitter {
    * itself (the run ends with that answer), give a small change to one agent, or call everyone.
    * It also asks the user what must be asked, as at the start of any run.
    */
-  private async route(): Promise<void> {
+  /** `direct`: the user sent the follow-up to the judge itself. */
+  private async route(direct = false): Promise<void> {
     const judge = this.judge!;
     const dir = this.sandboxes.get(judge.id);
     if (!dir) return;
     await this.phase('ask', 0, async (p) => {
       const canAsk = this.interactive && this.config.ask !== 'never';
-      const result = await this.turn(judge.id, 'ask', 'reading your follow-up', routePrompt(this.ctx, this.contestants.map((a) => a.id), canAsk), dir, true);
+      const result = await this.turn(judge.id, 'ask', 'reading your follow-up', routePrompt(this.ctx, this.contestants.map((a) => a.id), canAsk, direct), dir, true);
       await discardChanges(dir);
       if (!result.ok) {
         p.note = `the judge could not be asked: ${result.error ?? ''}`;
