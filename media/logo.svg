@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Agent Arena</title>
+  <rect x="2" y="2" width="252" height="252" rx="56" fill="#172040" stroke="#34447a" stroke-width="4"/>
+  <g fill="none" stroke="#8591b5" stroke-width="11" stroke-linecap="round">
+    <path d="M80 82H176"/>
+    <path d="M80 82L128 174"/>
+    <path d="M176 82L128 174"/>
+  </g>
+  <circle cx="80" cy="82" r="28" fill="#3794ff"/>
+  <circle cx="176" cy="82" r="28" fill="#f0883e"/>
+  <circle cx="128" cy="174" r="30" fill="#ffffff"/>
+</svg>

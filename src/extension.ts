@@ -318,7 +318,8 @@ class Controller {
       retainContextWhenHidden: true,
       localResourceRoots: [media],
     });
-    this.panel.iconPath = vscode.Uri.joinPath(media, 'icon.svg');
+    // The tab shows the mark in its colours; the bottom node and the lines change with the theme.
+    this.panel.iconPath = { light: vscode.Uri.joinPath(media, 'icon-light.svg'), dark: vscode.Uri.joinPath(media, 'icon-dark.svg') };
     const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
     const src = (f: string): string => this.panel!.webview.asWebviewUri(vscode.Uri.joinPath(media, f)).toString();
     const csp = `default-src 'none'; style-src ${this.panel.webview.cspSource}; script-src 'nonce-${nonce}'; font-src ${this.panel.webview.cspSource};`;
