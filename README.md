@@ -614,7 +614,8 @@ git push --follow-tags
 
 The tag starts [the release workflow](.github/workflows/release.yml): it checks that the tag matches
 `package.json`, runs the tests, publishes the `.vsix` to the Marketplace and creates a GitHub release
-with it attached. It needs the repository secret `VSCE_PAT`, a Marketplace token.
+with it attached. It publishes with the Marketplace's Trusted Publishing, so no token is stored: the
+publisher's **Trusted Publishing** page has a policy for this repository and `release.yml`.
 
 ## Licence
 

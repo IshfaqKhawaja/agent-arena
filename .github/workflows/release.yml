@@ -2,7 +2,8 @@
 #   npm version patch -m "Agent Arena %s" && git push --follow-tags
 # It checks that the tag matches package.json, runs the tests, packages the .vsix, publishes it to
 # the VS Code Marketplace and creates a GitHub release with the .vsix attached.
-# Needs one repository secret: VSCE_PAT, a Marketplace token (Azure DevOps, scope Marketplace > Manage).
+# It publishes with Marketplace Trusted Publishing: no token is stored. The publisher has a policy on
+# its Trusted Publishing page for owner IshfaqKhawaja, repository agent-arena, workflow release.yml.
 name: Release
 
 on:
@@ -10,7 +11,8 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: write # the GitHub release
+  id-token: write # the Marketplace credential, exchanged for this run's GitHub identity
 
 concurrency:
   group: release
@@ -51,14 +53,7 @@ jobs:
         run: npx vsce package --no-dependencies --out "agent-arena-${GITHUB_REF_NAME#v}.vsix"
 
       - name: Publish to the VS Code Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: |
-          if [ -z "$VSCE_PAT" ]; then
-            echo "::error::The repository secret VSCE_PAT is not set"
-            exit 1
-          fi
-          npx vsce publish --no-dependencies --packagePath "agent-arena-${GITHUB_REF_NAME#v}.vsix"
+        run: npx vsce publish --oidc --packagePath "agent-arena-${GITHUB_REF_NAME#v}.vsix"
 
       - name: GitHub release
         env:
