@@ -1,0 +1,69 @@
+# Releases the extension when a version tag is pushed:
+#   npm version patch -m "Agent Arena %s" && git push --follow-tags
+# It checks that the tag matches package.json, runs the tests, packages the .vsix, publishes it to
+# the VS Code Marketplace and creates a GitHub release with the .vsix attached.
+# Needs one repository secret: VSCE_PAT, a Marketplace token (Azure DevOps, scope Marketplace > Manage).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # A failed test can leave the test runner waiting on a run that never ends.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: The tag matches package.json
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+
+      - run: npm ci
+
+      # The tests make git repositories and commit in them.
+      - name: Git identity for the tests
+        run: |
+          git config --global user.name "Agent Arena CI"
+          git config --global user.email "ci@users.noreply.github.com"
+
+      - run: npm test
+
+      - name: Package
+        run: npx vsce package --no-dependencies --out "agent-arena-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: Publish to the VS Code Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "::error::The repository secret VSCE_PAT is not set"
+            exit 1
+          fi
+          npx vsce publish --no-dependencies --packagePath "agent-arena-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log -1 --format=%B | sed '/^Co-Authored-By:/d' > notes.md
+          gh release create "$GITHUB_REF_NAME" "agent-arena-${GITHUB_REF_NAME#v}.vsix" \
+            --title "Agent Arena ${GITHUB_REF_NAME#v}" --notes-file notes.md

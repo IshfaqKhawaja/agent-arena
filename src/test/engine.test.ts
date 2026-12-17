@@ -412,6 +412,43 @@ test('the judge asks the user before the start and before the merge, and the ans
   await removeSandboxes(state.sandboxRoot);
 });
 
+test('a message to the judge while it waits on its questions is the answer to them', async () => {
+  const prompts: Record<string, string> = {};
+  const seen: { id: string; phase: Phase; readOnly: boolean }[] = [];
+  let arena!: Arena;
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix it.', interactive: true,
+    config: resolveConfig({ ...base, ask: 'start' }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        prompts['a:' + phase] = req.prompt;
+        if (phase === 'propose') fix(req.cwd, 'add');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: (phase, req) => {
+        if (phase === 'propose') fix(req.cwd, 'mul');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      judge: (phase) => ok(json(phase === 'intake' ? { questions: [{ question: 'Who reviews it?' }, { question: 'Which files may change?' }] } : { winner: 'a' })),
+    }, seen),
+  });
+  let said = false;
+  arena.on('event', (e: ArenaEvent) => {
+    if (e.type !== 'state' || !e.state.pending || said) return;
+    said = true;
+    setImmediate(() => arena.say('Only me for now. Change math.js only.'));
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(state.clarifications, [{ question: 'Who reviews it? / Which files may change?', answer: 'Only me for now. Change math.js only.', by: 'user' }]);
+  const note = state.notes[0];
+  assert.deepEqual([note.answered, note.waiting, state.notes.length], [true, undefined, 1], 'nobody owes a reply to an answer');
+  assert.ok(!seen.some((s) => s.id === 'judge' && s.phase !== 'intake' && /Only me for now/.test(prompts['judge:' + s.phase] ?? '')));
+  assert.match(prompts['a:propose'], /Who reviews it\? \/ Which files may change\?\n  The user: Only me for now/);
+  assert.equal((prompts['a:propose'].match(/Only me for now/g) || []).length, 1, 'given as the answer, not again as an instruction');
+  await removeSandboxes(state.sandboxRoot);
+});
+
 test('nobody is asked when nobody can answer, and a stop ends a wait', async () => {
   const seen: { id: string; phase: Phase; readOnly: boolean }[] = [];
   const scripts = {

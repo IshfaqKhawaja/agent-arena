@@ -110,17 +110,17 @@ function earlier(chain: RunState[]): string {
   return lines.join('\n').trimEnd();
 }
 
-/** One earlier exchange of a conversation, as the panel shows it above the run on screen. */
+/** One earlier exchange of a conversation, as the panel shows it above the run on screen: in full. */
 function exchange(run: RunState): { id: string; prompt: string; attached: string[]; kind: 'reply' | 'result' | 'talk' | 'none'; by: string; text: string; facts: string } {
   const label = (id: string): string => run.agents.find((a) => a.id === id)?.label ?? id;
-  const base = { id: run.id, prompt: clip(run.prompt.trim(), 1200), attached: [...(run.attachments ?? []), ...(run.notes ?? []).flatMap((n) => n.attached ?? [])].map((a) => a.name) };
-  if (run.reply) return { ...base, kind: 'reply', by: label(run.reply.by), text: clip(run.reply.text.trim(), 3000), facts: '' };
+  const base = { id: run.id, prompt: run.prompt.trim(), attached: [...(run.attachments ?? []), ...(run.notes ?? []).flatMap((n) => n.attached ?? [])].map((a) => a.name) };
+  if (run.reply) return { ...base, kind: 'reply', by: label(run.reply.by), text: run.reply.text.trim(), facts: '' };
   if (run.kind === 'talk') {
     const said = (run.talk ?? []).filter((t) => t.from !== 'user');
     const who = [...new Set(said.map((t) => label(t.from)))];
     const facts = said.length ? `${said.length} message${said.length === 1 ? '' : 's'} between ${who.join(' and ')}` : '';
-    const text = run.outcome?.text || (said.length ? clip(said[said.length - 1].text.trim(), 600) : run.status === 'stopped' ? 'Stopped before anyone spoke.' : run.error || 'Nothing was said.');
-    return { ...base, kind: 'talk', by: 'Discussion', text: clip(text, 1500), facts };
+    const text = run.outcome?.text || (said.length ? said[said.length - 1].text.trim() : run.status === 'stopped' ? 'Stopped before anyone spoke.' : run.error || 'Nothing was said.');
+    return { ...base, kind: 'talk', by: 'Discussion', text, facts };
   }
   const v = run.verdict;
   const winner = v && run.candidates.find((c) => c.id === v.winner);
@@ -131,7 +131,7 @@ function exchange(run: RunState): { id: string; prompt: string; attached: string
     n ? (run.applied === winner.id ? 'applied to your project' : 'not applied') : '',
     run.branch ? `on branch ${run.branch.name}` : '',
   ].filter(Boolean).join(' · ');
-  return { ...base, kind: 'result', by: winner.kind === 'merged' ? 'Combined result' : label(winner.author), text: clip((n ? v.reasons : winner.summary || v.reasons).trim(), 1500), facts };
+  return { ...base, kind: 'result', by: winner.kind === 'merged' ? 'Combined result' : label(winner.author), text: (n ? v.reasons : winner.summary || v.reasons).trim(), facts };
 }
 
 const ROSTER_KEY = 'agentArena.roster';

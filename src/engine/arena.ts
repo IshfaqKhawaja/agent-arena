@@ -96,6 +96,8 @@ const STEP_WORDS: Record<PhaseName, string> = {
 const ACTS = new Set<StreamItem['kind']>(['text', 'thinking', 'tool', 'result']);
 /** A look at another agent is a short turn: it does not get the time a step of the run gets. */
 const LOOK_TIMEOUT_SEC = 300;
+/** The key under which a free-text message answers all of the judge's questions at once. */
+const ANSWER_TEXT = '\u0000message';
 
 /** Seats that draw on one account's allowance: the same tool run the same way. A custom agent stands for itself. */
 const accountOf = (a: AgentConfig): string => (a.type === 'custom' ? `custom:${a.id}` : `${a.type}:${a.command ?? ''}`);
@@ -312,6 +314,16 @@ export class Arena extends EventEmitter {
       note.id = this.state.notes.length + 1;
       this.state.notes.push(note);
       const shown = note.attached?.length ? `${body}\n(attached: ${note.attached.map((x) => x.name).join(', ')})` : body;
+      // The run is waiting on the judge's questions: what the user writes to the judge, or to
+      // everyone, is the answer. It is settled for the task, and nobody owes a reply to it.
+      if (this.resolveAnswer && this.state.pending && this.judge && (target === 'all' || target === this.judge.id)) {
+        note.answered = true;
+        note.seenBy.push(this.judge.id);
+        this.stream(this.judge.id, 'user', shown);
+        this.answer({ [ANSWER_TEXT]: note.attachedText ? `${body}\n${note.attachedText}` : body });
+        this.changed();
+        return;
+      }
       const speakers = this.speakers;
       if (speakers && (target === 'all' || speakers.includes(target))) {
         note.inTalk = true;
@@ -364,7 +376,7 @@ export class Arena extends EventEmitter {
   }
   /** What was said to this agent and bears on its work. A plain question does not: it is answered, and that is all. */
   private notesFor(agentId: string, onlyNew: boolean): UserNote[] {
-    return this.state.notes.filter((n) => (n.to === 'all' || n.to === agentId) && !n.ask && n.via !== agentId && !(onlyNew && n.seenBy.includes(agentId)));
+    return this.state.notes.filter((n) => (n.to === 'all' || n.to === agentId) && !n.ask && !n.answered && n.via !== agentId && !(onlyNew && n.seenBy.includes(agentId)));
   }
 
   private static noteLines(notes: UserNote[]): string {
@@ -1504,13 +1516,20 @@ export class Arena extends EventEmitter {
       this.agentState(this.judge.id).activity = '';
     }
     let given = 0;
+    const text = answers?.[ANSWER_TEXT]?.trim();
+    if (text) {
+      // One message for all the questions: it is settled as the answer to them together.
+      given = questions.length;
+      this.state.clarifications.push({ question: questions.map((q) => q.question).join(' / '), answer: text, by: 'user' });
+      answers = null;
+    }
     for (const q of questions) {
       const a = answers?.[q.id]?.trim();
       if (!a) continue;
       given++;
       this.state.clarifications.push({ question: q.question, answer: a, by: 'user' });
     }
-    this.stream(this.judge.id, 'info', given ? `You answered ${given} of ${questions.length}.` : 'You left it to the agents.');
+    this.stream(this.judge.id, 'info', text ? 'Your message answers the questions.' : given ? `You answered ${given} of ${questions.length}.` : 'You left it to the agents.');
     this.changed();
   }
 

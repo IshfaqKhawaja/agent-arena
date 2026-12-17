@@ -31,8 +31,7 @@
   let sayText = '';
   let sayTo = null; // who the next message goes to; null: the judge while the agents work, else everyone
   let chatOpen = true; // the conversation above the message box: shown, or folded to its title
-  let chatKeep = { bottom: true, top: 0 }; // where that conversation was scrolled to
-  let chatJump = false; // go to its newest message at the next render, wherever it was scrolled to
+  let chatJump = false; // go to the newest message at the next render, wherever the page was scrolled to
   let settingsOpen = false; // the Settings button: the options before a run, the details of a run
   let sayAttachments = []; // what is attached to the message being written under a run
   const latest = {}; // agent id -> the last thing it thought, did or said
@@ -510,7 +509,7 @@
     const send = (skip) => vscode.postMessage({ type: 'answer', answers: skip ? null : answers });
     return el('section', { class: 'card ask' },
       el('h3', { text: pending.questions.length === 1 ? 'The judge has a question for you' : `The judge has ${pending.questions.length} questions for you` }),
-      el('p', { class: 'muted', text: pending.stage === 'start' ? 'The agents start once you answer. Leave any question empty to let them decide.' : 'The agents could not settle this themselves. The common solution is written once you answer.' }),
+      el('p', { class: 'muted', text: (pending.stage === 'start' ? 'The agents start once you answer. Leave any question empty to let them decide.' : 'The agents could not settle this themselves. The common solution is written once you answer.') + ' Or write your answer in the message box below, in your own words.' }),
       pending.questions.map((q) => el('div', { class: 'question' },
         el('div', { class: 'q-text' }, prose(q.question)),
         q.why ? el('div', { class: 'muted small', text: q.why }) : null,
@@ -913,7 +912,10 @@
     const hasJudge = state.agents.some((a) => a.role === 'judge');
     const closing = talking && wrapAsked === state.id;
     const toAgent = agentOf(to);
-    const hintText = talking && !(toAgent && toAgent.role === 'judge')
+    const answering = state.pending && (to === 'all' || (toAgent && toAgent.role === 'judge'));
+    const hintText = answering
+      ? 'The run waits for your answer to the judge\'s questions: what you send now is taken as that answer.'
+      : talking && !(toAgent && toAgent.role === 'judge')
       ? 'It goes into their conversation: the next to speak reads it, and whoever you address answers next.'
       : toAgent && toAgent.role === 'judge'
         ? 'The judge answers right away; the agents keep working. It looks at what they are doing and puts to them what they need to hear.'
@@ -1141,9 +1143,9 @@
       el('span', { class: 'spacer' }),
       el('button', { class: 'link', 'aria-expanded': String(chatOpen), title: chatOpen ? 'Fold the conversation away to see more of the agents' : 'Show the conversation', text: chatOpen ? 'Hide' : 'Show', onclick: () => { chatOpen = !chatOpen; chatJump = true; render(); } }));
     if (!chatOpen) return el('section', { class: 'card chatbox folded' }, head);
-    return el('section', { class: 'card chatbox' }, head, el('div', { class: 'chat', id: 'chatscroll', tabindex: '0', 'aria-label': 'Your conversation with the team' }, ...mine.map((n) => {
+    return el('section', { class: 'card chatbox' }, head, el('div', { class: 'chat', role: 'log', 'aria-label': 'Your conversation with the team' }, ...mine.map((n) => {
       const passed = all.filter((x) => x.about === n.id);
-      const quiet = !(n.replies || []).length && !(n.waiting || []).length && !passed.length;
+      const quiet = !n.answered && !(n.replies || []).length && !(n.waiting || []).length && !passed.length;
       return [
         el('div', { class: 'bubble you' }, el('span', { class: 'label', text: 'You, to ' + name(n.to) }), el('div', { class: 'said', text: n.text }),
           (n.attached || []).length ? el('div', { class: 'row attached' }, n.attached.map((a) => el('span', { class: 'attchip', title: a.where || 'in the message', text: '📎 ' + a.name }))) : null),
@@ -1159,6 +1161,7 @@
         ].sort((a, b) => a.t - b.t).map((p) => p.show),
         n.did && n.did.wrapped ? el('div', { class: 'chatnote muted small', text: 'The judge is bringing the agents\' conversation to a close.' }) : null,
         n.did && n.did.stopped ? el('div', { class: 'chatnote muted small', text: 'The judge stopped the run, as you asked.' }) : null,
+        n.answered ? el('div', { class: 'chatnote muted small', text: 'Taken as your answer to the judge\'s questions.' }) : null,
         waits(n),
         quiet ? el('div', { class: 'chatnote muted small', text: n.seenBy.length ? 'Read by ' + n.seenBy.map(labelOf).join(', ') + '.' : live ? 'Not read by anyone yet.' : 'The run ended before anyone read it.' }) : null,
       ];
@@ -1198,7 +1201,6 @@
       el('div', { class: 'bubble you' }, el('span', { class: 'label', text: 'You' }), prose(state.prompt.trim()),
         (state.attachments || []).length ? el('div', { class: 'row attached' }, state.attachments.map((a) => el('span', { class: 'attchip', title: a.where || 'in the task', text: '📎 ' + a.name }))) : null),
       live ? el('div', { class: 'now' }, el('div', { class: 'nowline', text: nowLine(state) }), stepper(state)) : null,
-      questionCard(state),
       replyCard(state),
       pickCard(state),
       verdictCard(state),
@@ -1207,8 +1209,10 @@
       outcomeCard(state),
       state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
       agentsSection(state),
-      // Docked: the conversation scrolls in its own box, so the agents above stay in view while you write.
-      el('div', { class: 'dock' }, chat(state), sayBox(state)),
+      // The conversation is shown in full, under the agents and right above where you write.
+      chat(state),
+      // Docked: the judge's questions and the message box are in view wherever the page is scrolled.
+      el('div', { class: 'dock' }, questionCard(state), sayBox(state)),
     ];
   }
 
@@ -1221,16 +1225,16 @@
   }
 
   function render() {
-    const scroll = document.scrollingElement ? document.scrollingElement.scrollTop : 0;
+    const page = document.scrollingElement;
+    const scroll = page ? page.scrollTop : 0;
+    // At the bottom of the page, where the conversation ends: stay there as it grows.
+    const follow = chatJump || (page && page.scrollHeight - page.scrollTop - page.clientHeight < 60);
     const active = document.activeElement;
     const focusKey = active && active.getAttribute ? active.getAttribute('aria-label') : null;
     const caret = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
     for (const lane of lanes.values()) {
       if (lane.body.isConnected) lane.keep = { bottom: lane.body.scrollHeight - lane.body.scrollTop - lane.body.clientHeight < 80, top: lane.body.scrollTop };
     }
-    const chatWas = document.getElementById('chatscroll');
-    if (chatWas) chatKeep = { bottom: chatJump || chatWas.scrollHeight - chatWas.scrollTop - chatWas.clientHeight < 60, top: chatWas.scrollTop };
-    else if (chatJump) chatKeep.bottom = true;
     chatJump = false;
     const body = host.state ? runView(host.state) : [composer()];
     const chatting = host.state && chatOpen && (host.state.notes || []).some((n) => !n.via && !n.inTalk);
@@ -1240,9 +1244,7 @@
     for (const lane of lanes.values()) {
       if (lane.body.isConnected) lane.body.scrollTop = lane.keep.bottom ? lane.body.scrollHeight : lane.keep.top;
     }
-    const chatNow = document.getElementById('chatscroll');
-    if (chatNow) chatNow.scrollTop = chatKeep.bottom ? chatNow.scrollHeight : chatKeep.top;
-    if (document.scrollingElement) document.scrollingElement.scrollTop = scroll;
+    if (page) page.scrollTop = follow && host.state ? page.scrollHeight : scroll;
     // A re-render must not take the keyboard away from the field being typed in.
     if (focusKey) {
       const again = [...app.querySelectorAll('[aria-label]')].find((n) => n.getAttribute('aria-label') === focusKey && n.tagName === active.tagName && n.value === active.value);
@@ -1273,7 +1275,6 @@
         sayTo = null;
         settingsOpen = false;
         chatOpen = true;
-        chatKeep = { bottom: true, top: 0 };
         sayAttachments = [];
         sayTalk = null;
         talkOpen = null;

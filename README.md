@@ -248,8 +248,10 @@ off (**Settings → Save the result on a new branch**, `"branch": false`, `--no-
 2. Write what you want done, or ask a question. The agents that will work on it are the chips
    under the box: click one to change its model, **+ Agent** to add one, the **Judge** chip to
    change or drop the judge.
-3. Press **Start** (Enter; Shift+Enter for a new line). If the judge has questions, a card appears
-   and the status bar says the run needs your answer.
+3. Press **Start** (Enter; Shift+Enter for a new line). If the judge has questions, they appear
+   right above the message box, in view wherever you are on the page, and the status bar says the
+   run needs your answer. Pick or type the answers, or write one message in the box below: while
+   the judge waits on its questions, what you send it is taken as the answer to all of them.
 4. When the run ends, the result is at the top in plain words: read it, press **See the changes**,
    then **Apply to my project**. A question gets its answer there instead.
 
@@ -326,10 +328,10 @@ model remembered: every step is given everything it needs.
 
 The box at the bottom of a run is for talking to the team while it works. Nothing stops for it.
 
-What you say and what comes back is shown right above that box, as **You and the team**. It stays
-at the bottom of the window and scrolls on its own, and the agents' columns make room for it, so you
-can follow the timeline and read or write to the judge at the same time. **Hide** folds it to its
-title when you want all the room for the agents.
+What you say and what comes back is shown under the agents, right above that box, as **You and the
+team**. Every message is shown in full and scrolls with the page; the page follows the newest one
+while you are at the bottom. Only the box you write in stays fixed at the bottom of the window.
+**Hide** folds the conversation to its title.
 
 **To the judge** (where the box points when there is a judge): the judge answers right away, beside
 the agents' work. Before it answers it is shown what every agent is doing: its current step, the
@@ -602,6 +604,17 @@ npm run package   # builds agent-arena-<version>.vsix
 ```
 
 `src/engine/` has no dependency on VS Code. `src/extension.ts` is the panel host, `media/` the panel.
+
+### Releasing
+
+```
+npm version patch -m "Agent Arena %s: what changed"   # or minor; bumps package.json, commits, tags
+git push --follow-tags
+```
+
+The tag starts [the release workflow](.github/workflows/release.yml): it checks that the tag matches
+`package.json`, runs the tests, publishes the `.vsix` to the Marketplace and creates a GitHub release
+with it attached. It needs the repository secret `VSCE_PAT`, a Marketplace token.
 
 ## Licence
 

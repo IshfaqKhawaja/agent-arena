@@ -236,6 +236,8 @@ export interface UserNote {
   about?: number;
   /** A question only: the agent answers it, and its work goes on as it was. */
   ask?: boolean;
+  /** Sent while the run waited on the judge's questions: it was taken as the answer to them. */
+  answered?: boolean;
   /** Agents that still owe the user an answer to this message. */
   waiting?: string[];
   /** Agents that were handed it inside the step they are on, and have not answered yet. */
