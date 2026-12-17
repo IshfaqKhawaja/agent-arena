@@ -17,6 +17,8 @@
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
   let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
+  /** A task sent to the extension and not yet started there: its text stays in the box until it is. */
+  let sending = null;
   let showAllCases = false;
   let menu = null; // which popover is open: 'add', 'judge', 'seat:<n>'
   const expanded = new Set(); // agents whose activity is shown in the list
@@ -290,13 +292,19 @@
     const lead = draft.lead || named || 'auto';
 
     function start() {
+      if (sending) return;
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
       vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
-      draft.prompt = '';
-      draft.attachments = [];
-      persist();
+      // The box keeps the task until the run has started: a refusal or a host that does not answer loses nothing.
+      sending = { at: Date.now() };
+      render();
+      setTimeout(() => {
+        if (!sending || Date.now() - sending.at < 7000) return;
+        sending = null;
+        flash('error', 'Agent Arena did not answer. Close this tab and open Agent Arena again: your text is kept.');
+      }, 7500);
     }
 
     const promptBox = el('textarea', {
@@ -344,7 +352,7 @@
           el('span', { class: 'spacer' }),
           host.busy ? newTabButton() : null,
           settingsButton('How the agents work, what they may use, and what happens with the result'),
-          el('button', { class: 'primary send', text: host.busy ? 'A run is in progress' : 'Start', title: 'Enter to start, Shift+Enter for a new line', disabled: host.busy || noTools, onclick: start }))),
+          el('button', { class: 'primary send', text: sending ? 'Starting…' : host.busy ? 'A run is in progress' : 'Start', title: 'Enter to start, Shift+Enter for a new line', disabled: !!sending || host.busy || noTools, onclick: start }))),
 
       noTools ? el('p', { class: 'error', text: 'No agent tool was found on this machine. Install Claude Code or Codex, then press "Look again".' }) : null,
       untested.length ? el('p', { class: 'muted small', text: `${untested.join(', ')}: set up from the tool's documentation and not yet tested with the real tool.` }) : null,
@@ -1290,6 +1298,13 @@
   window.addEventListener('message', (e) => {
     const m = e.data;
     if (m.type === 'init') {
+      if (sending && m.state) {
+        // The run started: the task is in it now.
+        sending = null;
+        draft.prompt = '';
+        draft.attachments = [];
+        persist();
+      }
       const sameRun = host.state && m.state && host.state.id === m.state.id;
       host = m;
       if (!sameRun) {
@@ -1332,6 +1347,8 @@
       persist();
       render();
     } else if (m.type === 'notice') {
+      // A refusal: the task stays in the box to be sent again.
+      if (m.level === 'error') sending = null;
       flash(m.level, m.text);
     }
   });

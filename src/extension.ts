@@ -250,6 +250,13 @@ class Hub {
     return (this.last && this.tabs.includes(this.last) ? this.last : this.tabs.at(-1)) ?? this.newTab(false);
   }
 
+  /** A tab VS Code kept from before a reload or a restart of the extensions: it gets a controller again. */
+  restore(panel: vscode.WebviewPanel): void {
+    const tab = new Controller(this.context, this);
+    this.tabs.push(tab);
+    tab.adopt(panel);
+  }
+
   /** Another Arena tab, beside the ones open, with the start screen. */
   newTab(show = true): Controller {
     const tab = new Controller(this.context, this);
@@ -433,11 +440,22 @@ class Controller {
       return;
     }
     const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
-    this.panel = vscode.window.createWebviewPanel('agentArena', 'Agent Arena', vscode.ViewColumn.Active, {
+    this.adopt(vscode.window.createWebviewPanel('agentArena', 'Agent Arena', vscode.ViewColumn.Active, {
       enableScripts: true,
       retainContextWhenHidden: true,
       localResourceRoots: [media],
-    });
+    }));
+  }
+
+  /**
+   * Put the page in a panel and listen to it: a panel made here, or one VS Code kept from before
+   * the window was reloaded or the extensions restarted (an update does that), which would
+   * otherwise stay on screen with nobody listening to it.
+   */
+  adopt(panel: vscode.WebviewPanel): void {
+    const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
+    this.panel = panel;
+    this.panel.webview.options = { enableScripts: true, localResourceRoots: [media] };
     // The tab shows the mark in its colours; the bottom node and the lines change with the theme.
     this.panel.iconPath = { light: vscode.Uri.joinPath(media, 'icon-light.svg'), dark: vscode.Uri.joinPath(media, 'icon-dark.svg') };
     const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
@@ -1119,6 +1137,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(FILE_SCHEME, new SnapshotFiles()),
     vscode.window.registerTreeDataProvider('agentArena.runs', hub.tree),
+    vscode.window.registerWebviewPanelSerializer('agentArena', { deserializeWebviewPanel: async (panel) => hub.restore(panel) }),
     vscode.commands.registerCommand('agentArena.open', () => hub.open()),
     vscode.commands.registerCommand('agentArena.newRun', () => hub.newRun()),
     vscode.commands.registerCommand('agentArena.newTab', () => hub.newTab()),
