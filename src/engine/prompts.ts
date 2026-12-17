@@ -495,6 +495,8 @@ export interface AgentPicture {
   result?: string;
   files: { rel: string; at: string }[];
   moreFiles: number;
+  /** For an agent in the middle of a step: whether a message reaches it inside the step, or only after it. */
+  reads?: 'inside' | 'after';
 }
 
 export interface SteerInputs {
@@ -509,6 +511,10 @@ export interface SteerInputs {
   message: string;
   /** The same message also went to every agent as it was written. */
   toAll: boolean;
+  /** The judge asked to see what the agents answer, and it is in: what it said and put to them, and what came back. */
+  back?: { said: string[]; put: { to: string; ask: boolean; text: string; replies: { by: string; text: string }[] }[] };
+  /** The run is ending: nothing more can be put to the agents. */
+  last?: boolean;
 }
 
 /**
@@ -518,6 +524,8 @@ export interface SteerInputs {
 export function steerPrompt(ctx: PromptContext, i: SteerInputs): string {
   const agent = (a: AgentPicture): string => {
     const lines = [`## ${who(ctx, a.id)} (id \`${a.id}\`): ${a.status}${a.activity ? `, ${a.activity}` : ''}`];
+    if (a.reads === 'inside') lines.push('', 'A message reaches it inside the step it is on: it reads it as soon as the command it is running ends, answers, and goes on working.');
+    else if (a.reads === 'after') lines.push('', 'A message reaches it only when the step it is on ends, however long that takes. It answers then.');
     if (a.recent.length) lines.push('', 'The last things it did, oldest first:', ...a.recent.map((r) => `- ${r}`));
     else lines.push('', 'Nothing from it yet.');
     if (a.files.length) {
@@ -531,6 +539,54 @@ export function steerPrompt(ctx: PromptContext, i: SteerInputs): string {
     ? `\n# What the user said earlier in this run\n\n${i.earlier.map((e) => `- The user, to ${e.to === 'all' ? 'everyone' : who(ctx, e.to)}: ${clip(e.text, 1500).replace(/\n/g, '\n  ')}${e.replies.map((r) => `\n  - ${who(ctx, r.by)} answered: ${clip(r.text, 1500).replace(/\n/g, '\n    ')}`).join('')}`).join('\n')}\n`
     : '';
   const thread = i.thread.length ? `\n# ${i.talking ? 'The conversation the agents are having' : 'What the agents said to each other'}\n\n${threadBlock(ctx, i.thread.slice(-30), 0)}\n` : '';
+  const kinds = `- \`kind\`: \`"do"\` when the agent's work has to change (it takes this into the step it is on; one that has finished its own result takes it up again, as long as the others are still on theirs), \`"ask"\` when you only want an answer from it (its work goes on untouched). Each agent you write to answers the user itself, right under your reply. When it reads what you write is said with each agent above: tell the user when an answer will take a while because an agent is in the middle of a long step.`;
+  const exchange = 'The agents cannot write to each other, so an exchange between them runs through you, a round at a time: ask each for its view; then give each one what the other said and ask for its reply; and so on, until they agree or it is clear where they differ.';
+  const ends = `- \`stop\`: true only when the user asks for the whole run to be stopped.${i.talking ? ' `wrap`: true to bring the agents\' conversation to a close now.' : ''}`;
+  const shape = i.last
+    ? 'Reply with your answer to the user as plain text only: no JSON.'
+    : `Reply with your answer to the user as plain text, and end with a JSON block:
+
+\`\`\`json
+{"tell": [{"to": "<agent id, or all>", "kind": "<do or ask>", "message": "<what you put to that agent>"}], "followUp": false, ${i.talking ? '"wrap": false, ' : ''}"stop": false}
+\`\`\`
+
+Use \`"tell": []\` when no agent has to hear anything.`;
+  if (i.back) {
+    const put = i.back.put.map((p) => `- You ${p.ask ? 'asked' : 'told'} ${p.to === 'all' ? 'every agent' : who(ctx, p.to)}: ${clip(p.text, 2000).replace(/\n/g, '\n  ')}${p.replies.length ? p.replies.map((r) => `\n  - ${who(ctx, r.by)} answered: ${clip(r.text, 4000).replace(/\n/g, '\n    ')}`).join('') : '\n  - No answer came.'}`).join('\n');
+    return `You are the judge of this run. Earlier in it the user wrote to you. You answered, put things to the agents, and asked to see what they say. Their answers are in. The agents do not stop for this: they keep working.
+
+${taskBlock(ctx)}
+# Where the run is
+
+${i.step}
+
+${i.agents.map(agent).join('\n\n')}
+${thread}${earlier}
+# What the user wrote to you
+
+${i.message.trim()}
+
+# What you have told the user about it so far
+
+${i.back.said.map((s) => clip(s, 3000)).join('\n\n---\n\n') || '(nothing yet)'}
+
+# What you put to the agents for it, and what came back
+
+${put || '(nothing)'}
+
+# What to do
+
+- Read what the agents answered, and open their files where it matters. Do not change any file.
+- Tell the user what came of it: briefly, plainly, in the user's own terms. Do not repeat what you already told them.
+${i.last
+    ? '- The run is ending, so nothing more can be put to the agents. Say where things stand.'
+    : `- If the exchange should go on (the agents should answer each other's points, an answer leaves something open, they have not agreed yet), put the next thing to them yourself, and say exactly what you want back. ${exchange} Set \`followUp\` to true again and you are shown the answers as soon as they are in.
+- When it is settled, say plainly what was settled and leave \`followUp\` false. Where an agent's work has to change because of it, tell it so with kind \`"do"\`.
+${kinds}
+${ends}`}
+
+${shape}`;
+  }
   return `You are the judge of this run, and the user has written to you while the run is going. The agents do not stop for this: they keep working while you answer. You are how the user sees what is happening and steers it.
 
 ${taskBlock(ctx)}
@@ -549,16 +605,26 @@ ${i.message.trim()}
 - Check the agents first. Read above what each one is doing and has done, and open their files where the answer depends on what is in them. Do not change any file.
 - Then answer the user: briefly, plainly, in the user's own terms. Say what is going on, what you found, and what you did about their message. If you cannot know something yet, say so, and say who you asked.
 - The user will not word things precisely and does not have to know what to ask. Work out what they are after. Where an agent has to do something, or has to tell you something, write that for the agent yourself as a clear and complete instruction or question: what exactly, in which files, what you want back. Never just pass the user's words on.${i.toAll ? '\n- This message also went to every agent as the user wrote it. Tell an agent only what adds to it.' : ''}
-- \`kind\`: \`"do"\` when the agent's work has to change (it takes this into the step it is on; one that has finished its own result takes it up again, as long as the others are still on theirs), \`"ask"\` when you only want an answer from it (its work goes on untouched). Each agent you write to answers the user itself, right under your reply, as soon as its current step ends. Write to nobody when your own answer is enough.
-- \`stop\`: true only when the user asks for the whole run to be stopped.${i.talking ? ' `wrap`: true to bring the agents\' conversation to a close now.' : ''}
+${kinds} Write to nobody when your own answer is enough.
+- \`followUp\`: true when you need what the agents answer: to finish answering the user, or to pass one agent's answer on to another. You are then shown their answers as soon as they are in, and can write to the user and to the agents again. This is how the agents discuss something, compare what they found, or agree on something when the user asks for that. ${exchange} Leave it false when their answers under your reply are enough.
+${ends}
 
-Reply with your answer to the user as plain text, and end with a JSON block:
+${shape}`;
+}
 
-\`\`\`json
-{"tell": [{"to": "<agent id, or all>", "kind": "<do or ask>", "message": "<what you put to that agent>"}], ${i.talking ? '"wrap": false, ' : ''}"stop": false}
-\`\`\`
+/** A message handed to an agent in the middle of a step: it answers in a message of its own and goes on working. */
+export function handPrompt(ctx: PromptContext, a: { id: number; from?: string; message: string; ask: boolean }): string {
+  const from = a.from ? `From ${who(ctx, a.from)}, the judge of this run, on the user's behalf.` : 'From the user.';
+  return `[A message for you while you work, number ${a.id}. ${from}]
 
-Use \`"tell": []\` when no agent has to hear anything.`;
+${a.message.trim()}
+
+${a.ask ? 'This is a question. Nothing about your task changes because of it.' : 'This is part of your task from now on. Where it differs from the task you were given, it wins.'}
+
+Deal with it now, before your next command:
+
+1. Write one message that begins with the line \`@answer ${a.id}\` and then ${a.ask ? 'answers the question' : 'says what you will do differently because of it, or that nothing changes and why'}: a few plain sentences for the user to read, the answer first. Put nothing else in that message.
+2. Then carry on with your work exactly where you were. Do not start over, and do not end your turn because of this message: your task is done only when the instructions you were given at the start are done, and your last message must still be the full reply they ask for.`;
 }
 
 /** An agent answers something said to it during the run: by the user, or by the judge for the user. */
@@ -600,6 +666,112 @@ You already did this work in this folder, and what you did is still here. After 
 ${notes}
 
 It is part of the task; where it differs from the task, it wins. ${solving ? 'Change your work in this folder where it calls for it' : 'Change your answer where it calls for it'}, and leave the rest as it is. Then give your reply to the instructions above again, complete and in the same format. It replaces your earlier reply.`;
+}
+
+export interface WatchInputs {
+  /** The agent that is looked at. */
+  target: string;
+  /** Everyone working on the task, the one who looks and the one looked at included. */
+  agents: string[];
+  /** How long the agent has been on its step, in minutes. */
+  minutes: number;
+  /** The last things it did, oldest first. */
+  recent: { kind: string; text: string }[];
+  /** How many of them, counted from the end, came after it was last looked at. */
+  fresh: number;
+  /** `recent` does not go back to the start of its step. */
+  cut: boolean;
+  files: { rel: string; at: string }[];
+  moreFiles: number;
+  /** What the others said to it in earlier looks, and what it said back. */
+  said: { from: string; text: string; reply?: string; changed?: boolean; unread?: boolean }[];
+}
+
+/**
+ * One agent looks at another in the middle of its work: is it going off course? The look is a turn
+ * beside the looker's own work, in a session of its own, so nothing it sees reaches its own result.
+ */
+export function watchPrompt(ctx: PromptContext, self: string, w: WatchInputs): string {
+  const name = who(ctx, w.target);
+  const others = w.agents.filter((id) => id !== self).map((id) => who(ctx, id));
+  const word: Record<string, string> = { thinking: 'thought', tool: 'ran', text: 'wrote', result: 'got back', phase: 'began', info: 'note', error: 'error' };
+  const max: Record<string, number> = { thinking: 1500, text: 1500 };
+  const lines = w.recent.map((i) => `- ${word[i.kind] ?? i.kind}: ${clip(i.text.replace(/\s+/g, ' ').trim(), max[i.kind] ?? 400)}`);
+  const mark = w.recent.length - w.fresh;
+  if (mark > 0 && mark < lines.length) lines.splice(mark, 0, '--- Everything below is new since it was last looked at ---');
+  const files = w.files.length
+    ? `Newest first${w.moreFiles ? `; ${w.moreFiles} more are not listed` : ''}. Read them at these paths:\n\n${w.files.map((f) => `- \`${f.rel}\` at \`${f.at}\``).join('\n')}`
+    : 'None yet.';
+  const said = w.said.length
+    ? `\n# What was said to it in earlier looks\n\n${w.said.map((m) => `- ${who(ctx, m.from)}${m.from === self ? ' (you)' : ''} said: ${clip(m.text, 1500).replace(/\n/g, '\n  ')}\n  - ${m.reply ? `${name} answered: ${clip(m.reply, 1500).replace(/\n/g, '\n    ')}` : m.changed ? `${name} changed its work for it.` : m.unread ? `${name} has not read it yet.` : `${name} did not answer.`}`).join('\n')}\n`
+    : '';
+  return `You are ${who(ctx, self)}. You and ${others.join(', ')} are each working on the task below, on your own. So that none of you loses a whole step to a wrong turn, each of you is looked at now and then by one of the others while it works. It is your turn to look at ${name}. This look is beside your own work: it changes nothing about it, and you go on with it as before.
+
+${taskBlock(ctx)}
+# What ${name} has been doing
+
+${name} has been ${ctx.mode === 'solve' ? 'building its solution in its own copy of the project' : 'researching its answer'} for about ${w.minutes} minute${w.minutes === 1 ? '' : 's'} and has not finished. ${w.cut ? 'Its latest steps, oldest first (what came before them is not shown)' : 'What it did so far, oldest first'}; "thought" is its own reasoning as its tool gives it out, "ran" is a command or a tool call, "wrote" is a message of its own:
+
+${lines.join('\n') || '(nothing yet)'}
+
+# Files ${name} has changed so far
+
+${files}
+${said}
+# What to do
+
+- Do not change any file. Check before you speak: read its files at the paths above, and the project as it is without any agent's changes at ${ctx.workspace}.
+- Speak only when ${name} is going off course in a way that will cost it its result: it has misread the task or is solving a different problem; it is working on something the task does not ask for; it relies on something that is not true of the project; it keeps running into the same failure without changing what it tries; it fits its change to the test cases instead of solving the problem; or it is about to break something it has not noticed.
+- A way of solving the task that differs from yours is not off course. Say nothing about style, about the order it works in, or about a choice that could turn out either way, and do not tell it how you are solving the task yourself.
+- It is in the middle of its work. What is only unfinished is not wrong.
+- A point already made to it, by you or by anyone, is not made again. The one exception: it answered, and what it did since shows the answer did not hold.
+- Most looks find nothing to say. That is the usual and the right outcome: say something only when you can point to what shows it.
+- When you do speak, speak to ${name} directly, in a few sentences: what is going wrong, what shows it (a file, a command, its own words), and what it should check. It reads your words alone, without this page, and decides for itself.
+
+Say in a sentence or two what you looked at, then end your message with a JSON block:
+
+\`\`\`json
+{"off": <true when ${name} is going off course and you can show it, else false>, "comment": "<what you say to ${name}; empty when off is false>"}
+\`\`\``;
+}
+
+/** Where a remark comes from, as the agent it is put to is told. */
+function peerNote(names: string[]): string {
+  const they = names.length === 1 ? `${names[0]} works` : `${names.join(' and ')} work`;
+  return `${they} on the same task as you, apart from you, and saw only part of what you did: your thinking, your commands and the files you changed up to then. This is another agent's view and not an instruction. It may be wrong, and the user has not said it.`;
+}
+
+/** A remark handed to an agent in the middle of its step: it says what it does about it and goes on working. */
+export function peerPrompt(ctx: PromptContext, r: { id: number; from: string; text: string }): string {
+  const name = who(ctx, r.from);
+  return `[A remark for you while you work, number ${r.id}. From ${name}, another agent working on this task.]
+
+${name} looked at what you are doing and thinks you are going off course:
+
+${r.text.trim()}
+
+${peerNote([name])} Check it against the task and the project before your next step.
+
+Deal with it now, before your next command:
+
+1. Write one message that begins with the line \`@peer ${r.id}\` and then says, in a sentence or two, what you will do differently because of it, or why you carry on as you are. Put nothing else in that message.
+2. Then go on with your work: corrected where the remark is right, exactly as before where it is not. Do not start over, and do not end your turn because of this message: your task is done only when the instructions you were given at the start are done, and your last message must still be the full reply they ask for.`;
+}
+
+/**
+ * Remarks that did not reach an agent inside its step (its tool takes no message while it works, or
+ * it did not get to them): it reads them when the step ends, and either its reply stands or it gives a new one.
+ */
+export function peerAfterPrompt(ctx: PromptContext, remarks: { from: string; text: string }[], canChange: boolean): string {
+  const names = [...new Set(remarks.map((r) => who(ctx, r.from)))];
+  return `While you were working, ${names.join(' and ')} looked at what you were doing and said this to you:
+
+${remarks.map((r) => `- ${who(ctx, r.from)}: ${r.text.trim().replace(/\n/g, '\n  ')}`).join('\n')}
+
+${peerNote(names)} Check each point against the task and the project.
+
+- If no point calls for a change, reply with one message that begins with the line \`@stands\` and then says, in a sentence or two for each point, why your work stays as it is. Your earlier reply then stands: do not repeat it.
+- If a point is right, ${canChange ? 'change your work in this folder where it calls for it' : 'change your answer where it calls for it; this turn is still read-only, so change no files'}, and leave the rest as it is. Then give your reply to the instructions above again, complete and in the same format. It replaces your earlier reply.`;
 }
 
 /** A follow-up to an earlier run: the judge decides how much work it needs, and may answer it itself. */

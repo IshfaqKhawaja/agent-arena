@@ -12,6 +12,11 @@ export interface RunOpts {
   onStderr?: (line: string) => void;
   /** Characters of each stream kept in the result (the tail is kept). */
   maxBuffer?: number;
+  /**
+   * The process's input stays open after `input` is written and is handed over here: whoever takes
+   * it writes more to the running process and must end it.
+   */
+  stdin?: (io: { write: (text: string) => boolean; end: () => void }) => void;
 }
 
 export interface RunResult {
@@ -154,7 +159,17 @@ export function run(cmd: string, args: string[], opts: RunOpts = {}): Promise<Ru
       /* the process closed its input early; its exit code tells the story */
     });
     if (opts.input !== undefined) child.stdin?.write(opts.input);
-    child.stdin?.end();
+    if (opts.stdin) {
+      opts.stdin({
+        write: (text) => {
+          const to = child.stdin;
+          if (settled || !to || to.destroyed || to.writableEnded) return false;
+          to.write(text);
+          return true;
+        },
+        end: () => child.stdin?.end(),
+      });
+    } else child.stdin?.end();
   });
 }
 

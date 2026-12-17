@@ -1,4 +1,5 @@
 import { tail } from '../proc';
+import { limitReached } from '../routing';
 import { runIn } from '../sandbox';
 import type { Agent, AgentConfig, StreamItem, TurnRequest, TurnResult } from '../types';
 import { agentEnv, brief } from './shared';
@@ -12,9 +13,13 @@ const NESTED = [
 
 const WRITE_TOOLS = 'Bash,Read,Edit,Write,NotebookEdit,Glob,Grep,WebFetch,WebSearch';
 const READ_TOOLS = 'Bash,Read,Glob,Grep,WebFetch,WebSearch';
+/** The tools Claude Code starts helpers of its own with. `Agent` is listed under `Task` by some versions. */
+const SUBAGENT_TOOLS = ['Agent', 'Task', 'Workflow'];
 
 /** Set once the exported API key was refused, so every later Claude turn in this process goes straight to the login. */
 let keyRefused = false;
+/** Anything here means the turn is paid for some other way than a claude.ai login, whatever the CLI says about keys. */
+const PAID_ELSEWHERE = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 /** Set once `--permission-mode auto` was refused. */
 let autoRefused = false;
 
@@ -70,24 +75,33 @@ export class ClaudeAgent implements Agent {
   }
 
   private async once(req: TurnRequest, env: NodeJS.ProcessEnv): Promise<TurnResult> {
-    const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+    // Its input is a stream too: that is how a message reaches it while a turn is running.
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
     const model = req.model ?? this.config.model;
     const effort = req.model !== undefined ? req.effort : this.config.effort;
     if (model && model !== 'auto') args.push('--model', model);
     if (effort) args.push('--effort', effort);
     if (req.resume) args.push('--resume', req.resume);
-    if (this.full && !autoRefused) {
-      args.push('--permission-mode', 'auto');
-      if (req.readOnly) args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
-    } else if (req.readOnly) args.push('--allowedTools', READ_TOOLS, '--disallowedTools', 'Edit,Write,NotebookEdit');
+    // One agent per seat unless the run allows more: a helper runs on the seat's model beside it,
+    // and a few of them at once can use up a plan's limit before the seat has written its reply.
+    const deny = [...(req.readOnly ? ['Edit', 'Write', 'NotebookEdit'] : []), ...(this.config.subagents === true ? [] : SUBAGENT_TOOLS)];
+    if (this.full && !autoRefused) args.push('--permission-mode', 'auto');
+    else if (req.readOnly) args.push('--allowedTools', READ_TOOLS);
     else args.push('--permission-mode', 'acceptEdits', '--allowedTools', WRITE_TOOLS);
+    if (deny.length) args.push('--disallowedTools', deny.join(','));
     // Without this the stream carries thinking blocks with no text in them.
     if (!(this.config.args ?? []).includes('--settings')) args.push('--settings', '{"showThinkingSummaries":true}');
     args.push(...(this.config.args ?? []));
 
     let sessionId: string | undefined;
     let lastText = '';
+    // Claude says at the start of a turn where its key comes from; "none" is the claude.ai login.
+    let keySource: string | undefined;
     let final: { text: string; isError: boolean; cost: number; input: number; output: number; turns: number } | undefined;
+    const said = (text: string): string => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+    let io: { write: (text: string) => boolean; end: () => void } | undefined;
+    /** The turn's reply is not in yet: a message can still be handed to it. */
+    let open = true;
     const emit = (kind: StreamItem['kind'], text: string): void => {
       if (text.trim()) req.onEvent({ t: Date.now(), kind, text });
     };
@@ -101,6 +115,7 @@ export class ClaudeAgent implements Agent {
         return;
       }
       if (typeof ev.session_id === 'string') sessionId = ev.session_id;
+      if (ev.type === 'system' && ev.subtype === 'init' && typeof ev.apiKeySource === 'string') keySource = ev.apiKeySource;
       const message = ev.message as { content?: unknown } | undefined;
       const blocks = Array.isArray(message?.content) ? (message.content as Record<string, unknown>[]) : [];
       if (ev.type === 'assistant') {
@@ -121,26 +136,48 @@ export class ClaudeAgent implements Agent {
         }
       } else if (ev.type === 'result') {
         const usage = (ev.usage ?? {}) as Record<string, number>;
-        final = {
-          text: typeof ev.result === 'string' ? ev.result : '',
-          isError: ev.is_error === true || (typeof ev.subtype === 'string' && ev.subtype !== 'success'),
-          cost: typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : 0,
-          input: (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0),
-          output: usage.output_tokens ?? 0,
-          turns: 1,
-        };
+        const tokensIn = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+        const cost = typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : 0;
+        if (!final) {
+          final = {
+            text: typeof ev.result === 'string' ? ev.result : '',
+            isError: ev.is_error === true || (typeof ev.subtype === 'string' && ev.subtype !== 'success'),
+            cost,
+            input: tokensIn,
+            output: usage.output_tokens ?? 0,
+            turns: 1,
+          };
+        } else {
+          // A message handed over as the reply was being written got a short turn of its own: the
+          // reply to the task stands, and what that turn used is counted.
+          final.cost = Math.max(final.cost, cost);
+          final.input += tokensIn;
+          final.output += usage.output_tokens ?? 0;
+        }
+        // The reply is in: nothing more is handed over, and the process may end.
+        open = false;
+        io?.end();
       }
     };
 
     const r = await runIn(req.cwd, this.config.command ?? 'claude', args, {
       env,
-      input: req.prompt,
+      input: said(req.prompt),
+      stdin: (x) => {
+        io = x;
+        if (!open) x.end();
+        else req.live?.((text) => open && x.write(said(text)));
+      },
       timeoutMs: req.timeoutMs,
       signal: req.signal,
       onStdout: onLine,
     });
 
-    const usage = final ? { inputTokens: final.input, outputTokens: final.output, costUsd: final.cost, turns: 1 } : { turns: 1 };
+    // On the login the figure is an estimate at API prices, not a charge. Said only when Claude itself says "no key".
+    const onPlan = keySource === 'none' && !PAID_ELSEWHERE.some((k) => env[k]);
+    const usage = final
+      ? { inputTokens: final.input, outputTokens: final.output, costUsd: final.cost, planUsd: onPlan ? final.cost : 0, turns: 1 }
+      : { turns: 1 };
     if (r.error) return { ok: false, text: '', error: `Could not start "${this.config.command ?? 'claude'}": ${r.error}`, usage };
     if (r.aborted) return { ok: false, text: lastText, sessionId, error: 'stopped', usage };
     if (r.timedOut) return { ok: false, text: lastText, sessionId, error: `timed out after ${Math.round(req.timeoutMs / 1000)} s`, usage };
@@ -148,6 +185,9 @@ export class ClaudeAgent implements Agent {
       return { ok: false, text: lastText, sessionId, error: `ended without a result (exit ${r.code}): ${tail(r.stderr, 600).trim()}`, usage };
     }
     if (final.isError) return { ok: false, text: final.text || lastText, sessionId, error: final.text || `error (exit ${r.code})`, usage };
+    // A turn cut off by the plan's limit ends "successfully", with the limit notice in place of a reply.
+    const reply = (final.text || lastText).trim();
+    if (reply.length < 300 && limitReached(reply)) return { ok: false, text: '', sessionId, error: reply, usage };
     return { ok: true, text: final.text || lastText, sessionId, usage };
   }
 }

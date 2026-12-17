@@ -31,7 +31,7 @@ extension can hand it a task.
 |---|---|
 | Open | Every agent (and the judge) opens the project. On Linux they all work in the project folder itself: nothing is copied, each one's changes are kept in a layer of its own, and your files are not touched. Elsewhere each gets a private copy outside the workspace. |
 | Questions | The judge reads the task and decides whether you must be asked anything first. The run waits for your answer; the answers go to every agent. |
-| Propose | All agents work at the same time, without seeing each other. |
+| Propose | All agents work at the same time, without seeing each other. With **look at each other** on, one agent is shown now and then what another is doing, and tells it when it is going off course ([below](#the-agents-looking-at-each-other-while-they-work)). |
 | Test | The test command runs on every agent's result. Results are recorded per case. |
 | Review | Each agent reads the others' diffs, reports and the scoreboard, says what the common solution should keep, and may raise a question only you can decide. |
 | Talk it over | The agents talk to each other, one at a time. Each is handed what the others wrote about its work and everything said so far, and answers directly: concedes a point, defends a choice, asks a question. It goes on until nobody has more to add or the messages you allowed are used. Nothing is changed in this step. |
@@ -113,6 +113,42 @@ Each message is one agent turn, and the judge takes one turn for every four mess
 one for the summary of a discussion you started. With no limit, a hard question can cost many
 turns: that is the point of it, and **Wrap up the discussion** or **Stop** ends it whenever you
 want.
+
+### The agents looking at each other while they work
+
+Off by default: normally nobody sees another agent's work until every result is finished, which is
+what makes the results independent. Turn it on when you would rather catch an agent that has
+misread the task after three minutes than after thirty: **Settings → Do they look at each other
+while they work?**, `"watch": "peers"` in the config file, or `--watch` on the command line.
+
+- **A look.** Every three minutes (`"watchEverySec"`), each agent still working is looked at by one
+  of the others, who take turns. The one who looks is shown the other's latest thinking, its
+  commands and the files it has changed, and may open those files. It is told to speak only when
+  the other is going off course: it has misread the task, works on something nobody asked for,
+  relies on something that is not true of the project, keeps hitting the same failure, fits its
+  change to the test cases, or is about to break something. A different way of solving the task is
+  not a reason to speak, and most looks end with nothing said.
+- **A remark.** The agent it is for reads it in the middle of its step, as soon as the command it is
+  running ends, says in a sentence or two what it does about it, and goes on. It is told that this
+  is another agent's view and not an instruction: it checks the point and may reject it. Claude Code
+  reads a remark this way. Codex and custom agents take no message while they work, so they read
+  it when their step ends: either they say why their result stands, or they change it and give a
+  new one.
+- **The results stay independent.** A look is a turn beside the looker's own work, in a session
+  and a folder of its own. Nothing it sees there reaches its own result, and nothing of it shows
+  in its lane. Only the remark crosses over.
+- **Where you see it.** **The agents are looking at each other's work** on the run's page lists
+  every remark with the answer under it, and how many looks there were. The remark is also in the
+  lane of the agent it was put to.
+- **What it costs.** One short turn per look, for the agent that looks: it shows under **Models
+  and cost** as "Looking at what the others are doing". A seat on Auto uses its cheap model for it
+  (`"routing": { "watch": "balanced" }` changes that). An agent that has done nothing new since it
+  was last looked at is skipped. A remark that reaches Codex or a custom agent at the end of its
+  step costs that agent one more turn.
+
+A look sees what the tool gives out of the thinking: a summary for Claude, a line per reasoning
+step for Codex, nothing for a custom agent that prints none. An agent that has finished its result
+is not looked at any more; the review that follows covers it.
 
 ### When a result is picked: Approve, Auto or Manual
 
@@ -238,7 +274,7 @@ Click an agent's chip to pick its tool, its model, and how hard it thinks.
   |---|---|
   | Researching and solving, writing the common solution, judging | strong |
   | Deciding what to ask you, reviewing, deciding on the merge, voting | balanced |
-  | Commit message and PR text | cheap |
+  | Commit message and PR text, looking at what the others are doing | cheap |
 
   | Tool | strong | balanced | cheap |
   |---|---|---|---|
@@ -271,6 +307,8 @@ model remembered: every step is given everything it needs.
   from every agent in the order it happened. The view you pick is kept.
 - **The agents talked it over** is what they said to each other after reviewing, as one
   conversation; a discussion you started is shown the same way, with what came of it under it.
+- **The agents are looking at each other's work**, when that is turned on, is what one agent said
+  about another's work in progress, with the answer under it.
 - **⚙ Settings**, at the top right, holds the rest and keeps it off the page until you want it: how
   the run was set up, the scores, each result, the reviews and votes, and the models used with
   their cost. On the start screen the same button opens the settings for the next run.
@@ -296,9 +334,26 @@ something it writes that for the agent itself, as a complete instruction or ques
 to an agent is shown under its answer, and so is that agent's reply. Through the judge you can
 change what the agents do, ask what they found, close their conversation, or stop the run.
 
-**To one agent:** it answers you itself. An agent with nothing to do answers at once; one in the
-middle of a step takes the message into that step first (in the same session, redoing what the
-message changes) and answers when the step ends. The box says which it will be.
+**Making the agents compare notes.** "Ask them to discuss it", "did they agree?", "what does Codex
+say to that?": the agents cannot write to each other while each builds its own result, so the judge
+runs the exchange. It asks each for its view, is shown the answers as soon as they are in, gives
+each one what the other said and asks for a reply, and goes on like that until they agree or it is
+clear where they differ. Every round is in the conversation: what the judge told you, what it put to
+whom, and what came back. When it is settled the judge says so and, where their work has to change,
+tells them. Nobody stops working for it.
+
+**To one agent:** it answers you itself. An agent with nothing to do answers at once. One in the
+middle of a step:
+
+- **Claude** is handed the message inside the step. It reads it as soon as the command it is running
+  ends, answers in a message of its own, and goes on with its work, taking an instruction in from
+  there. A step of half an hour no longer means half an hour without an answer; a single command of
+  half an hour still does, because a message is read between two commands.
+- **Codex and other tools** cannot be given anything while a step runs. They take the message into
+  the step when it ends (in the same session, redoing what the message changes) and answer then.
+
+The box says which it will be, and the judge knows it too and tells you when an answer will take a
+while.
 
 **An agent that has already finished its result** is not past changing it. While the others are
 still on theirs, what reaches it can still change its result: it says in its answer whether the
@@ -353,8 +408,15 @@ side bar reopen any of them.
 
 | Setting | Claude Code | Codex |
 |---|---|---|
-| Everything they normally have (default) | Auto permission mode: all tools, your MCP servers, skills, subagents and web, each action checked by Claude Code's own safety classifier | Its own sandbox with writes limited to its copy, network on, your MCP servers |
+| Everything they normally have (default) | Auto permission mode: all tools, your MCP servers, skills and web, each action checked by Claude Code's own safety classifier | Its own sandbox with writes limited to its copy, network on, your MCP servers |
 | Files and shell in their copy only | Edits auto-accepted in the copy, shell allowed, no MCP tools | Same sandbox, network off |
+
+**One agent per seat.** An agent may not start subagents of its own unless you allow it: Claude
+Code's Agent and Workflow tools are denied, and Codex's multi-agent mode is switched off. A helper
+runs beside the agent on the seat's own model, so five of them on the strong model are six
+sessions at once, and that has used up a plan's 5-hour limit in ten minutes before the agent wrote
+its answer. To allow it: **Settings → Let an agent start subagents of its own**, `"subagents": true`
+in the config file (for every seat, or on one agent), or `--subagents`.
 
 In review, vote and judge turns the agents may not edit files, and anything they change anyway is
 discarded. Every prompt tells them not to reach other people or shared systems (messages, tickets,
@@ -373,6 +435,9 @@ writes a sample.
   "maxRounds": 2,
   "discussion": "unlimited",
   "talkLimit": 0,
+  "watch": "off",
+  "watchEverySec": 180,
+  "subagents": false,
   "lead": "auto",
   "writeup": true,
   "branch": true,
@@ -396,6 +461,7 @@ Agents written here appear in the panel's **Add agent** list next to the detecte
 | `model`, `effort` | Passed to the CLI. Empty: its own default. `"model": "auto"` changes model with the step. |
 | `tiers` | For `auto`: the seat's own `strong`, `balanced` and `cheap` models, each `{ "model": ..., "effort": ... }`. Claude Code and Codex have built-in ones; a `custom` agent on `auto` must give them, and takes them as `{model}` and `{effort}` in `args`. |
 | `access` | `full` (default) or `restricted`, as in the table above. |
+| `subagents` | `true`: this seat may start subagents of its own. Default: the run's `subagents`, which is `false`. |
 | `command` | The executable. Required for `custom`. |
 | `args` | `claude`/`codex`: extra arguments, appended. `custom`: the whole argument list. |
 | `env` | Extra environment variables. `null` removes one, e.g. `{"ANTHROPIC_API_KEY": null}`. |
@@ -410,11 +476,12 @@ open it. It needs no memory between turns: every prompt is complete on its own.
 says who writes the common solution: `auto` (the judge decides whether one is written and by whom),
 `best` (always, by the author of the leading candidate), `judge` (always, by the judge), or an agent
 id. `routing` changes the strength a step asks of seats on `auto`: the steps are `ask`, `propose`,
-`review`, `plan`, `merge`, `vote`, `judge` and `writeup`; the strengths `strong`, `balanced` and
+`watch`, `review`, `plan`, `merge`, `vote`, `judge` and `writeup`; the strengths `strong`, `balanced` and
 `cheap`. `discussion` is how long the agents talk to each other after reviewing: `"unlimited"`, a number of
 messages per agent, or 0 for not at all. `talkLimit` stops a conversation that has no limit of its
 own after that many messages; 0 means no stop. The conversation runs at the strength of the
-`review` step. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+`review` step. `watch` is `"off"` or `"peers"`: with `peers` the agents look at each other while they
+work, every `watchEverySec` seconds, and say so when one is going off course. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
 branch the result is saved on.
 
 ### Tests
@@ -458,7 +525,9 @@ node out/cli.js clean
 
 Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `--apply`, `--quiet`,
 `--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--discuss n`, `--talk` (the
-agents discuss the prompt and the judge sums it up; nothing is built), `--no-writeup`,
+agents discuss the prompt and the judge sums it up; nothing is built), `--watch` (the agents look
+at each other while they work; `--watch-every sec` sets how often), `--subagents` (an agent may
+start subagents of its own), `--no-writeup`,
 `--no-branch` and
 `--attach file.png,notes/` (files and folders for the agents to read). A seat written
 `claude:auto` (the default) changes model with the step; `claude:opus:high` keeps one.
@@ -471,7 +540,16 @@ and reply in `turns/`.
 
 - **Cost.** A run is roughly 3 turns per agent, plus one per message when they talk it over (as many
   as they need unless you set a limit), plus one per extra round, plus 2 to 4 judge turns and one
-  for every four messages of talk. Each turn is a full agent session.
+  for every four messages of talk. Each turn is a full agent session. With **look at each other**
+  on, add one short turn per working agent every three minutes.
+- **When a plan's limit is reached.** The step that met it fails, the run's notes say so once with
+  what the tool said (for Claude, when the limit resets), and nothing more is asked of the seats on
+  that account in this run: a judge on the same tool included. What was finished before still
+  counts, and agents on other tools carry on.
+- **The dollar figures.** They are what the agent itself reports. When Claude runs on your claude.ai
+  login the figure is what the work would cost at API prices: it counts against the limits of your
+  plan and is not charged, and the panel shows it as "≈ $0.52, not billed". A plain "$0.52" ran on
+  an API key. Codex on a ChatGPT account reports no figure.
 - **Overfitting.** Agents see the test cases they are scored on. Keep a second set they never see
   for the final check.
 - **Codex records every folder it runs in** as trusted in `~/.codex/config.toml`. Deleting a run or
@@ -502,8 +580,9 @@ and reply in `turns/`.
   Auto picks within each seat's own tool.
 - **Extensions without a command line** (Copilot Chat, Cline, ...). They would need an agent loop
   written on VS Code's language-model API.
-- **Agents consulting each other while they work.** They talk after reviewing and when you start a
-  discussion; an agent cannot yet ask another one something in the middle of its own step.
+- **Agents consulting each other while they work.** With **look at each other** on, an agent is
+  told when another sees it going off course. An agent cannot yet ask another one something in the
+  middle of its own step, and the judge does not look in by itself.
 - **Interrupting an agent mid-step.** A message waits for the step in progress to end; it does not
   cut it short.
 - **Windows** is untested.

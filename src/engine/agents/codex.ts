@@ -48,6 +48,8 @@ export class CodexAgent implements Agent {
     // Full access: Codex as it normally runs (its MCP servers, web, package installs), writes still
     // confined to its copy. Restricted: no network.
     if (!req.readOnly && this.config.access !== 'restricted') args.push('-c', 'sandbox_workspace_write.network_access=true');
+    // One agent per seat unless the run allows more.
+    if (this.config.subagents !== true) args.push('-c', 'features.multi_agent=false');
     const model = req.model ?? this.config.model;
     const effort = req.model !== undefined ? req.effort : this.config.effort;
     if (model && model !== 'auto') args.push('-m', model);

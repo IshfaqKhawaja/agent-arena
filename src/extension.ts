@@ -27,6 +27,10 @@ interface StartMessage {
   branch?: boolean;
   /** After the reviews the agents talk to each other, for at most this many rounds; 0 is off. */
   discussion?: number | 'unlimited';
+  /** While they work the agents look at each other and say so when one goes off course. */
+  watch?: 'off' | 'peers';
+  /** An agent may start subagents of its own. */
+  subagents?: boolean;
   /** Once a result is picked: ask first, apply by itself, or let the user pick. */
   apply?: 'auto' | 'approve' | 'manual';
   /** Who writes the common solution: auto, best, judge or an agent id from the config file. */
@@ -375,7 +379,7 @@ class Controller {
         winner: r.verdict?.winner ?? '', agents: r.agents.filter((a) => a.role === 'contestant').map((a) => a.label), parent: r.parent ?? '',
       })),
       followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
-      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, lead: config.lead },
+      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, subagents: config.subagents, lead: config.lead },
       jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
       state: this.shown ?? null,
       // The earlier exchanges of the conversation the run on screen belongs to.
@@ -687,6 +691,8 @@ class Controller {
     if (typeof m.branch === 'boolean') config.branch = m.branch;
     if (m.discussion === 'unlimited') config.discussion = 'unlimited';
     else if (typeof m.discussion === 'number' && Number.isFinite(m.discussion)) config.discussion = Math.max(0, Math.min(100, Math.round(m.discussion)));
+    if (m.watch === 'off' || m.watch === 'peers') config.watch = m.watch;
+    if (typeof m.subagents === 'boolean') config.subagents = m.subagents;
     if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
     const applyMode = config.apply;
 

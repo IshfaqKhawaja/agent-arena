@@ -11,7 +11,7 @@ import {
 import { createSandbox, discardChanges, folderOf, hasChanges, markBase, runIn, snapshot } from '../engine/sandbox';
 import { createAgent } from '../engine/agents';
 import { extractJson } from '../engine/json';
-import { modelRefused } from '../engine/routing';
+import { limitReached, modelRefused } from '../engine/routing';
 import { casesFromJson, casesFromJunit } from '../engine/tests';
 
 const CALC = `exports.add = (a, b) => a - b;\nexports.sub = (a, b) => a + b;\nexports.mul = (a, b) => a + b;\n`;
@@ -38,9 +38,12 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'steer' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
+  if (prompt.includes('It is your turn to look at')) return 'watch';
+  if (prompt.includes('looked at what you were doing and said this to you')) return 'peers';
+  if (prompt.includes('Their answers are in.')) return 'followup';
   if (prompt.includes('the user has written to you while the run is going')) return 'steer';
   if (prompt.includes('while the run is going. Answer it now.')) return 'answer';
   if (prompt.includes('# After you finished')) return 'rework';
@@ -329,6 +332,11 @@ test('config errors name the problem', () => {
   assert.throws(() => resolveConfig({ agents: [{ id: 'a', type: 'claude' }], lead: 'nobody' }), /not one of the agents/);
   assert.throws(() => resolveConfig({ ask: 'sometimes' }), /"ask" must be/);
   assert.throws(() => resolveConfig({ agents: [{ id: 'a', type: 'claude', access: 'all' }] }), /"access" must be/);
+  assert.throws(() => resolveConfig({ subagents: 'some' }), /"subagents" must be true or false/);
+  assert.equal(resolveConfig(undefined).subagents, false);
+  assert.throws(() => resolveConfig({ watch: 'judge' }), /"watch" must be "off" or "peers"/);
+  assert.throws(() => resolveConfig({ watch: 'peers', watchEverySec: 0 }), /"watchEverySec" must be/);
+  assert.deepEqual([resolveConfig(undefined).watch, resolveConfig(undefined).watchEverySec, resolveConfig(undefined).routing.watch], ['off', 180, 'cheap']);
   assert.equal(resolveConfig({ test: { command: ' npm test ', report: '' } }).test.command, 'npm test');
   // No agents written out: whoever starts the run fills them in from what is installed.
   const auto = resolveConfig(undefined);
@@ -558,7 +566,7 @@ test('an agent with no session to resume gets the whole task again along with th
 function fakeCli(lines: unknown[]): string {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-cli-')), 'tool');
   const out = lines.map((l) => JSON.stringify(l)).join('\n');
-  fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.on('end', () => { process.stdout.write(${JSON.stringify(out + '\n')}); });\n`);
+  fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.once('data', () => { process.stdout.write(${JSON.stringify(out + '\n')}); });\n`);
   fs.chmodSync(file, 0o755);
   return file;
 }
@@ -576,7 +584,7 @@ test('the thinking of Claude and of Codex reaches the stream', async () => {
   const claude = await turn({
     id: 'c', type: 'claude', env: { ANTHROPIC_API_KEY: null },
     command: fakeCli([
-      { type: 'system', subtype: 'init', session_id: 's1' },
+      { type: 'system', subtype: 'init', session_id: 's1', apiKeySource: 'none' },
       { type: 'assistant', session_id: 's1', message: { content: [{ type: 'thinking', thinking: 'Nine are left, so 27.', signature: 'x' }, { type: 'thinking', thinking: '' }] } },
       { type: 'assistant', session_id: 's1', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'ls' } }] } },
       { type: 'assistant', session_id: 's1', message: { content: [{ type: 'text', text: '27' }] } },
@@ -584,6 +592,19 @@ test('the thinking of Claude and of Codex reaches the stream', async () => {
     ]),
   });
   assert.deepEqual([claude.result.ok, claude.result.text, claude.result.sessionId], [true, '27', 's1']);
+  assert.deepEqual([claude.result.usage?.costUsd, claude.result.usage?.planUsd], [0.01, 0.01], 'on the login the figure is an estimate, not a charge');
+  // The same turn on an API key, and on a login routed somewhere that is paid for: both are real charges.
+  const paid = (source: string, env: Record<string, string | null>): Promise<{ result: TurnResult; items: string[] }> => turn({
+    id: 'c', type: 'claude', env,
+    command: fakeCli([
+      { type: 'system', subtype: 'init', session_id: 's2', apiKeySource: source },
+      { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 's2', total_cost_usd: 0.02, usage: { input_tokens: 1, output_tokens: 1 } },
+    ]),
+  });
+  const keyed = await paid('ANTHROPIC_API_KEY', { ANTHROPIC_API_KEY: 'k' });
+  assert.deepEqual([keyed.result.usage?.costUsd, keyed.result.usage?.planUsd], [0.02, 0]);
+  const routed = await paid('none', { ANTHROPIC_API_KEY: null, CLAUDE_CODE_USE_BEDROCK: '1' });
+  assert.deepEqual([routed.result.usage?.costUsd, routed.result.usage?.planUsd], [0.02, 0]);
   assert.deepEqual(claude.items, ['thinking:Nine are left, so 27.', 'tool:Bash ls', 'text:27'], 'thinking without text is not shown as an empty block');
 
   const codex = await turn({
@@ -882,7 +903,7 @@ test('a step\'s model and effort reach the command line of each tool', async () 
     const reply = shape === 'claude'
       ? `JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: process.argv.slice(2).join(' '), session_id: 's' })`
       : `JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: process.argv.slice(2).join(' ') } })`;
-    fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.on('end', () => { process.stdout.write(${reply} + '\\n'); });\n`);
+    fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.once('data', () => { process.stdout.write(${reply} + '\\n'); });\n`);
     fs.chmodSync(file, 0o755);
     return file;
   };
@@ -899,7 +920,14 @@ test('a step\'s model and effort reach the command line of each tool', async () 
   assert.match(await run({ ...claude, model: 'opus', effort: 'max' }), /--model opus --effort max/, 'a seat with its own model keeps it');
   assert.match(await run({ ...claude, model: 'opus', effort: 'max' }, 'sonnet'), /--model sonnet(?! --effort)/, 'a step\'s model does not inherit the seat\'s effort');
 
+  // One agent per seat: the tools that start helpers are denied unless the seat may use them.
+  assert.match(await run(claude), /--disallowedTools Edit,Write,NotebookEdit,Agent,Task,Workflow( |$)/);
+  assert.match(await run({ ...claude, subagents: true }), /--disallowedTools Edit,Write,NotebookEdit( |$)/);
+  assert.match(await run({ ...claude, access: 'restricted' }), /--allowedTools \S+ --disallowedTools Edit,Write,NotebookEdit,Agent,Task,Workflow( |$)/);
+
   const codex: AgentConfig = { id: 'x', type: 'codex', command: echo('codex'), model: 'auto' };
+  assert.match(await run(codex), /-c features\.multi_agent=false/);
+  assert.doesNotMatch(await run({ ...codex, subagents: true }), /multi_agent/);
   assert.match(await run(codex, 'gpt-5.6-luna', 'low'), /-m gpt-5\.6-luna -c model_reasoning_effort="low"/);
   assert.match(await run(codex, '', 'high'), /model_reasoning_effort="high"/);
   assert.doesNotMatch(await run(codex, '', 'high'), / -m /, 'an empty model means the tool\'s default');
@@ -2139,7 +2167,7 @@ test('an API key that cannot pay is set aside for the login, said once in the ru
   const tool = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-cli-')), 'tool');
   fs.writeFileSync(tool, `#!/usr/bin/env node
 process.stdin.resume();
-process.stdin.on('end', () => {
+process.stdin.once('data', () => {
   const lines = process.env.ANTHROPIC_API_KEY
     ? [{ type: 'result', subtype: 'success', is_error: true, result: 'Credit balance is too low', session_id: 's' }]
     : [{ type: 'system', subtype: 'init', session_id: 's' }, { type: 'assistant', session_id: 's', message: { content: [{ type: 'text', text: 'Twenty-seven.' }] } },
@@ -2170,4 +2198,456 @@ process.stdin.on('end', () => {
     if (had === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = had;
   }
+});
+
+test('Claude takes a message while a turn is running: its input stays open until the reply is in', async () => {
+  const scratch = runsDir();
+  const tool = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-cli-')), 'tool');
+  // A stand-in that starts a command on the prompt, and finishes once a second message has reached it.
+  fs.writeFileSync(tool, `#!/usr/bin/env node
+let n = 0, rest = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const text = (t) => out({ type: 'assistant', session_id: 's', message: { content: [{ type: 'text', text: t }] } });
+process.stdin.on('data', (d) => {
+  rest += d;
+  for (let i; (i = rest.indexOf('\\n')) >= 0; ) {
+    const said = JSON.parse(rest.slice(0, i)).message.content;
+    rest = rest.slice(i + 1);
+    if (++n === 1) {
+      out({ type: 'system', subtype: 'init', session_id: 's', apiKeySource: 'none' });
+      text('got: ' + said);
+      out({ type: 'assistant', session_id: 's', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'sleep 60' } }] } });
+    } else {
+      text('@answer ' + /number (\\d+)/.exec(said)[1] + '\\nRead it: ' + said.split('\\n')[2]);
+      text('All done.');
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'All done.', session_id: 's', total_cost_usd: 0.01, usage: { input_tokens: 1, output_tokens: 1 } });
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`);
+  fs.chmodSync(tool, 0o755);
+  const items: string[] = [];
+  let put!: (text: string) => boolean;
+  let taken: boolean | undefined;
+  const result = await createAgent({ id: 'c', type: 'claude', command: tool, env: { ANTHROPIC_API_KEY: null } }).run({
+    prompt: 'hello', cwd: scratch, readOnly: false, timeoutMs: 20000, signal: new AbortController().signal, workspace: scratch, scratchDir: scratch,
+    onEvent: (i) => void items.push(`${i.kind}:${i.text}`),
+    live: (f) => {
+      put = f;
+      setTimeout(() => (taken = f('[A message for you while you work, number 7. From the user.]\n\nAlso fix sub.\n\nThis is part of your task.')), 40);
+    },
+  });
+  assert.deepEqual([result.ok, result.text, result.sessionId, taken], [true, 'All done.', 's', true]);
+  assert.deepEqual(items, ['text:got: hello', 'tool:Bash sleep 60', 'text:@answer 7\nRead it: Also fix sub.', 'text:All done.']);
+  assert.equal(put('too late'), false, 'once the reply is in, nothing more is handed over');
+});
+
+test('an agent inside a step is handed a message there and answers before the step ends; the judge sees the answers and runs an exchange between the agents', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const order: string[] = [];
+  let arena!: Arena;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const handed: string[] = [];
+  const says = ['My view: 1000 ms, twice the slowest request.', 'Fine, 800 ms: b is right about the retries.', 'I will write 800.', 'Tabs it is.'];
+  const reviews: string[] = [];
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig(base),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase === 'propose') {
+          let open = true;
+          // Its tool takes a message while it works: it answers in a message of its own and goes on.
+          req.live!((text) => {
+            if (!open) return false;
+            handed.push(text);
+            const id = /number (\d+)/.exec(text)![1];
+            const mine = says[handed.length - 1];
+            setTimeout(() => {
+              order.push(`a answers inside its step: ${mine}`);
+              req.onEvent({ t: Date.now(), kind: 'text', text: `@answer ${id}\n${mine}` });
+            }, 5);
+            return true;
+          });
+          await gate;
+          open = false;
+          fix(req.cwd, 'add');
+          order.push('a ends its step');
+          return ok('a first');
+        }
+        if (phase === 'review') reviews.push(req.prompt);
+        assert.ok(phase !== 'answer' && phase !== 'note', `a was reached inside its step, so it gets no ${phase} turn afterwards`);
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: async (phase, req) => {
+        if (phase === 'propose') {
+          fix(req.cwd, 'add');
+          return ok('b first');
+        }
+        if (phase === 'answer') {
+          order.push('b answers');
+          return ok('800 ms: retries double the wait.');
+        }
+        return ok(json({ best: 'a', approve: true }));
+      },
+      judge: (phase, req, call) => {
+        const tell = (text: string, list: unknown[], followUp: boolean): TurnResult => ok(`${text}\n\n\`\`\`json\n${JSON.stringify({ tell: list, followUp, stop: false })}\n\`\`\``);
+        if (phase === 'steer' && call === 1) {
+          assert.match(req.prompt, /## a \(id `a`\): working, solving\s+A message reaches it inside the step it is on/, 'the judge is told who can be reached inside a step');
+          order.push('judge answers');
+          return tell('They have not talked yet. I asked each for its number.', [
+            { to: 'a', kind: 'ask', message: 'Which timeout do you propose, and why?' },
+            { to: 'b', kind: 'ask', message: 'Which timeout do you propose, and why?' },
+          ], true);
+        }
+        if (phase === 'followup' && call === 1) {
+          assert.equal(arena.state.agents.find((x) => x.id === 'a')!.activity, 'solving', 'the exchange goes on while a works');
+          assert.match(req.prompt, /# What the user wrote to you\s+did they discuss/);
+          assert.match(req.prompt, /# What you have told the user about it so far\s+They have not talked yet\./);
+          assert.match(req.prompt, /You asked a: Which timeout[^\n]*\n  - a answered: My view: 1000 ms/);
+          assert.match(req.prompt, /You asked b: Which timeout[^\n]*\n  - b answered: 800 ms: retries double the wait\./);
+          order.push('judge reads the answers');
+          return tell('They differ: a says 1000, b says 800. I gave a what b said.', [{ to: 'a', kind: 'ask', message: 'b proposes 800 ms because retries double the wait. Do you agree?' }], true);
+        }
+        if (phase === 'followup' && call === 2) {
+          assert.match(req.prompt, /You asked a: b proposes 800 ms[^\n]*\n  - a answered: Fine, 800 ms/);
+          assert.match(req.prompt, /They differ: a says 1000, b says 800\./, 'and what it told the user before');
+          order.push('judge settles it');
+          return tell('Settled: both take 800 ms.', [{ to: 'a', kind: 'do', message: 'Use 800 ms.' }], false);
+        }
+        if (phase === 'steer') return tell('Noted.', [], false);
+        assert.ok(phase !== 'followup', 'no more rounds once the judge left followUp false');
+        return ok(json({ winner: 'merged-r1', reasons: 'ok' }));
+      },
+    }, seen),
+  });
+  const running = arena.run();
+  await until(() => arena.state.agents.find((x) => x.id === 'a')!.activity === 'solving' && arena.state.candidates.some((c) => c.id === 'b' && c.status === 'ready'));
+  const note = arena.say('did they discuss? make them agree on one number', 'judge')!;
+  // Three answers from the judge, and a's word on the instruction, all while a is still in its step.
+  await until(() => (note.replies?.length ?? 0) === 3 && arena.state.notes.length === 5 && arena.state.notes[4].replies !== undefined);
+  assert.equal(arena.state.agents.find((x) => x.id === 'a')!.activity, 'solving');
+  assert.deepEqual(note.replies!.map((r) => [r.by, r.text]), [
+    ['judge', 'They have not talked yet. I asked each for its number.'],
+    ['judge', 'They differ: a says 1000, b says 800. I gave a what b said.'],
+    ['judge', 'Settled: both take 800 ms.'],
+  ]);
+  assert.deepEqual(arena.state.notes.slice(1).map((n) => [n.to, n.about, n.ask === true, n.replies?.map((r) => r.text), n.waiting, n.handed]), [
+    ['a', 1, true, ['My view: 1000 ms, twice the slowest request.'], undefined, undefined],
+    ['b', 1, true, ['800 ms: retries double the wait.'], undefined, undefined],
+    ['a', 1, true, ['Fine, 800 ms: b is right about the retries.'], undefined, undefined],
+    ['a', 1, false, ['I will write 800.'], undefined, undefined],
+  ]);
+  assert.match(handed[0], /^\[A message for you while you work, number 2\. From judge, the judge of this run, on the user's behalf\.\]\s+Which timeout do you propose[\s\S]*This is a question\.[\s\S]*begins with the line `@answer 2`/);
+  assert.match(handed[2], /number 5\.[\s\S]*Use 800 ms\.[\s\S]*This is part of your task from now on/);
+  assert.ok(arena.state.notes[4].seenBy.includes('a'), 'an instruction it answered inside its step has been given');
+  // What is said to everyone reaches it inside the step too; the judge answers, and its own word is shown as well.
+  const all = arena.say('Use tabs.')!;
+  await until(() => (all.replies?.length ?? 0) === 2);
+  assert.deepEqual(all.replies!.map((r) => [r.by, r.text]).sort(), [['a', 'Tabs it is.'], ['judge', 'Noted.']]);
+  assert.match(handed[3], /From the user\.\]\s+Use tabs\./);
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  // The two agents answer the first round in either order.
+  assert.deepEqual([order[0], ...order.slice(1, 3).sort(), ...order.slice(3, 8)], [
+    'judge answers', 'a answers inside its step: My view: 1000 ms, twice the slowest request.', 'b answers', 'judge reads the answers',
+    'a answers inside its step: Fine, 800 ms: b is right about the retries.', 'judge settles it', 'a answers inside its step: I will write 800.', 'a answers inside its step: Tabs it is.',
+  ]);
+  assert.deepEqual(seen.filter((x) => x.id === 'a' && (x.phase === 'answer' || x.phase === 'note')), [], 'nothing is given to a a second time');
+  assert.deepEqual(seen.filter((x) => x.id === 'judge').map((x) => x.phase).slice(0, 4), ['steer', 'followup', 'followup', 'steer']);
+  assert.match(reviews[0], /# Messages from the user during this run[\s\S]*Use 800 ms\.[\s\S]*Use tabs\./, 'the instructions stay with a for the rest of the run');
+  assert.doesNotMatch(reviews[0], /Which timeout do you propose/, 'a question does not');
+  await removeSandboxes(state.sandboxRoot);
+});
+
+test('a message handed to an agent that does not answer it inside its step reaches it when the step ends, as before', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  let arena!: Arena;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let handed = 0;
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig({ ...base, judge: null }),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase === 'propose') {
+          // Its tool takes the message, and the agent is inside a long command until the step is over.
+          req.live!(() => {
+            handed++;
+            return true;
+          });
+          await gate;
+          fix(req.cwd, 'add');
+          return ok('a first');
+        }
+        if (phase === 'note') {
+          assert.match(req.prompt, /Also fix sub\./);
+          fix(req.cwd, 'sub');
+          return ok('a with sub');
+        }
+        if (phase === 'answer') return ok('Sub is fixed too.');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: async (phase, req) => {
+        if (phase === 'propose') fix(req.cwd, 'add');
+        return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true }));
+      },
+    }, seen),
+  });
+  const running = arena.run();
+  await until(() => arena.state.agents.find((x) => x.id === 'a')!.activity === 'solving');
+  const note = arena.say('Also fix sub.', 'a')!;
+  await until(() => handed === 1);
+  assert.deepEqual([note.handed, note.waiting, note.seenBy], [['a'], ['a'], ['a']]);
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(handed, 1, 'it is not handed over a second time once the end of the step has given it');
+  assert.deepEqual(seen.filter((x) => x.id === 'a').map((x) => x.phase).slice(0, 3), ['propose', 'note', 'answer']);
+  assert.deepEqual([note.handed, note.waiting, note.replies?.map((r) => r.text)], [undefined, undefined, ['Sub is fixed too.']]);
+  assert.deepEqual(state.candidates.filter((c) => c.id === 'a').map((c) => [c.summary, c.test?.passed]), [['a with sub', 2]]);
+  await removeSandboxes(state.sandboxRoot);
+});
+
+const watching = { ...base, judge: null, watch: 'peers', watchEverySec: 0.03 };
+const nothingOff = (): TurnResult => ok('Looked at its last steps.\n\n' + json({ off: false, comment: '' }));
+
+test('with watch on, an agent at work is looked at by another: a remark reaches it inside its step, it answers and goes on, and the one who looked keeps its own lane', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const looks: TurnRequest[] = [];
+  const handed: string[] = [];
+  const stream: { agentId: string; kind: string; text: string; from?: string }[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig(watching),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase === 'watch') return nothingOff();
+        if (phase === 'propose') {
+          let open = true;
+          req.live!((text) => {
+            if (!open) return false;
+            handed.push(text);
+            const id = /number (\d+)/.exec(text)![1];
+            setTimeout(() => req.onEvent({ t: Date.now(), kind: 'text', text: `@peer ${id}\nRight: sub is not part of this. Back to add.` }), 5);
+            return true;
+          });
+          req.onEvent({ t: Date.now(), kind: 'thinking', text: 'The task says add, but sub looks wrong too. I will rewrite sub first.' });
+          req.onEvent({ t: Date.now(), kind: 'tool', text: 'Edit calc.js' });
+          fix(req.cwd, 'sub');
+          await gate;
+          open = false;
+          fix(req.cwd, 'add');
+          return ok('a first');
+        }
+        assert.ok(phase !== 'peers', 'what it answered inside its step is not put to it again');
+        return ok(json({ best: 'a', approve: true }));
+      },
+      b: async (phase, req) => {
+        if (phase === 'watch') {
+          looks.push(req);
+          return looks.length === 1 ? ok('It is rewriting sub.\n\n' + json({ off: true, comment: 'a, the task is add. You are rewriting sub, which nobody asked for.' })) : nothingOff();
+        }
+        if (phase === 'propose') fix(req.cwd, 'add');
+        return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true }));
+      },
+    }, seen),
+  });
+  arena.on('event', (e: ArenaEvent) => {
+    if (e.type === 'stream') stream.push({ agentId: e.agentId, kind: e.item.kind, text: e.item.text, from: e.item.from });
+  });
+  const running = arena.run();
+  // The remark, a's answer inside its step, and a second look that reads that answer: all while a is still solving.
+  await until(() => looks.length >= 2);
+  assert.equal(arena.state.agents.find((x) => x.id === 'a')!.activity, 'solving');
+  assert.deepEqual(arena.state.watch!.map((r) => [r.from, r.to, r.text, r.status, r.reply]), [
+    ['b', 'a', 'a, the task is add. You are rewriting sub, which nobody asked for.', 'answered', 'Right: sub is not part of this. Back to add.'],
+  ]);
+  const first = looks[0].prompt;
+  assert.match(first, /^You are b\. You and a are each working on the task below, on your own\./);
+  assert.match(first, /# The task\s+Fix add\./);
+  assert.match(first, /- thought: The task says add, but sub looks wrong too\. I will rewrite sub first\.\n- ran: Edit calc\.js/, 'the one who looks is shown the other\'s thinking and commands');
+  assert.match(first, /# Files a has changed so far[\s\S]*- `calc\.js` at `[^`]*[\\/]a[\\/]calc\.js`/, 'and where to read its files');
+  assert.doesNotMatch(first, /What was said to it in earlier looks/);
+  assert.match(looks[1].prompt, /# What was said to it in earlier looks\s+- b \(you\) said: a, the task is add\.[^\n]*\n  - a answered: Right: sub is not part of this\. Back to add\./, 'a later look reads what was said and answered');
+  assert.match(looks[1].prompt, /--- Everything below is new since it was last looked at ---\n- wrote: Right: sub is not part of this/);
+  assert.ok(looks.every((r) => r.readOnly && r.resume === undefined), 'a look changes nothing and carries on no session');
+  assert.ok(looks.every((r) => /[\\/]\.watch[\\/]b$/.test(r.cwd)), 'it runs in a folder of its own, not in anyone\'s work');
+  assert.match(handed[0], /^\[A remark for you while you work, number 1\. From b, another agent working on this task\.\]\s+b looked at what you are doing[\s\S]*You are rewriting sub[\s\S]*not an instruction[\s\S]*begins with the line `@peer 1`/);
+  assert.equal(handed.length, 1);
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.ok((state.looks ?? 0) >= 2);
+  assert.match(state.phases.find((p) => p.name === 'propose')!.note ?? '', /^the agents looked at each other's work \d+ times: 1 remark$/);
+  assert.deepEqual(stream.filter((x) => x.kind === 'peer'), [{ agentId: 'a', kind: 'peer', text: 'a, the task is add. You are rewriting sub, which nobody asked for.', from: 'b' }]);
+  assert.ok(stream.some((x) => x.agentId === 'a' && x.kind === 'text' && x.text === 'Right: sub is not part of this. Back to add.'), 'its answer is in its lane, without the mark');
+  assert.deepEqual(stream.filter((x) => x.agentId === 'b' && /look|watch/i.test(x.text)), [], 'nothing of a look is in the lane of the one who looked');
+  assert.ok(fs.readFileSync(path.join(state.runDir, 'transcripts', 'b.watch.jsonl'), 'utf8').includes('b watch'), 'it is kept in a record of its own');
+  assert.ok(seen.filter((x) => x.phase === 'review').every((x) => x.resume === `${x.id}-session`), 'the session of its own work is still the one it carries on in');
+  assert.ok(state.agents.find((x) => x.id === 'b')!.models!.some((m) => m.jobs.includes('watch')), 'what the looks cost is counted for the agent that looked');
+  await removeSandboxes(state.sandboxRoot);
+});
+
+for (const agrees of [true, false]) {
+  test(`an agent whose tool takes no message while it works reads a remark when its step ends: ${agrees ? 'it changes its result' : 'its result stands, and it says why'}`, async () => {
+    const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+    const after: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let looked = 0;
+    const arena = new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add and sub.', config: resolveConfig(watching),
+      agentFactory: factory({
+        a: async (phase, req) => {
+          if (phase === 'watch') return nothingOff();
+          if (phase === 'propose') {
+            // It keeps doing things, so there is always something new to look at.
+            const tick = setInterval(() => req.onEvent({ t: Date.now(), kind: 'tool', text: 'node check.js' }), 10);
+            await gate;
+            clearInterval(tick);
+            fix(req.cwd, 'add');
+            return ok('a first');
+          }
+          if (phase === 'peers') {
+            after.push(req.prompt);
+            if (!agrees) return ok('@stands\nSub is next on my list: nothing was forgotten.');
+            fix(req.cwd, 'sub');
+            return ok('a second');
+          }
+          return ok(json({ best: 'a', approve: true }));
+        },
+        b: async (phase, req) => {
+          if (phase === 'watch') return ++looked === 1 ? ok(json({ off: true, comment: 'You have not touched sub.' })) : nothingOff();
+          if (phase === 'propose') fix(req.cwd, 'add', 'sub');
+          return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true }));
+        },
+      }, seen),
+    });
+    const running = arena.run();
+    await until(() => arena.state.watch?.length === 1);
+    assert.deepEqual(arena.state.watch!.map((r) => [r.to, r.status]), [['a', 'waiting']], 'it cannot be reached inside its step');
+    await sleep(200);
+    assert.equal(looked, 1, 'while it has a remark it has not read, it is not looked at again');
+    release();
+    const state = await running;
+    assert.equal(state.status, 'done', state.error);
+    assert.equal(after.length, 1);
+    assert.match(after[0], /^While you were working, b looked at what you were doing and said this to you:\s+- b: You have not touched sub\.[\s\S]*not an instruction[\s\S]*begins with the line `@stands`/);
+    assert.deepEqual(seen.filter((x) => x.id === 'a' && x.phase !== 'watch').slice(0, 2).map((x) => [x.phase, x.resume]), [['propose', undefined], ['peers', 'a-session']], 'in the session of the step it just finished');
+    assert.deepEqual(state.watch!.map((r) => [r.status, r.reply, r.changed]), [agrees ? ['answered', undefined, true] : ['answered', 'Sub is next on my list: nothing was forgotten.', undefined]]);
+    assert.deepEqual(state.candidates.filter((c) => c.id === 'a').map((c) => [c.summary, c.test?.passed]), [agrees ? ['a second', 2] : ['a first', 1]]);
+    await removeSandboxes(state.sandboxRoot);
+  });
+}
+
+test('an agent that cannot take a look is no longer asked to, and the run goes on; with watch off nobody looks', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const scripts = (): Record<string, Script> => ({
+    a: async (phase, req) => {
+      if (phase === 'watch') return nothingOff();
+      if (phase === 'propose') {
+        // It keeps doing things, so there is always something new to look at.
+        const tick = setInterval(() => req.onEvent({ t: Date.now(), kind: 'tool', text: 'node check.js' }), 10);
+        await gate;
+        clearInterval(tick);
+        fix(req.cwd, 'add');
+      }
+      return ok(phase === 'propose' ? 'a first' : json({ best: 'a', approve: true }));
+    },
+    b: async (phase, req) => {
+      if (phase === 'watch') return { ok: false, text: '', error: 'no such model' };
+      if (phase === 'propose') fix(req.cwd, 'add');
+      return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true }));
+    },
+  });
+  const arena = new Arena({ workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig(watching), agentFactory: factory(scripts(), seen) });
+  const running = arena.run();
+  await until(() => arena.state.log.some((l) => /could not look at the others twice in a row \(no such model\)/.test(l.text)));
+  await sleep(150);
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(seen.filter((x) => x.id === 'b' && x.phase === 'watch').length, 2, 'two failed looks, and no third');
+  assert.deepEqual([state.looks, state.watch, state.agents.find((x) => x.id === 'b')!.status], [0, undefined, 'done']);
+  await removeSandboxes(state.sandboxRoot);
+
+  const off: typeof seen = [];
+  let open!: () => void;
+  const wait = new Promise<void>((r) => (open = r));
+  const quiet = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix add.', config: resolveConfig({ ...watching, watch: 'off' }),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase === 'propose') {
+          await wait;
+          fix(req.cwd, 'add');
+        }
+        return ok(phase === 'propose' ? 'a first' : json({ best: 'a', approve: true }));
+      },
+      b: scripts().b,
+    }, off),
+  });
+  const going = quiet.run();
+  await until(() => quiet.state.candidates.some((c) => c.id === 'b' && c.status === 'ready'));
+  await sleep(150);
+  open();
+  const ended = await going;
+  assert.equal(ended.status, 'done', ended.error);
+  assert.deepEqual([off.filter((x) => x.phase === 'watch').length, ended.looks, ended.watch], [0, undefined, undefined]);
+  await removeSandboxes(ended.sandboxRoot);
+});
+
+test('a plan\'s usage limit is a failed step, not a reply: said once, not tried again, and nothing more is asked of that account in the run', async () => {
+  for (const said of ['You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)', 'You\'ve hit your weekly limit', 'Claude AI usage limit reached|1797500000', 'You\'ve hit your usage limit. Upgrade to Pro or try again in 3 hours.', 'You have reached your usage limit']) {
+    assert.ok(limitReached(said), said);
+  }
+  for (const said of ['429 rate limit exceeded, retry in 2s', 'You exceeded your rate limit', 'the output hit the token limit', 'model not found', 'timed out after 60 s']) assert.ok(!limitReached(said), said);
+
+  // Claude Code ends a turn the limit cut off as a success whose reply is the notice.
+  const scratch = runsDir();
+  const cut = await createAgent({
+    id: 'c', type: 'claude', env: { ANTHROPIC_API_KEY: null },
+    command: fakeCli([
+      { type: 'assistant', session_id: 's', message: { content: [{ type: 'text', text: 'Waiting on the five background reviews.' }] } },
+      { type: 'result', subtype: 'success', is_error: false, result: 'You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)', session_id: 's', total_cost_usd: 86.53 },
+    ]),
+  }).run({ prompt: 'hello', cwd: scratch, readOnly: true, timeoutMs: 20000, signal: new AbortController().signal, workspace: scratch, scratchDir: scratch, onEvent: () => undefined });
+  assert.deepEqual([cut.ok, cut.text, cut.error, cut.usage?.costUsd], [false, '', 'You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)', 86.53]);
+
+  // In a run: the seat that met the limit and the judge are the same tool on the same account.
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+    config: resolveConfig({ ...base, limits: { retries: 1 }, agents: [{ id: 'a', type: 'claude' }, { id: 'b', type: 'custom', command: 'x' }], judge: { id: 'judge', type: 'claude' } }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        if (phase === 'propose') {
+          fix(req.cwd, 'add', 'sub');
+          return ok('a first');
+        }
+        return { ok: false, text: '', error: 'You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)' };
+      },
+      b: (phase, req) => {
+        if (phase === 'propose') fix(req.cwd, 'mul');
+        return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true }));
+      },
+      judge: () => {
+        throw new Error('the judge runs on the account that is out, so it is not called');
+      },
+    }, seen),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(seen.filter((x) => x.id !== 'b').map((x) => [x.id, x.phase]), [['a', 'propose'], ['a', 'review']], 'one failed call: no second try, and no later step is started on that account');
+  assert.deepEqual(state.log.filter((l) => /used up what the plan allows/.test(l.text)).map((l) => [l.level, l.text]), [
+    ['warn', 'a and judge have used up what the plan allows for now (You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)). Nothing more is asked of them in this run. The others carry on.'],
+  ]);
+  assert.deepEqual([state.verdict?.winner, state.verdict?.decidedBy], ['a', 'scoreboard'], 'what was finished before the limit still counts');
+  await removeSandboxes(state.sandboxRoot);
 });

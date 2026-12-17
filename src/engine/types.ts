@@ -5,7 +5,7 @@ export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discu
 /** How strong a model a step needs. */
 export type Tier = 'strong' | 'balanced' | 'cheap';
 /** The kinds of work an agent turn can be. */
-export type Job = 'ask' | 'propose' | 'review' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
+export type Job = 'ask' | 'propose' | 'watch' | 'review' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
 
 export interface ModelChoice {
   /** Empty: the CLI's default model. */
@@ -38,6 +38,12 @@ export interface AgentConfig {
    * automatically. `restricted`: files and shell in its copy only.
    */
   access?: 'full' | 'restricted';
+  /**
+   * May start subagents of its own (Claude Code's Agent and Workflow tools, Codex's multi-agent
+   * mode). Default: the run's `subagents`, which is off: every helper runs on the seat's own model
+   * beside it, and a handful of them can use up a plan's limit in minutes.
+   */
+  subagents?: boolean;
   /** Executable. Defaults: `claude`, `codex`. Required for `custom`. */
   command?: string;
   /**
@@ -136,6 +142,20 @@ export interface ArenaConfig {
    * that goes in circles, so there it still stops after `UNWATCHED_TALK_LIMIT` messages.
    */
   talkLimit: number;
+  /**
+   * While each agent works on its own result, the others look at what it is doing. `peers`: every
+   * `watchEverySec` one of the other agents is shown its latest thinking, commands and changed
+   * files, and tells it when it is going off course. The agent answers and goes on. `off`
+   * (default): nobody sees another's work before the reviews.
+   */
+  watch: 'off' | 'peers';
+  /** With `watch`: how long after one round of looks the next one starts, in seconds. */
+  watchEverySec: number;
+  /**
+   * Whether an agent may start subagents of its own. false (default): each seat is one agent. A
+   * seat's own `subagents` wins over this.
+   */
+  subagents: boolean;
   /** Put the winning result on a new branch of the project when the run ends (git projects only). */
   branch: boolean;
   /**
@@ -153,6 +173,11 @@ export interface Usage {
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
+  /**
+   * The part of `costUsd` that ran on a subscription login. It is the agent's own estimate at API
+   * prices: it counts against the plan's limits and nobody is charged that amount.
+   */
+  planUsd?: number;
   turns: number;
 }
 
@@ -161,9 +186,33 @@ export interface StreamItem {
   /**
    * `thinking`: the model's reasoning, as far as its CLI gives it out. `user`: a message the user
    * sent during the run. `judge`: what the judge put to this agent on the user's behalf. `phase`: the start of a turn.
+   * `peer`: what another agent said to this one after looking at its work.
    */
-  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user' | 'judge';
+  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user' | 'judge' | 'peer';
   text: string;
+  /** For `peer`: the id of the agent that said it. */
+  from?: string;
+}
+
+/** What one agent said to another after looking at its work, while both were still on their own result. */
+export interface PeerRemark {
+  id: number;
+  t: number;
+  /** Agent id of the one who looked. */
+  from: string;
+  /** Agent id of the one whose work it is about. */
+  to: string;
+  text: string;
+  /**
+   * `waiting`: the agent reads it when the step it is on ends. `handed`: it is in front of the agent
+   * now. `answered`: the agent dealt with it. `missed`: its step ended without it.
+   */
+  status: 'waiting' | 'handed' | 'answered' | 'missed';
+  /** What the agent said back, in its own words. */
+  reply?: string;
+  repliedAt?: number;
+  /** It read the remark when its step ended, and changed its result for it. */
+  changed?: boolean;
 }
 
 /** Something the user said while the run was going. */
@@ -189,6 +238,8 @@ export interface UserNote {
   ask?: boolean;
   /** Agents that still owe the user an answer to this message. */
   waiting?: string[];
+  /** Agents that were handed it inside the step they are on, and have not answered yet. */
+  handed?: string[];
   /** The answers, in the order they came. */
   replies?: NoteReply[];
   /** What the judge did about it besides answering. */
@@ -228,6 +279,12 @@ export interface TurnRequest {
    * a mode that is not available). It goes to the run's notes, once, and not into the agent's lane.
    */
   onNotice?: (text: string) => void;
+  /**
+   * Called by an adapter whose tool can take a message while a turn is running, as soon as the
+   * turn can take one. `put` hands the text to the running turn and says whether it was taken;
+   * once the turn's reply is in, it is not. An adapter that cannot do this never calls it.
+   */
+  live?: (put: (text: string) => boolean) => void;
 }
 
 export interface TurnResult {
@@ -441,6 +498,10 @@ export interface RunState {
   kind?: 'talk';
   /** What the agents said to each other, and what the user said to them meanwhile, in order. */
   talk?: TalkMessage[];
+  /** With `watch`: what the agents said to each other about work in progress, in order. */
+  watch?: PeerRemark[];
+  /** With `watch`: how many times one agent has looked at another's work so far. */
+  looks?: number;
   /** How that conversation ended: nobody had more to add, the limit was reached, the user or the judge closed it. */
   talkEnd?: { how: 'settled' | 'limit' | 'user' | 'judge'; why?: string };
   /** What came of a discussion the user started, as the judge summed it up. `act`: the instruction that would carry it out. */

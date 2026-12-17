@@ -13,6 +13,9 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   maxRounds: 2,
   discussion: 'unlimited',
   talkLimit: 0,
+  watch: 'off',
+  watchEverySec: 180,
+  subagents: false,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
   writeup: true,
@@ -33,6 +36,11 @@ export const SAMPLE_CONFIG = {
   discussion: 'unlimited',
   '// talkLimit': 'Stops a conversation that has no limit of its own after this many messages. 0: no stop (the agents, the judge or you end it).',
   talkLimit: 0,
+  '// watch': 'While the agents work, each on its own: "peers" has them look at each other every watchEverySec seconds and say so when one is going off course. "off": nobody sees another\'s work before the reviews.',
+  watch: 'off',
+  watchEverySec: 180,
+  '// subagents': 'false: each seat is one agent. true: an agent may start subagents of its own, each on the seat\'s model; several at once can use up a plan\'s limit in minutes.',
+  subagents: false,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
   lead: 'auto',
   '// routing': 'For seats whose model is "auto": how strong a model each step gets (strong, balanced, cheap).',
@@ -74,6 +82,7 @@ function checkAgent(raw: unknown, where: string): AgentConfig {
   if (raw.access !== undefined && raw.access !== 'full' && raw.access !== 'restricted') {
     throw new Error(`${where} (${id}): "access" must be "full" or "restricted"`);
   }
+  if (raw.subagents !== undefined && typeof raw.subagents !== 'boolean') throw new Error(`${where} (${id}): "subagents" must be true or false`);
   const agent = { ...(raw as unknown as AgentConfig) };
   if (raw.tiers !== undefined) {
     if (!isObject(raw.tiers)) throw new Error(`${where} (${id}): "tiers" must be an object`);
@@ -167,7 +176,13 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   if (typeof talkLimit !== 'number' || !Number.isInteger(talkLimit) || talkLimit < 0 || talkLimit === 1 || talkLimit > 10000) {
     throw new Error('"talkLimit" must be 0 (no stop) or a whole number from 2 to 10000');
   }
-  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, lead, routing, writeup, branch, apply, test, sandbox, limits };
+  const watch = r.watch ?? d.watch;
+  if (watch !== 'off' && watch !== 'peers') throw new Error('"watch" must be "off" or "peers"');
+  const watchEverySec = r.watchEverySec ?? d.watchEverySec;
+  if (typeof watchEverySec !== 'number' || !(watchEverySec > 0) || watchEverySec > 86400) throw new Error('"watchEverySec" must be a number of seconds above 0');
+  const subagents = r.subagents ?? d.subagents;
+  if (typeof subagents !== 'boolean') throw new Error('"subagents" must be true or false');
+  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, watch, watchEverySec, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }
 
 /** Read `<workspace>/.arena.json`; a missing file means defaults. */

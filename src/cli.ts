@@ -29,6 +29,12 @@ Options for run:
   --rounds <n>          merge/vote rounds
   --discuss <n>         after the reviews the agents talk to each other, one at a time: at most n
                         messages each, or "unlimited" (the default); 0 turns it off
+  --watch               while the agents work, each on its own, they look at each other: one is
+                        shown what another is thinking and doing, and tells it when it is going
+                        off course (needs two agents; "watch": "peers" in the config)
+  --watch-every <sec>   with --watch: seconds between two rounds of looks (default: 180)
+  --subagents           let an agent start subagents of its own (off by default: each helper runs
+                        on the seat's model, and several at once use up a plan's limit fast)
   --talk                the agents discuss the prompt among themselves and the judge sums it up;
                         nothing is built (needs two agents)
   --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
@@ -47,7 +53,7 @@ Options for run:
 function parse(argv: string[]): { cmd: string; rest: string[]; flags: Map<string, string | true> } {
   const flags = new Map<string, string | true>();
   const rest: string[] = [];
-  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach']);
+  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach', 'watch-every']);
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -78,6 +84,15 @@ function printDetection(d: Detection): void {
   }
   for (const u of d.unsupported) console.log(`${'-'.padEnd(10)} ${u.label} is installed but cannot take part: ${u.reason}`);
   if (!d.providers.length) console.log('No agent tool was found.');
+}
+
+/** A cost for the list of models used: an amount on a subscription login is an estimate, not a charge. */
+function costWords(u: { costUsd: number; planUsd?: number }): string {
+  if (!u.costUsd) return '';
+  const plan = u.planUsd ?? 0;
+  if (plan >= u.costUsd - 0.005) return `, about $${u.costUsd.toFixed(2)} at API prices (on your plan, not billed)`;
+  if (plan >= 0.005) return `, $${u.costUsd.toFixed(2)} (about $${plan.toFixed(2)} of it on your plan, not billed)`;
+  return `, $${u.costUsd.toFixed(2)}`;
 }
 
 async function main(): Promise<number> {
@@ -151,6 +166,13 @@ async function main(): Promise<number> {
     const v = String(flags.get('discuss')).trim().toLowerCase();
     config.discussion = v === 'unlimited' ? 'unlimited' : Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
   }
+  if (flags.has('subagents')) config.subagents = true;
+  if (flags.has('watch')) config.watch = 'peers';
+  if (flags.has('watch-every')) {
+    const sec = Number(flags.get('watch-every'));
+    if (!(sec > 0)) throw new Error('--watch-every takes a number of seconds above 0');
+    config.watchEverySec = sec;
+  }
   if (flags.has('no-judge')) config.judge = null;
   if (flags.has('no-writeup')) config.writeup = false;
   if (flags.has('no-branch')) config.branch = false;
@@ -214,8 +236,11 @@ async function main(): Promise<number> {
     }
     if (e.type === 'stream') {
       if (quiet && e.item.kind !== 'phase' && e.item.kind !== 'error') return;
-      const text = e.item.kind === 'text' ? e.item.text : e.item.text.split('\n')[0].slice(0, 220);
-      console.log(`[${e.agentId}] ${e.item.kind === 'text' ? '' : e.item.kind + ': '}${text}`);
+      // What another agent says about this one's work is read whole, like a message of its own.
+      const whole = e.item.kind === 'text' || e.item.kind === 'peer';
+      const text = whole ? e.item.text : e.item.text.split('\n')[0].slice(0, 220);
+      const lead = e.item.kind === 'text' ? '' : e.item.kind === 'peer' ? `${e.item.from ?? 'another agent'}, after looking at its work: ` : e.item.kind + ': ';
+      console.log(`[${e.agentId}] ${lead}${text}`);
       return;
     }
     for (const p of e.state.phases) {
@@ -266,7 +291,7 @@ async function main(): Promise<number> {
       if (!r.ok) return 1;
     }
   }
-  const used = state.agents.flatMap((a) => (a.models ?? []).map((m) => `  ${a.id.padEnd(24)} ${m.model.padEnd(24)} ${m.jobs.join(', ')}: ${m.usage.turns} turn${m.usage.turns === 1 ? '' : 's'}${m.usage.costUsd ? `, $${m.usage.costUsd.toFixed(2)}` : ''}`));
+  const used = state.agents.flatMap((a) => (a.models ?? []).map((m) => `  ${a.id.padEnd(24)} ${m.model.padEnd(24)} ${m.jobs.join(', ')}: ${m.usage.turns} turn${m.usage.turns === 1 ? '' : 's'}${costWords(m.usage)}`));
   if (used.length) console.log(`\nModels used:\n${used.join('\n')}`);
   console.log(`\nSandboxes: ${state.sandboxRoot}`);
   return state.status === 'done' ? 0 : 1;

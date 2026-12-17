@@ -6,10 +6,10 @@ import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { tail } from './proc';
 import {
-  answerPrompt, intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, writeupPrompt,
+  answerPrompt, handPrompt, intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
-import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, modelRefused, sameChoice } from './routing';
+import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitReached, modelRefused, sameChoice } from './routing';
 import {
   branchSlug, createSandbox, defaultSandboxRoot, discardChanges as dropNow, folderOf, hasChanges as dirtyNow, isShared, markBase, pathIn, peek, resultBranch, runIn,
   sandboxExists, shareable, snapshot as recordNow,
@@ -21,7 +21,7 @@ import type {
   Attached,
   Attachment,
   Agent, AgentConfig, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
-  NoteReply, RunState, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+  NoteReply, PeerRemark, RunState, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
 export interface ArenaOptions {
@@ -92,6 +92,14 @@ const STEP_WORDS: Record<PhaseName, string> = {
   writeup: 'the commit message is written',
 };
 
+/** What an agent does in a step, as far as another agent looking at it is concerned. */
+const ACTS = new Set<StreamItem['kind']>(['text', 'thinking', 'tool', 'result']);
+/** A look at another agent is a short turn: it does not get the time a step of the run gets. */
+const LOOK_TIMEOUT_SEC = 300;
+
+/** Seats that draw on one account's allowance: the same tool run the same way. A custom agent stands for itself. */
+const accountOf = (a: AgentConfig): string => (a.type === 'custom' ? `custom:${a.id}` : `${a.type}:${a.command ?? ''}`);
+
 class Stopped extends Error {
   constructor() {
     super('stopped');
@@ -121,7 +129,7 @@ export function newRunId(now = new Date()): string {
   return `${stamp}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-const emptyUsage = (): Usage => ({ inputTokens: 0, outputTokens: 0, costUsd: 0, turns: 0 });
+const emptyUsage = (): Usage => ({ inputTokens: 0, outputTokens: 0, costUsd: 0, planUsd: 0, turns: 0 });
 
 /**
  * One run: every agent proposes in its own copy, the harness scores each proposal, the agents
@@ -181,8 +189,22 @@ export class Arena extends EventEmitter {
    * said its result has to change for. An instruction that reaches one of them reworks its result.
    */
   private readonly standby = new Map<string, UserNote[]>();
+  /** Agents inside a step whose tool takes a message while it works: how to hand it one. */
+  private readonly live = new Map<string, (text: string) => boolean>();
+  /** What an agent was handed inside its step and has not answered yet, by the message's number. */
+  private readonly handed = new Map<string, Map<number, { note: UserNote; marked: boolean; done: (answer: string | undefined) => void }>>();
   /** The user asked for the conversation to be closed. */
   private wrap = false;
+  /** Agents inside the step that makes their own result, and when each began it. Only these are looked at by the others. */
+  private readonly building = new Map<string, number>();
+  /** When each agent was last looked at by another. */
+  private readonly looked = new Map<string, number>();
+  /** Remarks handed to an agent inside its step and not answered yet, by agent. */
+  private readonly offered = new Map<string, Set<number>>();
+  /** Accounts that have used up what their plan allows, with what the tool said. Their seats are not called again in this run. */
+  private readonly spent = new Map<string, string>();
+  /** How many looks in a row each agent could not take. */
+  private readonly lookFails = new Map<string, number>();
 
   constructor(opts: ArenaOptions) {
     super();
@@ -202,7 +224,8 @@ export class Arena extends EventEmitter {
     if (!opts.prompt.trim()) throw new Error('The prompt is empty');
     const factory = opts.agentFactory ?? createAgent;
     const all = [...this.contestants, ...(this.judge ? [this.judge] : [])];
-    for (const a of all) this.agents.set(a.id, factory(a));
+    // A seat that does not say whether it may start subagents goes by the run's setting.
+    for (const a of all) this.agents.set(a.id, factory(a.subagents === undefined && this.config.subagents ? { ...a, subagents: true } : a));
 
     const id = opts.runId ?? newRunId();
     const testCommand = this.config.mode === 'solve' ? this.config.test.command : '';
@@ -310,6 +333,9 @@ export class Arena extends EventEmitter {
         // step takes it into that step first, as any agent does.
         if (judge && who.includes(judge) && this.agentState(judge).status !== 'working') note.seenBy.push(judge);
         this.expect(note, who);
+        // The judge answers what is said to everyone. An agent that can be reached inside its step
+        // still gets it now, and not only when that step ends.
+        if (target === 'all' && judge) for (const id of this.taking()) this.slip(note, id);
       }
       this.changed();
     };
@@ -365,6 +391,65 @@ export class Arena extends EventEmitter {
     }
   }
 
+  /**
+   * Hand a message to an agent that is inside a step, where its tool can take one. It reads it as
+   * soon as the command it is running ends, and answers in a message of its own before it goes on.
+   * undefined when it could not be handed over, or the step ended before the agent answered: the
+   * message then reaches it as it always did, when the step ends.
+   */
+  private hand(note: UserNote, agentId: string): Promise<string | undefined> {
+    const put = this.live.get(agentId);
+    if (!put) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const mine = this.handed.get(agentId) ?? new Map<number, { note: UserNote; marked: boolean; done: (answer: string | undefined) => void }>();
+      this.handed.set(agentId, mine);
+      // An instruction that was handed over has been given: the end of the step must not give it again.
+      const marked = !note.ask && !note.seenBy.includes(agentId);
+      const body = note.attachedText ? `${note.text}\n\n${note.attachedText}` : note.text;
+      mine.set(note.id, { note, marked, done: resolve });
+      if (!put(handPrompt(this.ctx, { id: note.id, from: note.via, message: body, ask: note.ask === true }))) {
+        mine.delete(note.id);
+        resolve(undefined);
+        return;
+      }
+      if (marked) note.seenBy.push(agentId);
+      if (!(note.handed ??= []).includes(agentId)) note.handed.push(agentId);
+      this.changed();
+    });
+  }
+
+  /** No longer waiting for the agent's answer to a message it was handed. */
+  private static unmark(note: UserNote, agentId: string): void {
+    note.handed = (note.handed ?? []).filter((x) => x !== agentId);
+    if (!note.handed.length) delete note.handed;
+  }
+
+  /** The agent's step is over: what it was handed and did not answer goes to it the usual way. */
+  private unhand(agentId: string): void {
+    const mine = this.handed.get(agentId);
+    if (!mine) return;
+    this.handed.delete(agentId);
+    for (const h of mine.values()) {
+      if (h.marked) h.note.seenBy = h.note.seenBy.filter((x) => x !== agentId);
+      Arena.unmark(h.note, agentId);
+      h.done(undefined);
+    }
+    this.changed();
+  }
+
+  /** Hand over what was said to everyone, with nobody waiting for the answer. What the agent says back is shown under the message. */
+  private slip(note: UserNote, agentId: string): void {
+    if (!this.live.has(agentId) || note.seenBy.includes(agentId)) return;
+    const p: Promise<void> = this.hand(note, agentId)
+      .then((text) => {
+        if (!text) return;
+        (note.replies ??= []).push({ t: Date.now(), by: agentId, text });
+        this.changed();
+      })
+      .finally(() => this.answering.delete(p));
+    this.answering.add(p);
+  }
+
   /** The agent's folder, once it has one. undefined when it will not get one in this run. */
   private async placeOf(id: string): Promise<string | undefined> {
     for (;;) {
@@ -377,11 +462,13 @@ export class Arena extends EventEmitter {
   }
 
   /**
-   * One agent's answer to something said during the run. It is a turn of its own, beside the
-   * run's steps: the judge, who has nothing to do while the agents work, answers at once; an agent
-   * in the middle of a step answers when that step ends. Nothing the turn writes is kept.
+   * One agent's answer to something said during the run. The judge, who has nothing to do while
+   * the agents work, answers at once, in a turn of its own beside the run's steps. An agent in the
+   * middle of a step answers inside that step where its tool can take a message while it works;
+   * otherwise in a turn of its own when the step ends. Nothing such a turn writes is kept.
+   * `again`: the judge asked to see the agents' answers to what it put to them, and they are in.
    */
-  private async reply(note: UserNote, agentId: string): Promise<void> {
+  private async reply(note: UserNote, agentId: string, again = false): Promise<void> {
     const judge = this.judge?.id === agentId;
     const settle = (text: string, failed = false): void => {
       note.waiting = (note.waiting ?? []).filter((x) => x !== agentId);
@@ -397,7 +484,30 @@ export class Arena extends EventEmitter {
     try {
       const dir = await this.placeOf(agentId);
       if (!dir) return settle(this.aborter.signal.aborted ? stopped : 'It is not taking part in this run, so it did not answer.', true);
-      const result = await alone(dir, async () => {
+      // While this waits for the agent's step to end, the agent may become reachable inside the step.
+      let inside: string | undefined;
+      let turned = false;
+      /** Settles only when the agent answered inside its step. */
+      const answered = new Promise<undefined>((resolve) => {
+        if (judge) return;
+        void (async (): Promise<void> => {
+          while (!turned && !this.aborter.signal.aborted) {
+            // An instruction the agent has been given already (at the end of a step) is not handed to it again.
+            if (this.live.has(agentId) && !(!note.ask && note.seenBy.includes(agentId))) {
+              const said = await this.hand(note, agentId);
+              if (said !== undefined) {
+                inside = said;
+                resolve(undefined);
+                return;
+              }
+            }
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        })();
+      });
+      const turn = alone(dir, async () => {
+        if (inside !== undefined) return undefined;
+        turned = true;
         this.check();
         // Unsaved work in the folder is the agent's own; only a folder that was clean is put back.
         const clean = !(await dirtyNow(dir));
@@ -405,15 +515,23 @@ export class Arena extends EventEmitter {
         const text = note.attachedText ? `${note.text}\n\n${note.attachedText}` : note.text;
         decides = !judge && !note.ask && this.standby.has(agentId) && !note.seenBy.includes(agentId);
         const prompt = judge
-          ? steerPrompt(this.ctx, await this.picture(note, text))
+          ? steerPrompt(this.ctx, await this.picture(note, text, again))
           : answerPrompt(this.ctx, {
             self: agentId, from: note.via, message: text, ask: note.ask === true, taken: note.seenBy.includes(agentId), mayRework: decides,
             result: [...this.state.candidates].reverse().find((c) => c.author === agentId && c.status === 'ready')?.summary,
           });
-        const r = await this.turnNow(agentId, job, note.via ? 'answering what the judge put to it' : 'answering your message', prompt, dir, true, true);
+        const what = again ? 'reading what the agents answered' : note.via ? 'answering what the judge put to it' : 'answering your message';
+        const r = await this.turnNow(agentId, job, what, prompt, dir, true, true);
         if (clean) await dropNow(dir).catch(() => false);
         return r;
       });
+      // Whichever comes first: its answer from inside the step, or its turn once the step is over.
+      const result = await Promise.race([turn, answered]);
+      if (!result) {
+        // The turn that was waiting for the folder finds the answer in and does nothing.
+        void turn.catch(() => undefined);
+        return settle((inside ?? '').trim() || '(It sent an empty answer.)');
+      }
       if (!result.ok) {
         // It could not say whether its finished result has to change, so it takes the message into it.
         if (decides) {
@@ -430,23 +548,49 @@ export class Arena extends EventEmitter {
       }
       if (!judge) return settle(result.text.trim() || '(It sent an empty answer.)');
       const j = extractJson(result.text) ?? {};
-      let told = 0;
-      for (const t of Array.isArray(j.tell) ? j.tell : []) {
+      const tell: { to: string; text: string; ask: boolean }[] = [];
+      // As the run ends nothing more is put to the agents: the verdict is next.
+      for (const t of Array.isArray(j.tell) && !this.closing ? j.tell : []) {
         if (!t || typeof t !== 'object') continue;
         const { to, message, kind } = t as Record<string, unknown>;
         const target = to === 'all' ? 'all' : this.taking().find((id) => id === to);
         if (!target || typeof message !== 'string' || !message.trim()) continue;
-        this.relay(note, target, message.trim(), kind === 'ask');
-        told++;
+        tell.push({ to: target, text: message.trim(), ask: kind === 'ask' });
       }
       if (asBool(j.wrap) === true && this.wrapUp()) (note.did ??= {}).wrapped = true;
       const stop = asBool(j.stop) === true;
       if (stop) (note.did ??= {}).stopped = true;
-      settle(withoutJson(result.text).trim() || (typeof j.reply === 'string' ? j.reply.trim() : '') || (told ? 'I have put it to the agents.' : '(The judge sent an empty answer.)'));
+      // Its answer first, then what it puts to the agents: that is the order the user reads them in.
+      settle(withoutJson(result.text).trim() || (typeof j.reply === 'string' ? j.reply.trim() : '') || (tell.length ? 'I have put it to the agents.' : '(The judge sent an empty answer.)'));
+      for (const t of tell) this.relay(note, t.to, t.text, t.ask);
       if (stop) this.stop();
+      else if (tell.length && asBool(j.followUp) === true) this.backTo(note);
     } catch (e) {
       settle(e instanceof Stopped || this.aborter.signal.aborted ? stopped : `It could not answer: ${(e as Error).message}`, true);
     }
+  }
+
+  /**
+   * The judge asked to see what the agents answer to what it put to them. When all of it is in, it
+   * gets another turn on the user's message: it tells the user what came of it, and may put the next
+   * thing to the agents. That is how the agents exchange views while each goes on with its work.
+   */
+  private backTo(note: UserNote): void {
+    const judge = this.judge!.id;
+    const owed = (): boolean => this.state.notes.some((n) => n.about === note.id && n.waiting?.length);
+    const p: Promise<void> = (async (): Promise<void> => {
+      while (owed()) {
+        if (this.aborter.signal.aborted || this.state.status !== 'running') return;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (this.aborter.signal.aborted || this.state.status !== 'running') return;
+      note.waiting = [...(note.waiting ?? []), judge];
+      this.changed();
+      await this.reply(note, judge, true);
+    })()
+      .catch(() => undefined)
+      .finally(() => this.answering.delete(p));
+    this.answering.add(p);
   }
 
   /** What the judge puts to an agent after the user wrote to the judge. The agent answers the user itself. */
@@ -472,7 +616,7 @@ export class Arena extends EventEmitter {
   }
 
   /** The run as it stands, for the judge to look at before it answers the user. */
-  private async picture(note: UserNote, message: string): Promise<SteerInputs> {
+  private async picture(note: UserNote, message: string, again = false): Promise<SteerInputs> {
     const one = (text: string, n: number): string => {
       const flat = text.replace(/\s+/g, ' ').trim();
       return flat.length > n ? `${flat.slice(0, n)}…` : flat;
@@ -490,6 +634,7 @@ export class Arena extends EventEmitter {
         id: a.id,
         status: a.status === 'working' ? 'working' : a.status === 'failed' ? 'failed' : 'not working right now',
         activity: a.activity,
+        reads: a.status !== 'working' ? undefined : this.live.has(a.id) ? 'inside' : 'after',
         recent: (this.recent.get(a.id) ?? []).slice(-16).map((i) => `${i.kind}: ${one(i.text, 400)}`),
         result: c ? `${c.summary}${c.test ? `\n\nTests: ${c.test.passed} of ${c.test.total} passed.` : ''}` : undefined,
         files: seen.files,
@@ -505,7 +650,13 @@ export class Arena extends EventEmitter {
       .filter((n) => n.id !== note.id && !n.via && !n.inTalk)
       .slice(-8)
       .map((n) => ({ to: n.to, text: n.text, replies: answers(n) }));
-    return { step, agents, talking: this.speakers !== undefined, thread: this.state.talk ?? [], earlier, message, toAll: note.to === 'all' };
+    const back = again
+      ? {
+        said: (note.replies ?? []).filter((r) => r.by === this.judge?.id && !r.failed).map((r) => r.text),
+        put: this.state.notes.filter((x) => x.about === note.id).map((x) => ({ to: x.to, ask: x.ask === true, text: x.text, replies: (x.replies ?? []).filter((r) => !r.auto).map((r) => ({ by: r.by, text: r.text })) })),
+      }
+      : undefined;
+    return { step, agents, talking: this.speakers !== undefined, thread: this.state.talk ?? [], earlier, message, toAll: note.to === 'all', back, last: again && this.closing };
   }
 
   // ---------------------------------------------------------------- plumbing
@@ -539,8 +690,30 @@ export class Arena extends EventEmitter {
   }
 
   private push(agentId: string, item: StreamItem): void {
+    // An agent answers what it was handed inside its step in a message that begins with `@answer <number>`.
+    const mark = item.kind === 'text' ? /^\s*[`*]*@answer\s+#?(\d+)[`*]*[ \t]*:?[ \t]*/i.exec(item.text) : null;
+    const owed = mark ? this.handed.get(agentId)?.get(Number(mark[1])) : undefined;
+    if (mark && owed) {
+      const answer = item.text.slice(mark[0].length).trim();
+      item = { ...item, text: answer || item.text };
+      this.handed.get(agentId)!.delete(Number(mark[1]));
+      Arena.unmark(owed.note, agentId);
+      owed.done(answer);
+    }
+    // And what another agent said about its work in one that begins with `@peer <number>`.
+    const peer = item.kind === 'text' ? /^\s*[`*]*@peer\s+#?(\d+)[`*]*[ \t]*:?[ \t]*/i.exec(item.text) : null;
+    const remark = peer ? this.state.watch?.find((r) => r.id === Number(peer[1]) && r.to === agentId && r.status !== 'answered') : undefined;
+    if (peer && remark) {
+      const answer = item.text.slice(peer[0].length).trim();
+      item = { ...item, text: answer || item.text };
+      remark.status = 'answered';
+      remark.reply = answer || undefined;
+      remark.repliedAt = Date.now();
+      this.offered.get(agentId)?.delete(remark.id);
+      this.changed();
+    }
     const clipped = item.text.length > 20000 ? { ...item, text: item.text.slice(0, 20000) + '\n… (cut)' } : item;
-    if (item.kind !== 'user' && item.kind !== 'judge') {
+    if (item.kind !== 'user' && item.kind !== 'judge' && item.kind !== 'peer') {
       const last = this.recent.get(agentId) ?? [];
       last.push(clipped);
       if (last.length > 40) last.shift();
@@ -552,6 +725,15 @@ export class Arena extends EventEmitter {
       /* the live view still gets it */
     }
     this.emit('event', { type: 'stream', agentId, item: clipped } satisfies ArenaEvent);
+  }
+
+  /** What happens in a look at another agent is kept in a record of its own: an agent's lane shows its own work only. */
+  private aside(agentId: string, item: StreamItem): void {
+    try {
+      fs.appendFileSync(path.join(this.state.runDir, 'transcripts', `${agentId}.watch.jsonl`), JSON.stringify({ ...item, text: item.text.slice(0, 20000) }) + '\n');
+    } catch {
+      /* the look goes on without its record */
+    }
   }
 
   private check(): void {
@@ -596,15 +778,27 @@ export class Arena extends EventEmitter {
 
   /** One agent turn, with retries. Never throws for an agent failure; throws only when the run was stopped. */
   private turn(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean): Promise<TurnResult> {
-    return alone(cwd, () => this.turnNow(agentId, job, what, prompt, cwd, readOnly));
+    return alone(cwd, async () => {
+      if (job !== 'propose') return this.turnNow(agentId, job, what, prompt, cwd, readOnly);
+      // Its own result is in the making: with `watch` on, this is when the others look at it.
+      this.building.set(agentId, Date.now());
+      try {
+        return await this.turnNow(agentId, job, what, prompt, cwd, readOnly);
+      } finally {
+        this.building.delete(agentId);
+        this.unread(agentId);
+      }
+    });
   }
 
   /**
    * The turn itself; whoever calls it has the folder to itself. `beside`: an answer to the user,
    * not a step of the run. It leaves the agent's state as it found it, and what the user said is
-   * in its prompt already.
+   * in its prompt already. `look`: one agent looking at another's work. Nothing of it is shown in
+   * the lane of the agent that looks, it carries on no session and starts none, it is tried once,
+   * and it ends when `look.signal` does.
    */
-  private async turnNow(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean, beside = false): Promise<TurnResult> {
+  private async turnNow(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean, beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
     this.check();
     const agent = this.agents.get(agentId)!;
     // A seat on auto takes the model this kind of step calls for; any other seat keeps its own.
@@ -614,7 +808,7 @@ export class Arena extends EventEmitter {
     let pick = chooseFor(agent.config, job, this.config.routing, refused) ?? (this.fellBack.has(agentId) ? fallbackFor(agent.config, job, this.config.routing, refused) : undefined);
     const using = (): string => (pick ? describeChoice(pick.choice) : describeChoice(own));
     const announce = (): void => {
-      if (!pick) return;
+      if (!pick || look) return;
       this.agentState(agentId).using = describeChoice(pick.choice);
       const why = this.fellBack.has(agentId) ? `in place of the ${describeChoice(own)}, which this account cannot use` : `the ${pick.tier} model of this seat`;
       this.stream(agentId, 'info', `${JOB_LABEL[job]}: ${describeChoice(pick.choice)} (${why})`);
@@ -624,10 +818,11 @@ export class Arena extends EventEmitter {
     fs.writeFileSync(base + '.prompt.md', prompt);
     const was = { status: this.agentState(agentId).status, activity: this.agentState(agentId).activity };
     // An agent busy with a step in another folder keeps showing that step.
-    const shows = !(beside && was.status === 'working');
+    // A look at another agent is not this agent's work: its card keeps showing what it is on itself.
+    const shows = !look && !(beside && was.status === 'working');
     if (shows) this.setAgent(agentId, 'working', what);
     if (!beside) this.lastJob.set(`${agentId}\n${cwd}`, job);
-    this.stream(agentId, 'phase', what);
+    if (!look) this.stream(agentId, 'phase', what);
     announce();
 
     // A session belongs to one model: a step done by another model starts its own.
@@ -648,20 +843,33 @@ export class Arena extends EventEmitter {
           prompt: text,
           cwd,
           readOnly,
-          resume: this.sessions.get(key),
+          resume: look ? undefined : this.sessions.get(key),
           model: pick?.choice.model,
           effort: pick?.choice.effort,
-          timeoutMs: this.config.limits.agentTimeoutSec * 1000,
-          signal: this.aborter.signal,
+          timeoutMs: look?.timeoutMs ?? this.config.limits.agentTimeoutSec * 1000,
+          signal: look?.signal ?? this.aborter.signal,
           workspace: this.state.workspace,
           scratchDir: path.join(this.state.runDir, 'scratch'),
-          onEvent: (item) => this.push(agentId, item),
+          onEvent: look ? (item) => this.aside(agentId, item) : (item) => this.push(agentId, item),
           onNotice: (text) => {
             if (!this.state.log.some((l) => l.text === text)) this.log('info', text);
           },
+          // A step of the run can be handed a message while it goes on; an answer beside the run is one already.
+          live: beside
+            ? undefined
+            : (put) => {
+              this.live.set(agentId, put);
+              // What another agent said while it could not be reached is in front of it now.
+              for (const r of this.state.watch ?? []) if (r.to === agentId && r.status === 'waiting') this.offer(r);
+            },
         });
       } catch (e) {
         r = { ok: false, text: '', error: `adapter error: ${(e as Error).message}` };
+      }
+      if (!beside) {
+        this.live.delete(agentId);
+        this.unhand(agentId);
+        this.unoffer(agentId);
       }
       const st = this.agentState(agentId);
       const name = using();
@@ -673,23 +881,37 @@ export class Arena extends EventEmitter {
         u.inputTokens += r.usage?.inputTokens ?? 0;
         u.outputTokens += r.usage?.outputTokens ?? 0;
         u.costUsd += r.usage?.costUsd ?? 0;
+        u.planUsd = (u.planUsd ?? 0) + (r.usage?.planUsd ?? 0);
         u.turns += r.usage?.turns ?? 1;
       }
       return r;
     };
 
     let result: TurnResult = { ok: false, text: '', error: 'not run' };
-    for (let attempt = 0; attempt <= this.config.limits.retries; attempt++) {
+    const tries = look ? 0 : this.config.limits.retries;
+    for (let attempt = 0; attempt <= tries; attempt++) {
+      // Its account has used up what the plan allows: asking again only gets the same answer.
+      const out = this.spent.get(accountOf(agent.config));
+      if (out) {
+        result = { ok: false, text: '', error: out };
+        if (!look) this.stream(agentId, 'error', `${what} was not started: ${out}`);
+        break;
+      }
       const sent = withNotes();
       if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
       result = await once(sent);
-      if (this.aborter.signal.aborted) break;
+      if (this.aborter.signal.aborted || look?.signal.aborted) break;
       if (result.ok) {
-        if (result.sessionId) this.sessions.set(key, result.sessionId);
+        if (result.sessionId && !look) this.sessions.set(key, result.sessionId);
+        break;
+      }
+      if (limitReached(result.error ?? '')) {
+        this.outOfUsage(agent.config, result.error ?? '');
+        if (!look) this.stream(agentId, 'error', `${what} failed: ${result.error ?? ''}`);
         break;
       }
       // A session that cannot be resumed must not fail the retry too: start the next attempt fresh.
-      this.sessions.delete(key);
+      if (!look) this.sessions.delete(key);
       // The account cannot use this model: take the seat's next one, and do not count it as a failed attempt.
       if (modelRefused(result.error ?? '')) {
         const was = pick ? pick.choice : own;
@@ -707,8 +929,43 @@ export class Arena extends EventEmitter {
           continue;
         }
       }
-      const more = attempt < this.config.limits.retries;
-      this.stream(agentId, 'error', `${what} failed: ${result.error ?? 'unknown error'}${more ? ' (trying again)' : ''}`);
+      const more = attempt < tries;
+      if (!look) this.stream(agentId, 'error', `${what} failed: ${result.error ?? 'unknown error'}${more ? ' (trying again)' : ''}`);
+    }
+
+    // What another agent said about this work and got no answer to inside the step: the agent reads it
+    // now, in the same session. Its reply stands, or it gives a new one.
+    for (let extra = 1; extra <= 3 && !beside && result.ok && !this.aborter.signal.aborted; extra++) {
+      const said = (this.state.watch ?? []).filter((r) => r.to === agentId && r.status === 'waiting');
+      if (!said.length) break;
+      for (const r of said) r.status = 'handed';
+      const names = [...new Set(said.map((r) => this.ctx.labels[r.from] ?? r.from))].join(' and ');
+      this.setAgent(agentId, 'working', `${what} (reading what ${names} said)`);
+      this.stream(agentId, 'phase', `reading what ${names} said`);
+      const ask = peerAfterPrompt(this.ctx, said, !readOnly);
+      const follow = this.sessions.has(key)
+        ? ask
+        : `${withNotes()}\n\n# While you were working\n\nYou already worked on this in this folder and what you did is still here. ${ask}`;
+      fs.writeFileSync(`${base}.peer-${extra}.prompt.md`, follow);
+      const next = await once(follow);
+      if (this.aborter.signal.aborted) break;
+      if (!next.ok) {
+        for (const r of said) if (r.status !== 'answered') r.status = 'missed';
+        this.stream(agentId, 'error', `Could not take in what ${names} said (${next.error ?? 'unknown error'}); the earlier reply stands.`);
+        this.changed();
+        break;
+      }
+      if (next.sessionId) this.sessions.set(key, next.sessionId);
+      const stands = /^\s*[`*]*@stands\b[`*]*[ \t]*:?\s*/i.exec(next.text);
+      for (const r of said) {
+        if (r.status === 'answered') continue;
+        r.status = 'answered';
+        r.repliedAt = Date.now();
+        if (stands) r.reply = next.text.slice(stands[0].length).trim() || undefined;
+        else r.changed = true;
+      }
+      if (!stands) result = next;
+      this.changed();
     }
 
     // The user wrote while this agent was working: hand it over now, in the same session, and take the
@@ -741,6 +998,146 @@ export class Arena extends EventEmitter {
     else if (shows && this.agentState(agentId).activity === what) this.setAgent(agentId, was.status, was.activity);
     this.check();
     return result;
+  }
+
+  // ------------------------------------------------- the agents watch each other
+
+  /**
+   * While the agents build their own results, each is looked at by one of the others every
+   * `watchEverySec`: the one who looks is shown its latest thinking, commands and changed files,
+   * in a turn beside its own work, and speaks only when the other is going off course. The others
+   * take turns at looking, so a round costs one short turn per agent still building.
+   * Returns what stops it; looks still going end with it.
+   */
+  private watchPeers(ids: string[]): () => Promise<void> {
+    const stop = new AbortController();
+    const end = (): void => stop.abort();
+    this.aborter.signal.addEventListener('abort', end, { once: true });
+    const pause = (ms: number): Promise<void> => new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        stop.signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      stop.signal.addEventListener('abort', done, { once: true });
+    });
+    this.state.looks = 0;
+    const loop = (async (): Promise<void> => {
+      for (let round = 0; !stop.signal.aborted; round++) {
+        await pause(this.config.watchEverySec * 1000);
+        if (stop.signal.aborted) return;
+        const lookers = ids.filter((id) => this.agentState(id).status !== 'failed' && (this.lookFails.get(id) ?? 0) < 2 && !this.spent.has(accountOf(this.agents.get(id)!.config)));
+        const looks: Promise<void>[] = [];
+        for (const target of ids) {
+          const others = lookers.filter((id) => id !== target);
+          if (!this.building.has(target) || !others.length) continue;
+          // It has a remark it has not read yet: until it has, another look could only say the same again.
+          if (this.state.watch?.some((r) => r.to === target && (r.status === 'waiting' || r.status === 'handed'))) continue;
+          // Nothing it did since the last look: nothing to look at.
+          const since = this.looked.get(target) ?? 0;
+          if (!(this.recent.get(target) ?? []).some((i) => i.t > since && ACTS.has(i.kind))) continue;
+          looks.push(this.look(others[(round + ids.indexOf(target)) % others.length], target, stop.signal).catch(() => undefined));
+        }
+        await Promise.all(looks);
+      }
+    })();
+    return async () => {
+      stop.abort();
+      this.aborter.signal.removeEventListener('abort', end);
+      await loop.catch(() => undefined);
+    };
+  }
+
+  /** One look: `looker` is shown what `target` has been doing, and says so if it is going off course. */
+  private async look(looker: string, target: string, signal: AbortSignal): Promise<void> {
+    const since = this.looked.get(target) ?? 0;
+    const recent = [...(this.recent.get(target) ?? [])];
+    this.looked.set(target, Date.now());
+    const at = this.sandboxes.get(target);
+    const seen = at ? await peek(at).catch(() => ({ files: [], more: 0 })) : { files: [], more: 0 };
+    // A folder of its own, away from every agent's work: nothing a look leaves behind lands in a result.
+    const dir = path.join(this.state.sandboxRoot, '.watch', looker);
+    await fs.promises.mkdir(dir, { recursive: true });
+    const name = this.ctx.labels[target] ?? target;
+    const prompt = watchPrompt(this.ctx, looker, {
+      target,
+      agents: this.taking(),
+      minutes: Math.max(1, Math.round((Date.now() - (this.building.get(target) ?? Date.now())) / 60000)),
+      recent: recent.map((i) => ({ kind: i.kind, text: i.text })),
+      fresh: recent.filter((i) => i.t > since).length,
+      cut: recent.length >= 40,
+      files: seen.files,
+      moreFiles: seen.more,
+      said: (this.state.watch ?? []).filter((r) => r.to === target).map((r) => ({ from: r.from, text: r.text, reply: r.reply, changed: r.changed, unread: r.status === 'waiting' || r.status === 'handed' })),
+    });
+    const result = await this.turnNow(looker, 'watch', `looking at what ${name} is doing`, prompt, dir, true, true, {
+      signal,
+      timeoutMs: Math.min(this.config.limits.agentTimeoutSec, LOOK_TIMEOUT_SEC) * 1000,
+    });
+    if (signal.aborted) return;
+    if (!result.ok) {
+      const fails = (this.lookFails.get(looker) ?? 0) + 1;
+      this.lookFails.set(looker, fails);
+      if (fails === 2) this.log('warn', `${this.ctx.labels[looker] ?? looker} could not look at the others twice in a row (${result.error ?? 'no reply'}), so it is no longer asked to. Its own work goes on.`);
+      return;
+    }
+    this.lookFails.set(looker, 0);
+    this.state.looks = (this.state.looks ?? 0) + 1;
+    const j = extractJson(result.text);
+    const text = typeof j?.comment === 'string' ? j.comment.trim() : '';
+    // A remark for an agent that has finished meanwhile comes too late to change anything: the review is next.
+    if (asBool(j?.off) === true && text && this.building.has(target)) this.remark(looker, target, text);
+    else this.changed();
+  }
+
+  /** `from` looked at what `to` is doing and has something to say to it. */
+  private remark(from: string, to: string, text: string): void {
+    const list = (this.state.watch ??= []);
+    const r: PeerRemark = { id: list.length + 1, t: Date.now(), from, to, text, status: 'waiting' };
+    list.push(r);
+    this.push(to, { t: r.t, kind: 'peer', text, from });
+    this.offer(r);
+    this.changed();
+  }
+
+  /**
+   * Put a remark in front of the agent it is for, inside the step it is on, where its tool takes a
+   * message while it works. Otherwise it stays waiting, and the agent reads it when the step ends.
+   */
+  private offer(r: PeerRemark): void {
+    if (!this.live.get(r.to)?.(peerPrompt(this.ctx, r))) return;
+    r.status = 'handed';
+    const mine = this.offered.get(r.to) ?? new Set<number>();
+    this.offered.set(r.to, mine);
+    mine.add(r.id);
+  }
+
+  /** The agent's turn is over: what it was handed in it and did not answer waits for the end of its step. */
+  private unoffer(agentId: string): void {
+    const mine = this.offered.get(agentId);
+    this.offered.delete(agentId);
+    if (!mine?.size) return;
+    for (const r of this.state.watch ?? []) if (mine.has(r.id) && r.status === 'handed') r.status = 'waiting';
+    this.changed();
+  }
+
+  /** The agent's step is over: a remark it has not dealt with by now came too late for it. */
+  private unread(agentId: string): void {
+    const late = (this.state.watch ?? []).filter((r) => r.to === agentId && (r.status === 'waiting' || r.status === 'handed'));
+    if (!late.length) return;
+    for (const r of late) r.status = 'missed';
+    this.changed();
+  }
+
+  /** An account has used up what its plan allows: said once, and nothing more is asked of its seats in this run. */
+  private outOfUsage(of: AgentConfig, said: string): void {
+    const account = accountOf(of);
+    if (this.spent.has(account)) return;
+    this.spent.set(account, said);
+    const seats = [...this.agents.values()].filter((a) => accountOf(a.config) === account).map((a) => this.ctx.labels[a.config.id] ?? a.config.id);
+    const rest = this.agents.size > seats.length ? ' The others carry on.' : '';
+    this.log('warn', `${seats.join(' and ')} ${seats.length === 1 ? 'has' : 'have'} used up what the plan allows for now (${said.trim()}). Nothing more is asked of ${seats.length === 1 ? 'it' : 'them'} in this run.${rest}`);
   }
 
   private ready(kind?: Candidate['kind']): Candidate[] {
@@ -1187,11 +1584,12 @@ export class Arena extends EventEmitter {
   }
 
   private async propose(): Promise<void> {
-    await this.phase('propose', 0, async () => {
+    await this.phase('propose', 0, async (p) => {
       const active = this.contestants.filter((a) => this.sandboxes.has(a.id));
       /** Agents still building, or reworking. The step is open until none is. */
       const busy = new Set(active.map((a) => a.id));
       const judge = this.judge?.id;
+      const stopWatching = this.config.watch === 'peers' && active.length > 1 ? this.watchPeers(active.map((a) => a.id)) : undefined;
       try {
         await Promise.all(
           active.map(async (a) => {
@@ -1240,6 +1638,12 @@ export class Arena extends EventEmitter {
         );
       } finally {
         this.standby.clear();
+        await stopWatching?.();
+      }
+      if (stopWatching) {
+        const looks = this.state.looks ?? 0;
+        const said = this.state.watch?.length ?? 0;
+        p.note = `the agents looked at each other's work ${looks} time${looks === 1 ? '' : 's'}: ${said ? `${said} remark${said === 1 ? '' : 's'}` : 'nothing to remark on'}`;
       }
     });
   }

@@ -6,12 +6,13 @@ import type { AgentConfig, AgentType, Job, ModelChoice, Tier } from './types';
  */
 
 export const TIERS: Tier[] = ['strong', 'balanced', 'cheap'];
-export const JOBS: Job[] = ['ask', 'propose', 'review', 'plan', 'merge', 'vote', 'judge', 'writeup'];
+export const JOBS: Job[] = ['ask', 'propose', 'watch', 'review', 'plan', 'merge', 'vote', 'judge', 'writeup'];
 
 /** What each step is, for people. */
 export const JOB_LABEL: Record<Job, string> = {
   ask: 'Deciding what to ask you',
   propose: 'Researching and solving',
+  watch: 'Looking at what the others are doing',
   review: 'Reviewing the others',
   plan: 'Deciding whether to merge, and who does it',
   merge: 'Writing the common solution',
@@ -24,6 +25,7 @@ export const JOB_LABEL: Record<Job, string> = {
 export const DEFAULT_ROUTING: Record<Job, Tier> = {
   ask: 'balanced',
   propose: 'strong',
+  watch: 'cheap',
   review: 'balanced',
   plan: 'balanced',
   merge: 'strong',
@@ -111,6 +113,15 @@ function nearest(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: 
     if (choice && !refused.some((r) => r.model === choice.model)) return { tier, choice };
   }
   return undefined;
+}
+
+/**
+ * A failure that means "the account has used up what its plan allows for now": Claude's "You've hit
+ * your 5-hour limit", Codex's "You've hit your usage limit". Asking again gets the same answer until
+ * the limit resets. A rate limit is not this: it passes in seconds.
+ */
+export function limitReached(error: string): boolean {
+  return /\b(?:hit|reached|exceeded) your (?:(?!rate\b|context\b|token\b)[\w-]+ ){0,2}limit\b|\busage limit (?:reached|exceeded)\b/i.test(error);
 }
 
 /** A failure that means "this account cannot use this model", as opposed to the work going wrong. */

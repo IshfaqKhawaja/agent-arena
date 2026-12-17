@@ -5,6 +5,8 @@
   const saved = vscode.getState() || {};
 
   let host = { providers: [], unsupported: [], roster: null, config: null, workspace: '', state: null, busy: false, history: [], followUp: null, jobs: [] };
+  /** The card with what the agents said about each other's work in progress: null follows the run, true or false once you toggled it. */
+  let watchOpen = null;
   /** The discussion card: null follows the run (open while it is going), true or false once you toggled it. */
   let talkOpen = null;
   /** Discuss under a finished run: null follows the run (on under a discussion), true or false once you pressed it. */
@@ -13,7 +15,7 @@
   let wrapAsked = '';
   let transcripts = {};
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
-  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, lead: null, attachments: [] }, saved.draft || {});
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
   let showAllCases = false;
   let menu = null; // which popover is open: 'add', 'judge', 'seat:<n>'
@@ -73,6 +75,20 @@
     if (s < 60) return s + ' s';
     const m = Math.floor(s / 60);
     return m < 60 ? `${m} min ${s % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
+  }
+
+  /**
+   * What a seat's work cost. On a claude.ai login the amount is what Claude says the work would cost
+   * at API prices: it counts against the plan's limits and is not charged, so it must not read as a bill.
+   */
+  const PLAN_COST = 'What this work would cost at API prices. It ran on your claude.ai login, so it counts against the limits of your plan and is not charged to you.';
+  function costOf(u, long) {
+    if (!u || !u.costUsd) return null;
+    const all = '$' + u.costUsd.toFixed(2);
+    const plan = u.planUsd || 0;
+    if (plan >= u.costUsd - 0.005) return { text: long ? `≈ ${all} at API prices, not billed` : `≈ ${all}, not billed`, title: PLAN_COST, plan: true };
+    if (plan >= 0.005) return { text: `${all} (≈ $${plan.toFixed(2)} of it not billed)`, title: 'The part marked ≈ ran on your claude.ai login: it counts against the limits of your plan and is not charged. The rest ran on an API key.', plan: true };
+    return { text: all, title: '' };
   }
 
   function tokens(n) {
@@ -264,6 +280,10 @@
     const discussion = draft.talkLength === null || draft.talkLength === undefined ? (cfg.discussion === undefined ? 'unlimited' : cfg.discussion) : draft.talkLength;
     // The short choice offers three messages each, or the number a config file or an earlier run set.
     const few = discussion !== 'unlimited' && Number(discussion) > 1 ? Number(discussion) : 3;
+    const subagents = draft.subagents === null || draft.subagents === undefined ? cfg.subagents === true : draft.subagents;
+    const watch = draft.agents.length < 2 ? 'off' : draft.watch || cfg.watch || 'off';
+    const everySec = cfg.watchEverySec || 180;
+    const every = everySec < 90 ? `${everySec} seconds` : `${Math.round(everySec / 60)} minutes`;
     const anyAuto = draft.agents.concat(draft.judge ? [draft.judge] : []).some((e) => e.model === 'auto');
     // In the panel the judge decides unless you say otherwise here; a config file that names one agent is offered too.
     const named = !['auto', 'best', 'judge'].includes(cfg.lead) ? cfg.lead : null;
@@ -273,7 +293,7 @@
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
-      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
       draft.prompt = '';
       draft.attachments = [];
       persist();
@@ -349,6 +369,9 @@
               el('option', { value: 'full', text: 'Everything they normally can', selected: draft.access === 'full' }),
               el('option', { value: 'restricted', text: 'Only the files in their copy', selected: draft.access === 'restricted' })),
             'Everything: the web and the tools you have connected to them.'),
+          el('label', { class: 'field check' },
+            el('input', { type: 'checkbox', checked: subagents, onchange: (e) => { draft.subagents = e.target.checked; persist(); } }),
+            el('span', {}, el('span', { class: 'field-label', text: 'Let an agent start subagents of its own' }), el('span', { class: 'muted small', text: 'Off: each agent works alone. On: an agent may hand parts of its work to helpers that run beside it on its own model. Several at once can use up a plan\'s limit in minutes.' }))),
           field('Do the agents talk to each other?',
             el('select', { 'aria-label': 'Do the agents talk to each other', disabled: draft.agents.length < 2, onchange: (e) => { draft.talkLength = e.target.value === 'unlimited' ? 'unlimited' : Number(e.target.value); persist(); render(); } },
               el('option', { value: 'unlimited', text: 'Yes, for as long as they need', selected: discussion === 'unlimited' }),
@@ -358,6 +381,13 @@
             draft.agents.length < 2 ? 'Needs at least two agents.'
               : discussion === 'unlimited' ? (draft.judge ? 'After reviewing they talk one at a time until nobody has more to add. The judge looks in and closes it only if they go in circles. Each message is one more turn.' : 'After reviewing they talk one at a time until nobody has more to add. With no judge to watch for circles, it stops after 40 messages at the latest. Each message is one more turn.')
                 : 'After reviewing they talk one at a time, each seeing everything said so far. It stops early when nobody has more to add. Each message is one more turn.'),
+          field('Do they look at each other while they work?',
+            el('select', { 'aria-label': 'Do the agents look at each other while they work', disabled: draft.agents.length < 2, onchange: (e) => { draft.watch = e.target.value; persist(); render(); } },
+              el('option', { value: 'off', text: 'No, each works unseen until the reviews', selected: watch === 'off' }),
+              el('option', { value: 'peers', text: 'Yes, and they speak up when one goes off course', selected: watch === 'peers' })),
+            draft.agents.length < 2 ? 'Needs at least two agents.'
+              : watch === 'peers' ? `Every ${every} one agent is shown what another is thinking and doing, and tells it only when it is going off course. That agent answers and goes on. Each look is one more short turn.`
+                : 'Nobody sees another agent\'s work before every result is finished.'),
           mode === 'solve' ? field('When a result is picked',
             el('select', { 'aria-label': 'When a result is picked', onchange: (e) => { draft.apply = e.target.value; persist(); render(); } },
               el('option', { value: 'approve', text: 'Approve: ask me before it goes into my project', selected: apply === 'approve' }),
@@ -560,7 +590,10 @@
           el('td', { text: m.jobs.map(jobName).join(', ') }),
           el('td', { text: String(m.usage.turns) }),
           el('td', { text: `${tokens(m.usage.inputTokens)} / ${tokens(m.usage.outputTokens)}` }),
-          el('td', { text: m.usage.costUsd ? '$' + m.usage.costUsd.toFixed(2) : '–' })))))));
+          el('td', { text: (costOf(m.usage, true) || { text: '–' }).text })))))),
+      rows.some(({ m }) => (costOf(m.usage) || {}).plan)
+        ? el('p', { class: 'muted small', text: 'Amounts marked ≈ ran on your claude.ai login. They are what Claude says the work would cost at API prices: they count against the limits of your plan and are not charged to you.' })
+        : null);
   }
 
   function scoreboard(state) {
@@ -639,6 +672,7 @@
     if (item.kind === 'text') return el('div', { class: 'item text' }, prose(item.text));
     if (item.kind === 'user') return el('div', { class: 'item user' }, el('span', { class: 'label', text: 'You' }), el('div', { text: item.text }));
     if (item.kind === 'judge') return el('div', { class: 'item user byjudge' }, el('span', { class: 'label', text: 'The judge, for you' }), el('div', { text: item.text }));
+    if (item.kind === 'peer') return el('div', { class: 'item user byjudge' }, el('span', { class: 'label', text: `${labelOf(item.from)}, after looking at its work` }), el('div', { text: item.text }));
     if (item.kind === 'thinking') {
       // Long thinking is cut to a few lines; a click shows all of it.
       const long = item.text.length > 420 || item.text.split('\n').length > 6;
@@ -698,13 +732,13 @@
     // The last line a person would read: not a line of the JSON an agent ends its reply with.
     const lines = item.text.replace(/```[a-z]*/g, '').replace(/[#*`]/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
     const line = lines.filter((l) => !/^[{}\[\]"]/.test(l)).pop() || (lines.length ? 'gave its reply' : '');
-    const lead = { thinking: 'thinking: ', tool: 'running: ', result: '', error: '', info: '', phase: '', user: 'you: ', judge: 'judge: ', text: '' }[item.kind] || '';
+    const lead = { thinking: 'thinking: ', tool: 'running: ', result: '', error: '', info: '', phase: '', user: 'you: ', judge: 'judge: ', peer: '', text: '' }[item.kind] || '';
     return (lead + line).slice(0, 160);
   }
 
   function remember(agentId, items) {
     for (let i = items.length - 1; i >= 0; i--) {
-      if (items[i].kind === 'phase' || items[i].kind === 'user' || items[i].kind === 'judge') continue;
+      if (items[i].kind === 'phase' || items[i].kind === 'user' || items[i].kind === 'judge' || items[i].kind === 'peer') continue;
       latest[agentId] = note(items[i]);
       return;
     }
@@ -724,14 +758,15 @@
 
   function laneHead(a) {
     const u = a.usage;
-    const use = [u.turns ? `${u.turns} turn${u.turns === 1 ? '' : 's'}` : '', u.inputTokens || u.outputTokens ? `${tokens(u.inputTokens)} in · ${tokens(u.outputTokens)} out` : '', u.costUsd ? `$${u.costUsd.toFixed(2)}` : ''].filter(Boolean).join(' · ');
+    const cost = costOf(u);
+    const use = [u.turns ? `${u.turns} turn${u.turns === 1 ? '' : 's'}` : '', u.inputTokens || u.outputTokens ? `${tokens(u.inputTokens)} in · ${tokens(u.outputTokens)} out` : '', cost ? cost.text : ''].filter(Boolean).join(' · ');
     const state = { idle: 'waiting', working: a.activity || 'working', done: 'done', failed: a.activity || 'failed' }[a.status];
     return [
       el('div', { class: 'row' },
         a.role === 'judge' ? el('span', { class: 'swatch cj' }) : dot(a.id),
         el('strong', { text: a.label }),
         el('span', { class: 'spacer' }),
-        el('span', { class: 'muted small', text: use })),
+        el('span', { class: 'muted small', title: cost ? cost.title : '', text: use })),
       el('div', { class: 'row lane-state ' + a.status },
         a.status === 'working' ? el('span', { class: 'spinner' }) : el('span', { class: 'dot ' + a.status }),
         el('span', { class: a.status === 'failed' ? 'error small' : 'muted small', text: a.status === 'idle' && a.activity ? a.activity : state }),
@@ -974,6 +1009,43 @@
     return d;
   }
 
+  /**
+   * With "look at each other" on: what the agents said about each other's work while it was in
+   * progress, and what each said back. Open while they work, folded once the results are in.
+   */
+  function watchCard(state) {
+    if (state.looks === undefined && !(state.watch || []).length) return null;
+    const said = state.watch || [];
+    const looks = state.looks || 0;
+    const live = state.status === 'running';
+    const going = live && state.phases.some((p) => p.name === 'propose' && p.status === 'running');
+    const count = `${looks} look${looks === 1 ? '' : 's'}${going ? ' so far' : ''} · ${said.length ? `${said.length} remark${said.length === 1 ? '' : 's'}` : going ? 'nothing to remark on yet' : 'nothing to remark on'}`;
+    const title = going ? 'The agents are looking at each other\'s work' : 'The agents looked at each other\'s work';
+    if (!said.length) return el('div', { class: 'muted small routed', text: `${title}: ${count}.` });
+    const back = (r) => {
+      if (r.reply) return el('div', { class: 'talkmsg ' + colorOf(r.to) },
+        el('div', { class: 'row' }, dot(r.to), el('strong', { text: labelOf(r.to) }), el('span', { class: 'muted small', text: 'answered' + (r.repliedAt ? ' · ' + clock(r.repliedAt) : '') })),
+        prose(r.reply));
+      const words = r.status === 'answered' ? (r.changed ? `${labelOf(r.to)} read it when its step ended, and changed its result for it.` : `${labelOf(r.to)} read it and went on.`)
+        : r.status === 'missed' ? `${labelOf(r.to)}'s step ended before it read this.`
+          : !live ? `The run ended before ${labelOf(r.to)} read it.`
+            : r.status === 'handed' ? `${labelOf(r.to)} has this in front of it and reads it as soon as the command it is running ends.`
+              : `${labelOf(r.to)} reads it when the step it is on ends.`;
+      return el('div', { class: 'chatnote muted small' }, live && r.status === 'handed' ? el('span', { class: 'spinner' }) : null, el('span', { text: words }));
+    };
+    const d = el('details', { class: 'card talk' },
+      el('summary', {}, el('span', { text: title }), el('span', { class: 'muted small', text: '  ' + count })),
+      el('div', { class: 'talkthread' }, said.map((r) => [
+        el('div', { class: 'talkmsg ' + colorOf(r.from) },
+          el('div', { class: 'row' }, dot(r.from), el('strong', { text: labelOf(r.from) }), el('span', { class: 'muted small', text: 'to ' + labelOf(r.to) + ' · ' + clock(r.t) })),
+          prose(r.text)),
+        back(r),
+      ]).flat()));
+    d.open = watchOpen === null ? going : watchOpen;
+    d.addEventListener('toggle', () => { if (d.open !== (watchOpen === null ? going : watchOpen)) watchOpen = d.open; });
+    return d;
+  }
+
   /** What came of a discussion you started: the judge's summary, and what to do with it. */
   function outcomeCard(state) {
     if (state.kind !== 'talk' || state.status === 'running') return null;
@@ -1049,9 +1121,13 @@
     const waits = (n) => (n.waiting || []).map((id) => {
       if (!live) return el('div', { class: 'chatnote muted small', text: `The run ended before ${labelOf(id)} answered.` });
       const a = agentOf(id);
-      const now = a && /^answering/.test(a.activity || '');
+      const now = a && /^(answering|reading what the agents)/.test(a.activity || '');
+      // Handed over inside the step it is on: it reads it between two commands, and goes on working.
+      const inside = (n.handed || []).includes(id);
       return el('div', { class: 'chatnote muted small' }, now ? el('span', { class: 'spinner' }) : null,
-        el('span', { text: now ? `${labelOf(id)} is answering…` : a && a.status === 'working' ? `${labelOf(id)} answers as soon as its current step ends.` : `${labelOf(id)} is about to answer…` }));
+        el('span', { text: now ? `${labelOf(id)} is answering…`
+          : inside ? `${labelOf(id)} has this in front of it and reads it as soon as the command it is running ends.`
+            : a && a.status === 'working' ? `${labelOf(id)} answers as soon as its current step ends.` : `${labelOf(id)} is about to answer…` }));
     });
     const answer = (r) => r.auto ? el('div', { class: 'chatnote muted small', text: `${labelOf(r.by)} ${r.text}` }) : el('div', { class: 'bubble them' + (r.failed ? ' failed' : '') },
       el('div', { class: 'row' }, el('span', { class: 'label', text: labelOf(r.by) }), el('span', { class: 'spacer' }),
@@ -1071,15 +1147,18 @@
       return [
         el('div', { class: 'bubble you' }, el('span', { class: 'label', text: 'You, to ' + name(n.to) }), el('div', { class: 'said', text: n.text }),
           (n.attached || []).length ? el('div', { class: 'row attached' }, n.attached.map((a) => el('span', { class: 'attchip', title: a.where || 'in the message', text: '📎 ' + a.name }))) : null),
-        (n.replies || []).map(answer),
+        // In the order it happened: the judge may answer, put things to the agents, and answer again once they have.
+        [
+          ...(n.replies || []).map((r) => ({ t: r.t, show: answer(r) })),
+          ...passed.map((x) => ({ t: x.t, show: [
+            el('div', { class: 'passed' }, el('span', { class: 'label', text: `${labelOf(x.via)} ${x.ask ? 'asked' : 'told'} ${name(x.to)}` }), el('div', { class: 'said', text: x.text }),
+              x.inTalk ? el('div', { class: 'muted small', text: 'It went into their conversation.' }) : null),
+            (x.replies || []).map(answer),
+            waits(x),
+          ] })),
+        ].sort((a, b) => a.t - b.t).map((p) => p.show),
         n.did && n.did.wrapped ? el('div', { class: 'chatnote muted small', text: 'The judge is bringing the agents\' conversation to a close.' }) : null,
         n.did && n.did.stopped ? el('div', { class: 'chatnote muted small', text: 'The judge stopped the run, as you asked.' }) : null,
-        passed.map((x) => [
-          el('div', { class: 'passed' }, el('span', { class: 'label', text: `${labelOf(x.via)} ${x.ask ? 'asked' : 'told'} ${name(x.to)}` }), el('div', { class: 'said', text: x.text }),
-            x.inTalk ? el('div', { class: 'muted small', text: 'It went into their conversation.' }) : null),
-          (x.replies || []).map(answer),
-          waits(x),
-        ]),
         waits(n),
         quiet ? el('div', { class: 'chatnote muted small', text: n.seenBy.length ? 'Read by ' + n.seenBy.map(labelOf).join(', ') + '.' : live ? 'Not read by anyone yet.' : 'The run ended before anyone read it.' }) : null,
       ];
@@ -1090,6 +1169,7 @@
   function setupOf(state) {
     const rows = [
       ['What it is', state.kind === 'talk' ? 'A discussion: the agents talk, nothing is built' : state.mode === 'solve' ? 'The agents change code, each on its own' : 'The agents only answer'],
+      state.looks !== undefined ? ['While they work', 'They look at each other, and speak up when one goes off course'] : null,
       ['Where they work', state.shared ? 'In the project folder itself, each one\'s changes kept apart' : 'Each in its own copy of the project'],
       state.mode === 'solve' && state.kind !== 'talk' ? ['Checked with', state.testCommand || 'no command; the agents and the judge decide by reading'] : null,
       ['Who', state.agents.map((a) => `${a.label}${a.using || a.model ? ` (${a.using || a.model})` : ''}`).join(', ')],
@@ -1122,6 +1202,7 @@
       replyCard(state),
       pickCard(state),
       verdictCard(state),
+      watchCard(state),
       talkCard(state),
       outcomeCard(state),
       state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
@@ -1196,6 +1277,7 @@
         sayAttachments = [];
         sayTalk = null;
         talkOpen = null;
+        watchOpen = null;
       }
       render();
     } else if (m.type === 'state') {
