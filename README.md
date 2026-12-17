@@ -1,5 +1,11 @@
 # Agent Arena
 
+[![Visual Studio Marketplace](https://vsmarketplacebadges.dev/version-short/IshfaqKhawaja.agent-arena.svg)](https://marketplace.visualstudio.com/items?itemName=IshfaqKhawaja.agent-arena)
+[![Installs](https://vsmarketplacebadges.dev/installs-short/IshfaqKhawaja.agent-arena.svg)](https://marketplace.visualstudio.com/items?itemName=IshfaqKhawaja.agent-arena)
+
+Install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=IshfaqKhawaja.agent-arena),
+or with `code --install-extension IshfaqKhawaja.agent-arena`.
+
 Give several coding agents the same prompt. Each works on the project without seeing the others'
 changes and without touching your files, the harness scores every result case by case, the agents review each other, one of them writes a common
 solution, the others vote on it, and a judge names the winner. You look at the scoreboard and the
