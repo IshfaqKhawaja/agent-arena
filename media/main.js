@@ -454,7 +454,7 @@
     return today ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' });
   }
 
-  /** Every run is kept: its prompt, each agent's whole transcript, the results and the pick. */
+  /** One row per conversation: the task it began with, and how its last message stands. Every run of it is kept. */
   function history() {
     const runs = host.history || [];
     if (!runs.length) return null;
@@ -462,11 +462,11 @@
     return el('section', { class: 'recent' },
       el('h3', { class: 'sectiontitle', text: 'Recent' }),
       el('div', { class: 'history' }, runs.map((r) => el('div', { class: 'row' },
-        el('button', { class: 'hist', title: r.prompt, onclick: () => vscode.postMessage({ type: 'openRun', id: r.id }) },
+        el('button', { class: 'hist', title: r.last ? `${r.prompt}\n\nLast: ${r.last}` : r.prompt, onclick: () => vscode.postMessage({ type: 'openRun', id: r.id }) },
           r.status === 'running' ? el('span', { class: 'spinner' }) : el('span', { class: 'dot ' + (r.status === 'done' ? 'done' : r.status === 'failed' ? 'failed' : '') }),
-          el('span', { class: 'what', text: (r.parent ? '↳ ' : '') + r.prompt }),
-          el('span', { class: 'muted small when', text: `${word[r.status] || r.status} · ${when(r.startedAt)}` })),
-        r.status !== 'running' ? el('button', { class: 'icon', title: 'Delete this run and its copies', 'aria-label': 'Delete run', text: '×', onclick: () => vscode.postMessage({ type: 'deleteRun', id: r.id }) }) : null))));
+          el('span', { class: 'what', text: r.prompt }),
+          el('span', { class: 'muted small when', text: `${r.messages > 1 ? `${r.messages} messages · ` : ''}${word[r.status] || r.status} · ${when(r.startedAt)}` })),
+        r.status !== 'running' ? el('button', { class: 'icon', title: r.messages > 1 ? 'Delete this conversation, every message of it' : 'Delete this run and its copies', 'aria-label': 'Delete conversation', text: '×', onclick: () => vscode.postMessage({ type: 'deleteConversation', id: r.id }) }) : null))));
   }
 
   /** The one place for settings and details: nothing of it is on the page until this is pressed. */

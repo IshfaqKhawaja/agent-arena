@@ -150,7 +150,7 @@ type FromView =
   | { type: 'newTab' }
   | { type: 'openConfig' }
   | { type: 'rescan' }
-  | { type: 'openRun' | 'deleteRun' | 'followUp'; id: string }
+  | { type: 'openRun' | 'deleteRun' | 'deleteConversation' | 'followUp'; id: string }
   | { type: 'continue'; id: string; text: string; attachments?: Attachment[]; talk?: boolean; to?: string }
   | { type: 'wrapUp' }
   | { type: 'answer'; answers: Record<string, string> | null }
@@ -173,25 +173,42 @@ function snapshotUri(sandbox: string, file: string, ref: string | undefined, tag
   return vscode.Uri.from({ scheme: FILE_SCHEME, path: '/' + file, query: JSON.stringify({ sandbox, ref, tag }) });
 }
 
-class RunsTree implements vscode.TreeDataProvider<RunState> {
+/** A row of the runs list: a conversation (its runs, oldest first), or one message of it. */
+interface RunItem {
+  run: RunState;
+  conversation?: RunState[];
+}
+
+/** How a conversation stands: running while any of its runs is, else as its last run ended. */
+function conversationStatus(runs: RunState[]): RunState['status'] {
+  return runs.some((r) => r.status === 'running') ? 'running' : runs[runs.length - 1].status;
+}
+
+class RunsTree implements vscode.TreeDataProvider<RunItem> {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
-  constructor(private readonly list: () => RunState[]) {}
+  constructor(private readonly list: () => RunState[][]) {}
   refresh(): void {
     this.changed.fire();
   }
-  getChildren(): RunState[] {
-    return this.list();
+  getChildren(item?: RunItem): RunItem[] {
+    if (!item) return this.list().map((runs) => ({ run: runs[runs.length - 1], conversation: runs }));
+    return item.conversation && item.conversation.length > 1 ? item.conversation.map((run) => ({ run })) : [];
   }
-  getTreeItem(run: RunState): vscode.TreeItem {
-    const item = new vscode.TreeItem(run.prompt.replace(/\s+/g, ' ').slice(0, 80));
-    const when = new Date(run.startedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
-    item.description = `${run.status}${run.verdict ? ' · ' + run.verdict.winner : ''} · ${when}`;
-    item.tooltip = run.prompt;
-    item.contextValue = 'run';
-    const icon = { running: 'sync~spin', done: 'pass', failed: 'error', stopped: 'circle-slash' }[run.status];
+  getTreeItem(it: RunItem): vscode.TreeItem {
+    const runs = it.conversation;
+    const first = runs ? runs[0] : it.run;
+    const status = runs ? conversationStatus(runs) : it.run.status;
+    const label = (runs ? '' : it.run.parent ? '↳ ' : '') + first.prompt.replace(/\s+/g, ' ').slice(0, 80);
+    const item = new vscode.TreeItem(label, runs && runs.length > 1 ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
+    const when = new Date(it.run.startedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+    item.description = `${status}${!runs && it.run.verdict ? ' · ' + it.run.verdict.winner : ''} · ${when}${runs && runs.length > 1 ? ` · ${runs.length} messages` : ''}`;
+    item.tooltip = runs && runs.length > 1 ? `${first.prompt}\n\nLast: ${it.run.prompt}` : it.run.prompt;
+    item.contextValue = runs ? 'conversation' : 'run';
+    item.id = (runs ? 'c:' : 'r:') + it.run.id;
+    const icon = { running: 'sync~spin', done: 'pass', failed: 'error', stopped: 'circle-slash' }[status];
     item.iconPath = new vscode.ThemeIcon(icon);
-    item.command = { command: 'agentArena.openRun', title: 'Open Run', arguments: [run.id] };
+    item.command = { command: 'agentArena.openRun', title: 'Open Run', arguments: [it.run.id] };
     return item;
   }
 }
@@ -211,7 +228,7 @@ class Hub {
   lastEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
 
   constructor(private readonly context: vscode.ExtensionContext) {
-    this.tree = new RunsTree(() => (this.tabs[0] ?? new Controller(context, this)).listRuns());
+    this.tree = new RunsTree(() => (this.tabs[0] ?? new Controller(context, this)).conversations());
     context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((e) => {
       if (e && e.document.uri.scheme === 'file') this.lastEditor = e;
     }));
@@ -384,6 +401,34 @@ class Controller {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   }
 
+  /**
+   * The runs of this project as conversations: a task and the follow-ups sent after it, oldest
+   * first. The conversation with the latest message comes first.
+   */
+  conversations(): RunState[][] {
+    const runs = this.listRuns();
+    const byId = new Map(runs.map((r) => [r.id, r]));
+    const rootOf = (r: RunState): string => {
+      let at = r;
+      const seen = new Set<string>([r.id]);
+      while (at.parent && byId.has(at.parent) && !seen.has(at.parent)) {
+        seen.add(at.parent);
+        at = byId.get(at.parent)!;
+      }
+      return at.id;
+    };
+    const groups = new Map<string, RunState[]>();
+    for (const r of runs) {
+      const k = rootOf(r);
+      const g = groups.get(k) ?? [];
+      g.push(r);
+      groups.set(k, g);
+    }
+    return [...groups.values()]
+      .map((g) => g.sort((a, b) => a.startedAt - b.startedAt))
+      .sort((a, b) => b[b.length - 1].startedAt - a[a.length - 1].startedAt);
+  }
+
   listRuns(): RunState[] {
     const root = this.runsRoot();
     const ws = this.workspace();
@@ -548,10 +593,16 @@ class Controller {
       providers,
       unsupported: d.unsupported,
       roster,
-      history: this.listRuns().slice(0, 40).map((r) => ({
-        id: r.id, prompt: r.prompt.replace(/\s+/g, ' ').slice(0, 200), status: r.status, mode: r.mode, startedAt: r.startedAt,
-        winner: r.verdict?.winner ?? '', agents: r.agents.filter((a) => a.role === 'contestant').map((a) => a.label), parent: r.parent ?? '',
-      })),
+      // One row per conversation: what it began with, and how its last message stands.
+      history: this.conversations().slice(0, 40).map((runs) => {
+        const first = runs[0];
+        const r = runs[runs.length - 1];
+        return {
+          id: r.id, prompt: first.prompt.replace(/\s+/g, ' ').slice(0, 200), last: runs.length > 1 ? r.prompt.replace(/\s+/g, ' ').slice(0, 200) : '',
+          messages: runs.length, status: conversationStatus(runs), mode: r.mode, startedAt: r.startedAt,
+          winner: r.verdict?.winner ?? '', agents: r.agents.filter((a) => a.role === 'contestant').map((a) => a.label),
+        };
+      }),
       followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
       config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, subagents: config.subagents, lead: config.lead },
       jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
@@ -634,6 +685,12 @@ class Controller {
       case 'deleteRun': {
         const run = this.listRuns().find((r) => r.id === m.id);
         if (run) await this.deleteRun(run);
+        this.sendInit();
+        return;
+      }
+      case 'deleteConversation': {
+        const runs = this.conversations().find((c) => c.some((r) => r.id === m.id));
+        if (runs) await this.deleteConversation(runs);
         this.sendInit();
         return;
       }
@@ -767,7 +824,7 @@ class Controller {
   /** The runs of one conversation, oldest first, ending with `run`. */
   private chain(run: RunState): RunState[] {
     const out = [run];
-    for (let at = run; at.parent && out.length < 8; ) {
+    for (let at = run; at.parent && out.length < 200; ) {
       const before = this.load(path.join(this.runsRoot(), at.parent));
       if (!before || out.includes(before)) break;
       out.unshift(before);
@@ -1133,6 +1190,23 @@ class Controller {
     this.tree.refresh();
   }
 
+  /** A whole conversation: every run of it, asked first when there is more than one. */
+  async deleteConversation(runs: RunState[]): Promise<void> {
+    if (runs.some((r) => this.hub.running().some((a) => a.state.id === r.id))) {
+      void vscode.window.showWarningMessage('Agent Arena: stop the run before deleting its conversation.');
+      return;
+    }
+    if (runs.length > 1) {
+      const ok = await vscode.window.showWarningMessage(
+        `Delete this conversation and its ${runs.length} messages?`,
+        { modal: true, detail: `"${runs[0].prompt.replace(/\s+/g, ' ').slice(0, 120)}". Every run of it goes, with its copies, patches and transcripts.` },
+        'Delete',
+      );
+      if (ok !== 'Delete') return;
+    }
+    for (const r of runs) await this.deleteRun(r);
+  }
+
   /** A run was deleted: a tab showing it goes back to the start screen. */
   dropped(id: string): void {
     if (this.shown?.id !== id) return;
@@ -1176,7 +1250,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('agentArena.cleanSandboxes', () => hub.current().cleanSandboxes()),
     vscode.commands.registerCommand('agentArena.refreshRuns', () => hub.tree.refresh()),
     vscode.commands.registerCommand('agentArena.openRun', (id: string) => hub.openRun(id)),
-    vscode.commands.registerCommand('agentArena.deleteRun', (run: RunState) => hub.current().deleteRun(run)),
+    vscode.commands.registerCommand('agentArena.deleteRun', (item: RunItem) => (item.conversation ? hub.current().deleteConversation(item.conversation) : hub.current().deleteRun(item.run))),
     vscode.workspace.onDidSaveTextDocument((doc) => hub.configSaved(doc)),
     { dispose: () => hub.stopAll() },
   );
