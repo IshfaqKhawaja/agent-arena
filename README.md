@@ -323,6 +323,11 @@ model remembered: every step is given everything it needs.
 - Thinking appears as soon as the tool reports it. Claude gives a summary of its thinking; Codex
   gives a short summary line per reasoning step. Long thinking is cut to a few lines; click it for
   the rest. A custom agent shows thinking only if its command prints it as ordinary output.
+- **History is per project.** The runs list shows the runs of the open folder only, kept in
+  `~/.agent-arena/projects/` under the folder's path, as Claude Code keeps its sessions. It is the
+  same however the folder is opened, and runs started from the CLI in that folder are in it too.
+  Runs an earlier version kept in VS Code's own storage move there the first time the folder is
+  opened.
 
 ### Saying something while they work
 
@@ -404,7 +409,7 @@ judge sums it up. Without that, each agent would first build a result of its own
 talk. This needs a judge and at least two agents.
 
 Without a judge every agent works on it. **💬 Discuss** next to Send makes it a discussion whatever
-the judge would have decided (see "The agents talking to each other"). **Change agents first** under the box takes the follow-up
+the judge would have decided (see "The agents talking to each other"). **Change agents or models** under the box takes the follow-up
 to the start screen instead, where you can pick another team or other settings.
 
 The 📎 in that box attaches to the message, the same ways as on the start screen (files, a folder,
@@ -564,8 +569,8 @@ start subagents of its own), `--no-writeup`,
 `claude:auto` (the default) changes model with the step; `claude:opus:high` keeps one.
 In a terminal the judge's questions are asked on the command line, and a line you type while the
 agents work is sent to them (`@agent-id text` for one agent). Run records go to
-`~/.agent-arena/runs/<run id>/`: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt
-and reply in `turns/`.
+`~/.agent-arena/projects/<project path>/runs/<run id>/`, the same folder the panel lists for that
+project: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt and reply in `turns/`.
 
 ## What to know before relying on it
 
@@ -582,10 +587,17 @@ and reply in `turns/`.
   the benchmark Claude Opus was the slower agent and Codex waited up to ten minutes for it. Set
   **wait for a slow agent** (`grace`) to stop waiting once a result passes every test, at the price
   of fewer results to compare.
-- **When a plan's limit is reached.** The step that met it fails, the run's notes say so once with
-  what the tool said (for Claude, when the limit resets), and nothing more is asked of the seats on
-  that account in this run: a judge on the same tool included. What was finished before still
-  counts, and agents on other tools carry on.
+- **When a plan's limit is reached.** A limit of one model ("You've hit your Fable limit") sets that
+  model aside for the rest of the run: every seat that uses it, the judge included, moves to the
+  seat's next model in the same step (a seat on Auto takes its next strength), and the run's notes say
+  so once. A seat with a fixed model and nothing to move to stops; the rest carry on. A limit of the
+  whole account (5-hour, weekly) ends the step that met it, and nothing more is asked of the seats on
+  that account in this run. What was finished before still counts, and agents on other tools carry
+  on. For the next message, **Change agents or models** under the box picks other models.
+- **Wait for a slow agent stops on the visible tests.** In the benchmark it cost a task: Codex
+  passed the tests the agents could see after 3 minutes, Claude was stopped 3 minutes later, and
+  Codex's solution failed 5 of 55 hidden tests that the full arena passed. Use it only when your
+  test command is thorough.
 - **The dollar figures.** They are what the agent itself reports. When Claude runs on your claude.ai
   login the figure is what the work would cost at API prices: it counts against the limits of your
   plan and is not charged, and the panel shows it as "≈ $0.52, not billed". A plain "$0.52" ran on

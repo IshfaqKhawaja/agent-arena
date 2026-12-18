@@ -124,6 +124,26 @@ export function limitReached(error: string): boolean {
   return /\b(?:hit|reached|exceeded) your (?:(?!rate\b|context\b|token\b)[\w-]+ ){0,2}limit\b|\busage limit (?:reached|exceeded)\b/i.test(error);
 }
 
+/**
+ * For a usage limit that is one model's ("You've hit your Fable limit ... Switch to another model"):
+ * the name of that model, lower case. undefined: the limit is the account's, for every model.
+ * `using` is the model the step ran on, named when the message names no model but says to switch.
+ */
+export function modelLimit(error: string, using?: ModelChoice): string | undefined {
+  if (!limitReached(error)) return undefined;
+  const named = /\b(?:hit|reached|exceeded) your ((?:[\w.-]+ ){0,2}?)limit\b/i.exec(error)?.[1].trim().toLowerCase() ?? '';
+  const known = [...Object.keys(CLAUDE_NAMES), ...Object.values(CLAUDE_NAMES).map((n) => n.toLowerCase())];
+  const mine = using ? [using.model, using.label ?? '', CLAUDE_NAMES[using.model] ?? ''].map((x) => x.toLowerCase()).filter(Boolean) : [];
+  if (named && (known.some((k) => k === named || k.startsWith(named + ' ')) || mine.some((m) => m.includes(named)))) return named.split(' ')[0];
+  if (/switch to another model/i.test(error) && using?.model) return using.model.toLowerCase();
+  return undefined;
+}
+
+/** Whether a model is the one a limit names. */
+export function limitNames(name: string, c: ModelChoice): boolean {
+  return [c.model, c.label ?? '', CLAUDE_NAMES[c.model] ?? ''].some((x) => x && x.toLowerCase().includes(name));
+}
+
 /** A failure that means "this account cannot use this model", as opposed to the work going wrong. */
 export function modelRefused(error: string): boolean {
   return /model/i.test(error) && /(not (found|supported|available|allowed|exist)|does not exist|invalid|unknown|no access|not have access|unsupported|permission)/i.test(error);

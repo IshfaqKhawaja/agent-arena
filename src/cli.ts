@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import * as readline from 'node:readline/promises';
 import {
   Arena, CONFIG_FILE, JOBS, SAMPLE_CONFIG, TIERS, agentFor, applyToWorkspace, autoRoster, describeChoice, detect, loadConfig, newRunId, readState,
-  removeSandboxes, scoreboardText, type ArenaEvent, type Detection, type Job, type RosterEntry, type RunState, type Tier,
+  removeSandboxes, scoreboardText, type ArenaEvent, type Detection, type Job, type RosterEntry, type RunState, type Tier, allRunRoots, projectRuns,
 } from './engine';
 
 const HELP = `Agent Arena: several agents, one prompt, one common solution.
@@ -48,7 +48,8 @@ Options for run:
   --no-writeup          do not write a commit message and PR text at the end
   --no-branch           do not put the winning result on a new branch at the end
   --no-judge            nobody asks questions; the scoreboard and votes decide
-  --runs <dir>          where run records go (default: ~/.agent-arena/runs)
+  --runs <dir>          where run records go (default: ~/.agent-arena/projects/<project path>/runs,
+                        the same folder the VS Code panel lists)
   --apply               apply the winning patch to the workspace when the run ends
   --quiet               print phases and the result only
 `;
@@ -117,16 +118,19 @@ async function main(): Promise<number> {
     return 0;
   }
   if (cmd === 'clean') {
-    const root = path.resolve(String(flags.get('runs') ?? path.join(os.homedir(), '.agent-arena', 'runs')));
+    // Every project's runs, unless one folder is named.
+    const roots = flags.has('runs') ? [path.resolve(String(flags.get('runs')))] : allRunRoots();
     let n = 0;
-    for (const name of fs.existsSync(root) ? fs.readdirSync(root) : []) {
-      const state = readState(path.join(root, name));
-      if (state && fs.existsSync(state.sandboxRoot)) {
-        await removeSandboxes(state.sandboxRoot);
-        n++;
+    for (const root of roots) {
+      for (const name of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+        const state = readState(path.join(root, name));
+        if (state && state.status !== 'running' && fs.existsSync(state.sandboxRoot)) {
+          await removeSandboxes(state.sandboxRoot);
+          n++;
+        }
       }
     }
-    console.log(`Deleted the copies of ${n} run(s) under ${root}`);
+    console.log(`Deleted the copies of ${n} run(s) under ${flags.has('runs') ? roots[0] : path.join(os.homedir(), '.agent-arena')}`);
     return 0;
   }
   if (cmd !== 'run') {
@@ -194,7 +198,7 @@ async function main(): Promise<number> {
   }
 
   const runId = newRunId();
-  const runDir = path.join(path.resolve(String(flags.get('runs') ?? path.join(os.homedir(), '.agent-arena', 'runs'))), runId);
+  const runDir = path.join(flags.has('runs') ? path.resolve(String(flags.get('runs'))) : projectRuns(workspace), runId);
   const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
   // --attach a.png,notes/ : files and folders given to every agent along with the prompt.
   const attachments = String(flags.get('attach') ?? '').split(',').map((s) => s.trim()).filter(Boolean).map((p) => {

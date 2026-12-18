@@ -1,14 +1,38 @@
 {
   "claude": {
     "label": "Claude alone",
-    "args": ["--agents", "claude:opus:high", "--no-judge"]
+    "args": [
+      "--agents",
+      "claude:opus:high",
+      "--no-judge"
+    ]
   },
   "codex": {
     "label": "Codex alone",
-    "args": ["--agents", "codex:gpt-5.6-luna:medium", "--no-judge"]
+    "args": [
+      "--agents",
+      "codex:gpt-5.6-luna:medium",
+      "--no-judge"
+    ]
   },
   "arena": {
     "label": "Agent Arena (Claude + Codex, Sonnet judge)",
-    "args": ["--agents", "claude:opus:high,codex:gpt-5.6-luna:medium", "--judge", "claude:sonnet"]
+    "args": [
+      "--agents",
+      "claude:opus:high,codex:gpt-5.6-luna:medium",
+      "--judge",
+      "claude:sonnet"
+    ]
+  },
+  "arena-grace": {
+    "label": "Agent Arena with grace 1 (stops waiting once a result passes every test)",
+    "args": [
+      "--agents",
+      "claude:opus:high,codex:gpt-5.6-luna:medium",
+      "--judge",
+      "claude:sonnet",
+      "--grace",
+      "1"
+    ]
   }
 }

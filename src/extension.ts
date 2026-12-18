@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
-  Arena, CONFIG_FILE, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, sandboxExists,
+  Arena, CONFIG_FILE, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, sandboxExists,
   branchSlug, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
   type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
   JOBS, JOB_LABEL, TIERS, type Job, type Tier,
@@ -139,6 +139,8 @@ function exchange(run: RunState): { id: string; prompt: string; attached: string
 }
 
 const ROSTER_KEY = 'agentArena.roster';
+/** Runs folders whose earlier runs were already moved there in this window. */
+const moved = new Set<string>();
 
 type FromView =
   | { type: 'ready' }
@@ -350,9 +352,31 @@ class Controller {
 
   // ------------------------------------------------------------------ storage
 
+  /**
+   * A project's runs are kept with the project's path, in `~/.agent-arena/projects/`, as the CLI
+   * keeps them: the same history however the folder is opened. Runs that an earlier version kept in
+   * VS Code's storage for this window are moved there the first time.
+   */
   private runsRoot(): string {
-    const root = path.join((this.context.storageUri ?? this.context.globalStorageUri).fsPath, 'runs');
-    fs.mkdirSync(root, { recursive: true });
+    const ws = this.workspace();
+    if (!ws) {
+      const root = path.join(this.context.globalStorageUri.fsPath, 'runs');
+      fs.mkdirSync(root, { recursive: true });
+      return root;
+    }
+    const root = projectRuns(ws);
+    if (!moved.has(root)) {
+      moved.add(root);
+      const old = this.context.storageUri?.fsPath;
+      // Before the publisher was named, the extension's storage was under `local.agent-arena`.
+      for (const from of old ? [old, path.join(path.dirname(old), 'local.agent-arena')] : []) {
+        try {
+          moveRuns(from, path.dirname(root));
+        } catch (e) {
+          console.error(`Agent Arena: could not move the runs in ${from}: ${(e as Error).message}`);
+        }
+      }
+    }
     return root;
   }
 
@@ -362,10 +386,12 @@ class Controller {
 
   listRuns(): RunState[] {
     const root = this.runsRoot();
+    const ws = this.workspace();
     const runs: RunState[] = [];
     for (const name of fs.readdirSync(root)) {
       const state = this.load(path.join(root, name));
-      if (state) runs.push(state);
+      // Two paths can make the same folder name: a run of another project is not this one's.
+      if (state && (!ws || !state.workspace || path.resolve(state.workspace) === path.resolve(ws))) runs.push(state);
     }
     return runs.sort((a, b) => b.startedAt - a.startedAt);
   }

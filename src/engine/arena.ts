@@ -9,7 +9,7 @@ import {
   answerPrompt, handPrompt, intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
-import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitReached, modelRefused, sameChoice } from './routing';
+import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
 import {
   branchSlug, createSandbox, defaultSandboxRoot, discardChanges as dropNow, folderOf, hasChanges as dirtyNow, isShared, markBase, pathIn, peek, resultBranch, runIn,
   sandboxExists, shareable, snapshot as recordNow,
@@ -173,6 +173,8 @@ export class Arena extends EventEmitter {
   private readonly aborter = new AbortController();
   /** Agents still on their first result, each with what stops it when the others are done waiting for it (see `grace`). */
   private readonly cuts = new Map<string, AbortController>();
+  /** Per account: the models that reached a limit of their own in this run (lower-case names). */
+  private readonly limited = new Map<string, string[]>();
   /** Proposals tested while the others still worked, and not changed since: the test step does not run them again. */
   private readonly early = new Set<Candidate>();
   /** How many questions were settled before the reviews: what is settled after them may bear on the merge. */
@@ -858,6 +860,22 @@ export class Arena extends EventEmitter {
       const why = this.fellBack.has(agentId) ? `in place of the ${describeChoice(own)}, which this account cannot use` : `the ${pick.tier} model of this seat`;
       this.stream(agentId, 'info', `${JOB_LABEL[job]}: ${describeChoice(pick.choice)} (${why})`);
     };
+    /** The model in use reached a limit of its own: take another one. Returns why the step cannot run, if none is left. */
+    const switchFromLimited = (said: string): string | undefined => {
+      const now = pick ? pick.choice : own;
+      const name = this.limitOn(agent.config, now);
+      if (!name) return undefined;
+      if (!refused.some((r) => r.model === now.model)) refused.push(now);
+      const auto = isAuto(agent.config);
+      const next = auto ? chooseFor(agent.config, job, this.config.routing, refused) : fallbackFor(agent.config, job, this.config.routing, refused);
+      if (!next || this.limitOn(agent.config, next.choice)) return said || `the ${describeChoice(now)} has reached its limit, and this seat has no other model to use`;
+      if (!auto) this.fellBack.add(agentId);
+      if (!look) this.stream(agentId, 'info', `The ${describeChoice(now)} has reached its limit. Using ${describeChoice(next.choice)} instead, for the rest of the run.`);
+      pick = next;
+      key = `${agentId}\n${cwd}\n${pick.choice.model}`;
+      announce();
+      return undefined;
+    };
     const n = String(++this.turnNo).padStart(2, '0');
     const base = path.join(this.state.runDir, 'turns', `${n}-${agentId}-${what.replace(/[^a-z0-9]+/gi, '-')}`);
     fs.writeFileSync(base + '.prompt.md', prompt);
@@ -940,6 +958,7 @@ export class Arena extends EventEmitter {
     };
 
     let result: TurnResult = { ok: false, text: '', error: 'not run' };
+    let switches = 0;
     const tries = look ? 0 : this.config.limits.retries;
     for (let attempt = 0; attempt <= tries; attempt++) {
       // Its account has used up what the plan allows: asking again only gets the same answer.
@@ -949,12 +968,33 @@ export class Arena extends EventEmitter {
         if (!look) this.stream(agentId, 'error', `${what} was not started: ${out}`);
         break;
       }
+      // Its model reached a limit of its own earlier in the run: another model, or no step.
+      const blocked = switchFromLimited('');
+      if (blocked) {
+        result = { ok: false, text: '', error: blocked };
+        if (!look) this.stream(agentId, 'error', `${what} was not started: ${blocked}`);
+        break;
+      }
       const sent = withNotes();
       if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
       result = await once(sent);
       if (this.aborter.signal.aborted || look?.signal.aborted || this.wasCut(agentId, job, beside)) break;
       if (result.ok) {
         if (result.sessionId && !look) this.sessions.set(key, result.sessionId);
+        break;
+      }
+      const oneModel = modelLimit(result.error ?? '', pick ? pick.choice : own);
+      if (oneModel) {
+        // One model's limit, not the account's: the step goes on with another model, as the tool itself says to.
+        this.modelOut(agent.config, oneModel, result.error ?? '');
+        // Only when the step ran on the model the limit names does another model help; and only a few times.
+        const blocked = this.limitOn(agent.config, pick ? pick.choice : own) && switches++ < 4 ? switchFromLimited(result.error ?? '') : result.error ?? '';
+        if (!blocked) {
+          if (!look) this.sessions.delete(key);
+          attempt--;
+          continue;
+        }
+        if (!look) this.stream(agentId, 'error', `${what} failed: ${blocked}`);
         break;
       }
       if (limitReached(result.error ?? '')) {
@@ -1183,6 +1223,28 @@ export class Arena extends EventEmitter {
   }
 
   /** An account has used up what its plan allows: said once, and nothing more is asked of its seats in this run. */
+  /** A limit that is one model's: that model is set aside for every seat on the account, and each moves to another. */
+  private modelOut(of: AgentConfig, name: string, said: string): void {
+    const account = accountOf(of);
+    const names = this.limited.get(account) ?? [];
+    if (names.includes(name)) return;
+    names.push(name);
+    this.limited.set(account, names);
+    const seats = [...this.agents.values()].filter((a) => accountOf(a.config) === account);
+    for (const a of seats) {
+      const refused = this.refused.get(a.config.id) ?? [];
+      this.refused.set(a.config.id, refused);
+      for (const c of Object.values(a.config.tiers ?? {})) if (c && limitNames(name, c) && !refused.some((r) => r.model === c.model)) refused.push(c);
+    }
+    const model = name.charAt(0).toUpperCase() + name.slice(1);
+    this.log('warn', `${model} has reached its limit on this account (${said.trim()}). Seats that use it switch to another model for the rest of the run; nothing else changes.`);
+  }
+
+  /** What stops this model being used on this seat's account, if a limit of its own was reached. */
+  private limitOn(of: AgentConfig, c: ModelChoice): string | undefined {
+    return (this.limited.get(accountOf(of)) ?? []).find((n) => limitNames(n, c));
+  }
+
   private outOfUsage(of: AgentConfig, said: string): void {
     const account = accountOf(of);
     if (this.spent.has(account)) return;

@@ -968,7 +968,7 @@
           ? `The agents talk about it with each other, one at a time${hasJudge ? ', and the judge sums it up' : ''}. No code is changed.`
           : followHint(state, follow, hasJudge) }),
         el('span', { class: 'spacer' }),
-        asTalk ? null : el('button', { class: 'link', text: 'Change agents first', title: 'Pick the agents and settings for this follow-up on the start screen', onclick: elsewhere }));
+        asTalk ? null : el('button', { class: 'link', text: 'Change agents or models', title: 'Pick other agents, models or settings for this follow-up on the start screen. The conversation carries on.', onclick: elsewhere }));
     return el('section', { class: 'card saybox', ondragover: (e) => { e.preventDefault(); }, ondrop: dropped },
       attachChips(sayAttachments),
       el('div', { class: 'row' },

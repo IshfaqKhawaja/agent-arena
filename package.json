@@ -2,7 +2,7 @@
   "name": "agent-arena",
   "displayName": "Agent Arena",
   "description": "Several coding agents (Claude Code, Codex, or any CLI agent, in any mix of models) work on one prompt in private copies of the project, are scored case by case, review each other, and converge on one common solution. A judge asks you what the agents need to know and names the winner.",
-  "version": "0.14.7",
+  "version": "0.14.8",
   "publisher": "IshfaqKhawaja",
   "license": "MIT",
   "repository": {

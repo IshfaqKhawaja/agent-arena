@@ -11,7 +11,8 @@ import {
 import { createSandbox, discardChanges, folderOf, hasChanges, markBase, runIn, snapshot } from '../engine/sandbox';
 import { createAgent } from '../engine/agents';
 import { extractJson } from '../engine/json';
-import { limitReached, modelRefused } from '../engine/routing';
+import { allRunRoots, moveRuns, projectRuns } from '../engine/store';
+import { limitReached, modelLimit, modelRefused } from '../engine/routing';
 import { casesFromJson, casesFromJunit } from '../engine/tests';
 
 const CALC = `exports.add = (a, b) => a - b;\nexports.sub = (a, b) => a + b;\nexports.mul = (a, b) => a + b;\n`;
@@ -2917,4 +2918,100 @@ test('a plan\'s usage limit is a failed step, not a reply: said once, not tried 
   ]);
   assert.deepEqual([state.verdict?.winner, state.verdict?.decidedBy], ['a', 'scoreboard'], 'what was finished before the limit still counts');
   await removeSandboxes(state.sandboxRoot);
+});
+
+test('a limit of one model moves every seat that uses it to another model; nothing else stops', async () => {
+  const LIMIT = 'You\'ve hit your Fable limit · resets Dec 21, 2:30pm (Asia/Kolkata). Switch to another model to continue.';
+  assert.equal(modelLimit(LIMIT, { model: 'fable' }), 'fable');
+  assert.equal(modelLimit('You\'ve hit your Opus limit', { model: 'claude-opus-5-5' }), 'opus');
+  for (const said of ['You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)', 'You\'ve hit your weekly limit', 'You\'ve hit your usage limit. Upgrade to Pro or try again in 3 hours.', 'Claude AI usage limit reached|1797500000', 'model not found']) {
+    assert.equal(modelLimit(said, { model: 'fable' }), undefined, `${said}: the account's limit, or no limit at all`);
+  }
+
+  const used: string[] = [];
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+    config: resolveConfig({
+      ...base, limits: { retries: 0 },
+      agents: [{ id: 'a', type: 'claude', model: 'auto' }, { id: 'c', type: 'claude', model: 'opus' }, { id: 'b', type: 'custom', command: 'x' }],
+      judge: { id: 'judge', type: 'claude', model: 'auto' },
+    }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        used.push(`a ${phase} ${req.model}`);
+        if (req.model === 'fable') return { ok: false, text: '', error: LIMIT };
+        if (phase === 'propose') fix(req.cwd, 'add', 'sub');
+        return ok(phase === 'propose' ? 'report a' : json({ best: 'a', approve: true }));
+      },
+      c: (phase, req) => {
+        used.push(`c ${phase} ${req.model}`);
+        if (phase === 'propose') fix(req.cwd, 'add');
+        return ok(phase === 'propose' ? 'report c' : json({ best: 'a', approve: true }));
+      },
+      b: (phase, req) => {
+        if (phase === 'propose') fix(req.cwd, 'mul');
+        return ok(phase === 'propose' ? 'report b' : json({ best: 'a', approve: true }));
+      },
+      judge: (phase, req) => {
+        used.push(`judge ${phase} ${req.model}`);
+        assert.notEqual(req.model, 'fable', 'the judge is not sent to the model that is out');
+        return ok(json({ winner: 'merged-r1', reasons: 'passes everything' }));
+      },
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(used.filter((u) => u.startsWith('a propose')), ['a propose fable', 'a propose sonnet'], 'one failed call, then the next model in the same step');
+  assert.ok(used.some((u) => u === 'judge judge sonnet'), used.join(', '));
+  // A seat with a fixed model runs on its own model: no step names another one for it.
+  assert.ok(used.filter((u) => u.startsWith('c ')).every((u) => u.endsWith(' undefined')) && used.includes('c review undefined') && used.includes('c vote undefined'), `the Opus seat is not stopped: ${used.join(', ')}`);
+  assert.deepEqual(state.log.filter((l) => /limit|plan allows/.test(l.text)).map((l) => l.text), [
+    `Fable has reached its limit on this account (${LIMIT}). Seats that use it switch to another model for the rest of the run; nothing else changes.`,
+  ]);
+  assert.equal(state.verdict?.winner, 'merged-r1');
+  assert.equal(state.verdict?.decidedBy, 'judge');
+  await removeSandboxes(state.sandboxRoot);
+});
+
+test('runs are kept per project, by its path; runs kept elsewhere before move there with the paths they record', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-home-'));
+  const ws = path.join(home, 'work', 'my project');
+  const root = projectRuns(ws, home);
+  assert.equal(root, path.join(home, 'projects', path.resolve(ws).replace(/[^A-Za-z0-9]/g, '-'), 'runs'));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(root), 'project.json'), 'utf8')).path, path.resolve(ws));
+  assert.equal(projectRuns(path.join(home, 'work', 'other'), home) === root, false, 'another project has its own');
+
+  // What an earlier version kept in VS Code's storage for the window.
+  const old = path.join(home, 'vscode-storage', 'IshfaqKhawaja.agent-arena');
+  const put = (id: string, status: string): void => {
+    const dir = path.join(old, 'runs', id);
+    fs.mkdirSync(path.join(dir, 'patches'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'patches', 'a.patch'), 'diff');
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ id, status, workspace: ws, runDir: dir, candidates: [{ patchFile: path.join(dir, 'patches', 'a.patch') }], attachments: [{ path: path.join(old, 'attachments', 'pic.png') }] }));
+  };
+  put('r1', 'done');
+  // A run copied here once before, still recording the folder it was made in.
+  const first = path.join(home, 'vscode-storage', 'local.agent-arena', 'runs', 'r4');
+  fs.mkdirSync(path.join(old, 'runs', 'r4', 'patches'), { recursive: true });
+  fs.writeFileSync(path.join(old, 'runs', 'r4', 'patches', 'b.patch'), 'diff b');
+  fs.writeFileSync(path.join(old, 'runs', 'r4', 'state.json'), JSON.stringify({ id: 'r4', status: 'stopped', runDir: first, candidates: [{ patchFile: path.join(first, 'patches', 'b.patch') }] }));
+  put('r2', 'running');
+  put('r3', 'done');
+  fs.mkdirSync(path.join(old, 'attachments'), { recursive: true });
+  fs.writeFileSync(path.join(old, 'attachments', 'pic.png'), 'png');
+  fs.mkdirSync(path.join(root, 'r3'));
+  fs.writeFileSync(path.join(root, 'r3', 'state.json'), '{"id":"r3","status":"done"}');
+
+  assert.equal(moveRuns(old, path.dirname(root)), 2);
+  const r4 = JSON.parse(fs.readFileSync(path.join(root, 'r4', 'state.json'), 'utf8'));
+  assert.equal(r4.runDir, path.join(root, 'r4'));
+  assert.equal(fs.readFileSync(r4.candidates[0].patchFile, 'utf8'), 'diff b', 'paths of where it was made lead here too');
+  const state = JSON.parse(fs.readFileSync(path.join(root, 'r1', 'state.json'), 'utf8'));
+  assert.equal(state.runDir, path.join(root, 'r1'));
+  assert.equal(fs.readFileSync(state.candidates[0].patchFile, 'utf8'), 'diff', 'a recorded path leads to the moved file');
+  assert.equal(fs.readFileSync(state.attachments[0].path, 'utf8'), 'png', 'attachments move along');
+  assert.ok(fs.existsSync(path.join(old, 'runs', 'r2')), 'a run still going stays where it is');
+  assert.equal(fs.readFileSync(path.join(root, 'r3', 'state.json'), 'utf8'), '{"id":"r3","status":"done"}', 'a run already there is not overwritten');
+  assert.equal(moveRuns(old, path.dirname(root)), 0, 'moving again moves nothing');
+  assert.ok(allRunRoots(home).includes(root));
+  fs.rmSync(home, { recursive: true, force: true });
 });
