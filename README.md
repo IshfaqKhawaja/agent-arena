@@ -250,15 +250,16 @@ off (**Settings → Save the result on a new branch**, `"branch": false`, `--no-
 2. Write what you want done, or ask a question. The agents that will work on it are the chips
    under the box: click one to change its model, **+ Agent** to add one, the **Judge** chip to
    change or drop the judge.
-3. Press **Start** (Enter; Shift+Enter for a new line). If the judge has questions, they appear
-   right above the message box, in view wherever you are on the page, and the status bar says the
-   run needs your answer. Pick or type the answers, or write one message in the box below: while
-   the judge waits on its questions, what you send it is taken as the answer to all of them.
+3. Press **Start** (Enter; Shift+Enter for a new line). If the judge has questions, they open in a
+   dialog in place of the message box, one question at a time, and the status bar says the run
+   needs your answer. Use ↑↓ and Enter, or press a choice's number; the last row takes an answer in
+   your own words. Esc leaves a question to the agents. Once the last one is answered, the answers
+   go.
 4. When the run ends, the result is at the top in plain words: read it, press **See the changes**,
    then **Apply to my project**. A question gets its answer there instead.
 
-**Options**, under the box on the start screen and above the message box under a run, are radio
-buttons you can change at any time, also while the agents work: whether they may ask you
+**Options**, under the box on the start screen and behind **⚙ Options** along the bottom of the
+message box under a run, are radio buttons you can change at any time, also while the agents work: whether they may ask you
 questions, whether they talk it over and for how long, whether they look at each other while they
 work, how long a slow agent is waited for, whether they judge each other's results, subagents, what happens when a result is picked, the
 commit message and PR text, and the result branch. Under a run, a change counts for the rest of
@@ -342,9 +343,10 @@ model remembered: every step is given everything it needs.
 The box at the bottom of a run is for talking to the team while it works. Nothing stops for it.
 
 What you say and what comes back is shown under the agents, right above that box, as **You and the
-team**. Every message is shown in full and scrolls with the page; the page follows the newest one
-while you are at the bottom. Only the box you write in stays fixed at the bottom of the window.
-**Hide** folds the conversation to its title.
+team**, in a window of its own that scrolls inside itself and stays on the newest message unless you
+scroll up in it. The box you write in stays fixed at the bottom of the window: Enter sends,
+Shift+Enter starts a new line, and along its bottom edge are 📎, who the message is for, and
+**⚙ Options**. **Hide** folds the conversation to its title.
 
 **To the judge** (where the box points when there is a judge): the judge answers right away, beside
 the agents' work. Before it answers it is shown what every agent is doing: its current step, the

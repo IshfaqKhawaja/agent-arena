@@ -24,6 +24,10 @@
   const expanded = new Set(); // agents whose activity is shown in the list
   let answers = {}; // question id -> answer being composed
   let answersFor = 0;
+  let askAt = 0; // the question shown in the judge's dialog
+  let askCursor = 0; // the highlighted choice in it; one past the last choice is your own answer
+  let askFocus = false; // put the keyboard on the dialog at the next render
+  let optsOpen = false; // the options panel above the message box under a run
   const openKeys = new Set(saved.open || []);
   const lanes = new Map();
   const FEED = '*'; // the lane that holds every agent's items in the order they happened
@@ -424,7 +428,7 @@
         el('span', { text }))));
   }
 
-  function optionsCard(o, ctx, set, title, note) {
+  function optionsCard(o, ctx, set, title, note, close) {
     const many = ctx.agents > 1;
     const few = o.discussion !== 'unlimited' && Number(o.discussion) > 1 ? Number(o.discussion) : 3;
     const talk = o.discussion === 'unlimited' ? 'unlimited' : String(Number(o.discussion) > 1 ? few : Number(o.discussion));
@@ -447,8 +451,10 @@
       ctx.solve ? ['branch', 'Save the result on a new branch', o.branch === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'In a git project, when the run ends. Your files and current branch stay as they are.'] : null,
     ].filter(Boolean);
     const value = (key, v) => (key === 'discussion' ? (v === 'unlimited' ? v : Number(v)) : key === 'grace' ? Number(v) : ['peerVote', 'subagents', 'writeup', 'branch'].includes(key) ? v === 'yes' : v);
-    return el('section', { class: 'card options' },
-      el('div', { class: 'row optionshead' }, el('h3', { text: title }), note ? el('span', { class: 'muted small', text: note }) : null),
+    return el('section', { class: 'card options' + (close ? ' docked' : '') },
+      el('div', { class: 'row optionshead' }, el('h3', { text: title }), note ? el('span', { class: 'muted small', text: note }) : null,
+        close ? el('span', { class: 'spacer' }) : null,
+        close ? el('button', { class: 'icon', title: 'Hide the options', 'aria-label': 'Hide the options', text: '×', onclick: close }) : null),
       el('div', { class: 'optgrid' }, groups.map(([key, label, current, choices, off, tip]) => el('div', { class: 'opt' + (off ? ' off' : ''), title: off || tip },
         el('span', { class: 'opt-label', text: label }),
         radios(label, key, current, choices, (v) => set(key, value(key, v)), off)))));
@@ -528,22 +534,92 @@
     return c.kind === 'merged' ? `the combined result (written by ${labelOf(c.author)})` : `${labelOf(c.author)}'s result`;
   }
 
+  /**
+   * The judge's questions, as a dialog in place of the message box: one question at a time, its
+   * choices as a numbered list. ↑↓ move, Enter or a number picks and goes on, the last row takes
+   * an answer in your own words. Once the last question is answered, the answers go.
+   */
   function questionCard(state) {
     const pending = state.pending;
     if (!pending) return null;
-    if (answersFor !== pending.askedAt) { answers = {}; answersFor = pending.askedAt; }
+    const qs = pending.questions;
+    const cursorFor = (q) => {
+      const i = q.options.indexOf(answers[q.id]);
+      if (i >= 0) return i;
+      if (answers[q.id]) return q.options.length;
+      const r = q.options.indexOf(q.recommended);
+      return r >= 0 ? r : 0;
+    };
+    if (answersFor !== pending.askedAt) {
+      answers = {}; answersFor = pending.askedAt; askAt = 0;
+      askCursor = cursorFor(qs[0]);
+      askFocus = true;
+    }
+    askAt = Math.min(askAt, qs.length - 1);
+    const q = qs[askAt];
+    const n = q.options.length;
     const send = (skip) => vscode.postMessage({ type: 'answer', answers: skip ? null : answers });
-    return el('section', { class: 'card ask' },
-      el('h3', { text: pending.questions.length === 1 ? 'The judge has a question for you' : `The judge has ${pending.questions.length} questions for you` }),
-      el('p', { class: 'muted', text: (pending.stage === 'start' ? 'The agents start once you answer. Leave any question empty to let them decide.' : 'The agents could not settle this themselves. The common solution is written once you answer.') + ' Or write your answer in the message box below, in your own words.' }),
-      pending.questions.map((q) => el('div', { class: 'question' },
-        el('div', { class: 'q-text' }, prose(q.question)),
+    const go = (i) => { askAt = i; askCursor = cursorFor(qs[i]); askFocus = true; render(); };
+    const next = () => (askAt < qs.length - 1 ? go(askAt + 1) : send(false));
+    const toOwn = () => { askCursor = n; askFocus = true; render(); };
+    const choose = (i) => {
+      if (i < n) { answers[q.id] = q.options[i]; next(); } else toOwn();
+    };
+    const keys = (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON' || e.isComposing) return;
+      const k = e.key;
+      if (k === 'ArrowDown' || k === 'ArrowUp') {
+        e.preventDefault();
+        askCursor = Math.max(0, Math.min(n, askCursor + (k === 'ArrowDown' ? 1 : -1)));
+        askFocus = true;
+        render();
+      } else if (k === 'Enter') { e.preventDefault(); choose(askCursor); }
+      else if (/^[1-9]$/.test(k) && Number(k) <= n + 1) { e.preventDefault(); askCursor = Number(k) - 1; choose(askCursor); }
+      else if (k === 'ArrowRight' && askAt < qs.length - 1) { e.preventDefault(); go(askAt + 1); }
+      else if (k === 'ArrowLeft' && askAt > 0) { e.preventDefault(); go(askAt - 1); }
+      else if (k === 'Escape') { e.preventDefault(); answers[q.id] = ''; next(); }
+    };
+    const own = q.options.includes(answers[q.id]) ? '' : (answers[q.id] || '');
+    const row = (i, label, extra) => el('div', {
+      class: 'askopt' + (i === askCursor ? ' hl' : ''), role: 'radio', 'aria-checked': String(i < n ? answers[q.id] === label : !!own),
+      onclick: () => { askCursor = i; choose(i); },
+    },
+      el('span', { class: 'radio' + ((i < n ? answers[q.id] === label : !!own) ? ' on' : '') }),
+      el('span', { class: 'askopt-text' }, extra || el('span', { class: 'askopt-label', text: label }),
+        i < n && label === q.recommended ? el('span', { class: 'askopt-sub', text: 'Suggested by the judge' }) : null),
+      el('span', { class: 'askkey', text: String(i + 1) }));
+    const ownInput = el('input', {
+      type: 'text', class: 'askown', 'aria-label': 'Your own answer', value: own,
+      placeholder: n ? 'Something else: type it here' : 'Your answer',
+      onfocus: () => { if (askCursor !== n) { askCursor = n; render(); } },
+      oninput: (e) => { answers[q.id] = e.target.value; },
+      onkeydown: (e) => {
+        if (e.isComposing) return;
+        if (e.key === 'Enter') { e.preventDefault(); answers[q.id] = e.target.value.trim(); next(); }
+        else if (e.key === 'ArrowUp' && n) { e.preventDefault(); askCursor = n - 1; askFocus = true; render(); }
+        else if (e.key === 'Escape') { e.preventDefault(); answers[q.id] = ''; next(); }
+      },
+    });
+    return el('section', { class: 'askdialog', tabindex: 0, role: 'dialog', 'aria-label': 'The judge\'s questions', onkeydown: keys },
+      el('div', { class: 'askhead' },
+        el('span', { class: 'askwho' }, el('span', { class: 'askmark', text: '?' }), el('span', { text: qs.length === 1 ? 'The judge asks' : 'The judge has some questions' })),
+        qs.length > 1 ? el('div', { class: 'asktabs', role: 'tablist' }, qs.map((x, i) => el('button', {
+          class: 'asktab' + (i === askAt ? ' on' : '') + (answers[x.id] ? ' done' : ''), role: 'tab', 'aria-selected': String(i === askAt),
+          title: x.question, onclick: (e) => { e.stopPropagation(); go(i); },
+        }, answers[x.id] ? '✓ ' : '', `Question ${i + 1}`))) : null,
+        el('span', { class: 'spacer' }),
+        el('span', { class: 'muted small', text: pending.stage === 'start' ? 'The agents start once you answer' : 'The agents could not settle this' })),
+      el('div', { class: 'askbody' },
+        el('div', { class: 'askq' }, prose(q.question)),
         q.why ? el('div', { class: 'muted small', text: q.why }) : null,
-        q.options.length ? el('div', { class: 'row options' }, q.options.map((o) => el('button', { class: 'option' + (answers[q.id] === o ? ' on' : ''), 'aria-pressed': String(answers[q.id] === o), onclick: () => { answers[q.id] = answers[q.id] === o ? '' : o; render(); } }, o, o === q.recommended ? el('span', { class: 'tag good', text: 'suggested' }) : null))) : null,
-        el('input', { type: 'text', class: 'wide', 'aria-label': 'Your answer', placeholder: q.options.length ? 'Or answer in your own words' : 'Your answer', value: q.options.includes(answers[q.id]) ? '' : (answers[q.id] || ''), oninput: (e) => { answers[q.id] = e.target.value; } }))),
-      el('div', { class: 'row end' },
-        el('button', { class: 'secondary', text: 'Let the agents decide', onclick: () => send(true) }),
-        el('button', { class: 'primary', text: 'Send answers', onclick: () => send(false) })));
+        el('div', { class: 'askopts', role: 'radiogroup' },
+          q.options.map((o, i) => row(i, o)),
+          n ? row(n, '', ownInput) : ownInput)),
+      el('div', { class: 'askfoot' },
+        el('span', { class: 'muted small', text: `Enter to choose · ↑↓ to move${qs.length > 1 ? ' · ←→ between questions' : ''} · Esc to leave it to the agents` }),
+        el('span', { class: 'spacer' }),
+        el('button', { class: 'ghost', text: 'Let the agents decide', title: 'Send no answers: the agents decide everything asked here', onclick: () => send(true) }),
+        el('button', { class: 'primary', text: qs.length > 1 ? 'Send answers' : 'Send', onclick: () => send(false) })));
   }
 
   /** How each agent ranked the finished results, best first. */
@@ -987,27 +1063,41 @@
           : followHint(state, follow, hasJudge) }),
         el('span', { class: 'spacer' }),
         asTalk ? null : el('button', { class: 'link', text: 'Change agents or models', title: 'Pick other agents, models or settings for this follow-up on the start screen. The conversation carries on.', onclick: elsewhere }));
-    return el('section', { class: 'card saybox', ondragover: (e) => { e.preventDefault(); }, ondrop: dropped },
-      attachChips(sayAttachments),
-      el('div', { class: 'row' },
-        attachMenu('sayattach', ''),
-        live && state.agents.length > 1 ? el('select', { 'aria-label': 'Send to', onchange: (e) => { sayTo = e.target.value; render(); } },
-          el('option', { value: 'all', text: 'Everyone', selected: to === 'all' }),
-          state.agents.map((a) => el('option', { value: a.id, text: a.label, selected: to === a.id })))
-          : followOptions.length > 1 ? el('select', { 'aria-label': 'Send the follow-up to', title: 'Who takes this follow-up', onchange: (e) => { followTo = e.target.value; render(); } },
-            followOptions.map(([v, t]) => el('option', { value: v, text: t, selected: follow === v }))) : null,
-        el('textarea', {
-          class: 'grow', rows: 1, value: sayText, 'aria-label': live ? 'Message to the agents' : 'Follow-up',
-          placeholder: live ? (talking ? 'Say something in their conversation…' : 'Message the agents…') : asTalk ? (state.kind === 'talk' ? 'Say something to them…' : 'What should they discuss?') : 'Ask a follow-up…',
-          oninput: (e) => { sayText = e.target.value; e.target.style.height = 'auto'; e.target.style.height = Math.min(160, e.target.scrollHeight + 2) + 'px'; },
-          onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } },
-          onpaste: (e) => { const files = [...((e.clipboardData && e.clipboardData.files) || [])]; if (files.length) { e.preventDefault(); sendFiles(files); } },
-        }),
-        canTalk ? el('button', { class: 'option talktoggle' + (asTalk ? ' on' : ''), 'aria-pressed': String(asTalk), 'aria-label': 'Discuss', text: '💬 Discuss',
-          title: 'On: the agents talk about it with each other, one at a time, and nothing is changed. Off: a normal follow-up.',
-          onclick: () => { sayTalk = !asTalk; render(); } }) : null,
-        el('button', { class: 'primary send', text: 'Send', onclick: send })),
-      hint);
+    const box = el('textarea', {
+      class: 'msg', rows: 1, value: sayText, 'aria-label': live ? 'Message to the agents' : 'Follow-up',
+      placeholder: (live ? (talking ? 'Say something in their conversation…' : 'Message the agents…') : asTalk ? (state.kind === 'talk' ? 'Say something to them…' : 'What should they discuss?') : 'Ask a follow-up…') + '   (Enter to send, Shift+Enter for a new line)',
+      oninput: (e) => { sayText = e.target.value; grow(e.target); },
+      onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } },
+      onpaste: (e) => { const files = [...((e.clipboardData && e.clipboardData.files) || [])]; if (files.length) { e.preventDefault(); sendFiles(files); } },
+    });
+    requestAnimationFrame(() => grow(box));
+    return [
+      el('section', { class: 'saybox inputbox', ondragover: (e) => { e.preventDefault(); }, ondrop: dropped },
+        attachChips(sayAttachments),
+        box,
+        el('div', { class: 'inputfoot' },
+          attachMenu('sayattach', ''),
+          live && state.agents.length > 1 ? el('select', { class: 'ghost', 'aria-label': 'Send to', title: 'Who this message is for', onchange: (e) => { sayTo = e.target.value; render(); } },
+            el('option', { value: 'all', text: 'To everyone', selected: to === 'all' }),
+            state.agents.map((a) => el('option', { value: a.id, text: 'To ' + a.label, selected: to === a.id })))
+            : followOptions.length > 1 ? el('select', { class: 'ghost', 'aria-label': 'Send the follow-up to', title: 'Who takes this follow-up', onchange: (e) => { followTo = e.target.value; render(); } },
+              followOptions.map(([v, t]) => el('option', { value: v, text: t, selected: follow === v }))) : null,
+          canTalk ? el('button', { class: 'ghost' + (asTalk ? ' on' : ''), 'aria-pressed': String(asTalk), 'aria-label': 'Discuss', text: '💬 Discuss',
+            title: 'On: the agents talk about it with each other, one at a time, and nothing is changed. Off: a normal follow-up.',
+            onclick: () => { sayTalk = !asTalk; render(); } }) : null,
+          host.runOptions ? el('button', { class: 'ghost' + (optsOpen ? ' on' : ''), 'aria-expanded': String(optsOpen), 'aria-label': 'Options',
+            title: optsOpen ? 'Hide the options' : 'Show the options: questions, talking it over, looking at each other, and the rest. They can be changed at any time.',
+            onclick: () => { optsOpen = !optsOpen; render(); } }, '⚙ Options ', el('span', { class: 'caret', text: optsOpen ? '▾' : '▴' })) : null,
+          el('span', { class: 'spacer' }),
+          el('button', { class: 'sendbtn', title: 'Send (Enter)', 'aria-label': 'Send', onclick: send }, '↑'))),
+      hint,
+    ];
+  }
+
+  /** A message box grows with what is written in it, up to a limit, then scrolls. */
+  function grow(box) {
+    box.style.height = 'auto';
+    box.style.height = Math.min(200, box.scrollHeight + 2) + 'px';
   }
 
   /** What happens to a follow-up sent to `follow`, in one line under the box. */
@@ -1050,7 +1140,7 @@
     // Who has the floor: the agent whose turn it is, or the judge looking in between turns.
     const speaking = going ? state.agents.find((a) => a.role === 'contestant' && a.status === 'working') : null;
     const judging = going && !speaking ? state.agents.find((a) => a.role === 'judge' && a.status === 'working') : null;
-    const thread = el('div', { class: 'talkthread' },
+    const thread = el('div', { class: 'talkthread', 'data-keep': 'talk' },
       talk.map((m) => m.from === 'user'
         ? el('div', { class: 'talkmsg you' },
           el('div', { class: 'row' }, el('strong', { text: 'You' }), el('span', { class: 'muted small', text: (!m.to || m.to === 'all' ? 'to everyone' : 'to ' + labelOf(m.to)) + ' · ' + clock(m.t) })),
@@ -1072,7 +1162,6 @@
     d.open = talkOpen === null ? byDefault : talkOpen;
     d.addEventListener('toggle', () => { if (d.open !== (talkOpen === null ? byDefault : talkOpen)) talkOpen = d.open; });
     // While they talk, the newest message stays in view.
-    if (going && !own) requestAnimationFrame(() => { thread.scrollTop = thread.scrollHeight; });
     return d;
   }
 
@@ -1208,7 +1297,7 @@
       el('span', { class: 'spacer' }),
       el('button', { class: 'link', 'aria-expanded': String(chatOpen), title: chatOpen ? 'Fold the conversation away to see more of the agents' : 'Show the conversation', text: chatOpen ? 'Hide' : 'Show', onclick: () => { chatOpen = !chatOpen; chatJump = true; render(); } }));
     if (!chatOpen) return el('section', { class: 'card chatbox folded' }, head);
-    return el('section', { class: 'card chatbox' }, head, el('div', { class: 'chat', role: 'log', 'aria-label': 'Your conversation with the team' }, ...mine.map((n) => {
+    return el('section', { class: 'card chatbox' }, head, el('div', { class: 'chat', role: 'log', 'data-keep': 'chat', 'aria-label': 'Your conversation with the team' }, ...mine.map((n) => {
       const passed = all.filter((x) => x.about === n.id);
       const quiet = !n.answered && !(n.replies || []).length && !(n.waiting || []).length && !passed.length;
       return [
@@ -1277,12 +1366,16 @@
       agentsSection(state),
       // The conversation is shown in full, under the agents and right above where you write.
       chat(state),
-      host.runOptions ? optionsCard(host.runOptions,
-        { judge: state.agents.some((a) => a.role === 'judge'), agents: state.agents.filter((a) => a.role === 'contestant').length, solve: state.mode === 'solve', test: !!state.testCommand },
-        (key, v) => { host.runOptions = Object.assign({}, host.runOptions, { [key]: v }); render(); vscode.postMessage({ type: 'options', id: state.id, options: { [key]: v } }); },
-        'Options', live ? 'Changes count for the rest of this run, and for what you send next.' : 'For what you send next.') : null,
       // Docked: the judge's questions and the message box are in view wherever the page is scrolled.
-      el('div', { class: 'dock' }, questionCard(state), sayBox(state)),
+      // While the judge asks, its questions take the message box's place, as a dialog.
+      el('div', { class: 'dock' }, state.pending ? questionCard(state) : [
+        optsOpen && host.runOptions ? optionsCard(host.runOptions,
+          { judge: state.agents.some((a) => a.role === 'judge'), agents: state.agents.filter((a) => a.role === 'contestant').length, solve: state.mode === 'solve', test: !!state.testCommand },
+          (key, v) => { host.runOptions = Object.assign({}, host.runOptions, { [key]: v }); render(); vscode.postMessage({ type: 'options', id: state.id, options: { [key]: v } }); },
+          'Options', live ? 'Changes count for the rest of this run, and for what you send next.' : 'For what you send next.',
+          () => { optsOpen = false; render(); }) : null,
+        sayBox(state),
+      ]),
     ];
   }
 
@@ -1305,6 +1398,11 @@
     for (const lane of lanes.values()) {
       if (lane.body.isConnected) lane.keep = { bottom: lane.body.scrollHeight - lane.body.scrollTop - lane.body.clientHeight < 80, top: lane.body.scrollTop };
     }
+    // Boxes that scroll on their own (the conversation with the team, the agents' talk) keep their
+    // place across a re-render, and stay at the newest message when they were there.
+    const keep = {};
+    for (const n of app.querySelectorAll('[data-keep]')) keep[n.dataset.keep] = { bottom: n.scrollHeight - n.scrollTop - n.clientHeight < 40, top: n.scrollTop };
+    const jump = chatJump;
     chatJump = false;
     const body = host.state ? runView(host.state) : [composer()];
     const chatting = host.state && chatOpen && (host.state.notes || []).some((n) => !n.via && !n.inTalk);
@@ -1314,6 +1412,10 @@
     for (const lane of lanes.values()) {
       if (lane.body.isConnected) lane.body.scrollTop = lane.keep.bottom ? lane.body.scrollHeight : lane.keep.top;
     }
+    for (const n of app.querySelectorAll('[data-keep]')) {
+      const k = keep[n.dataset.keep];
+      n.scrollTop = !k || k.bottom || jump ? n.scrollHeight : k.top;
+    }
     if (page) page.scrollTop = follow && host.state ? page.scrollHeight : scroll;
     // A re-render must not take the keyboard away from the field being typed in.
     if (focusKey) {
@@ -1321,6 +1423,17 @@
       if (again) {
         again.focus();
         if (caret !== null && again.setSelectionRange) { try { again.setSelectionRange(caret, caret); } catch (e) { /* not a text field */ } }
+      }
+    }
+    // The judge's dialog takes the keyboard when it opens and as you move in it: Enter and the numbers work at once.
+    if (askFocus) {
+      askFocus = false;
+      const dialog = app.querySelector('.askdialog');
+      const target = dialog && (dialog.querySelector('.askopt.hl .askown, .askopts > .askown') || dialog);
+      if (target) {
+        target.focus({ preventScroll: true });
+        const hl = dialog.querySelector('.askopt.hl');
+        if (hl) hl.scrollIntoView({ block: 'nearest' });
       }
     }
   }

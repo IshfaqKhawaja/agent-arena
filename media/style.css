@@ -464,3 +464,61 @@ button.gear.on { border-color: var(--vscode-focusBorder, #0078d4); }
 .override h4 { margin: 0 0 4px; }
 .rankings .ranking { padding: 4px 0; display: flex; flex-direction: column; gap: 2px; }
 .rankings .ranking .row { gap: 10px; align-items: baseline; flex-wrap: wrap; }
+
+/* ---------------------------------------------------------------------------------------------
+   0.15: the message box, the judge's questions and the conversation, laid out as in a chat
+   panel: one rounded box to write in with its controls along its bottom edge, questions in a
+   dialog in its place, and the conversation in a window of its own that scrolls inside itself. */
+
+/* The message box. */
+.saybox.inputbox { display: flex; flex-direction: column; min-width: 0; padding: 0; border: 1px solid var(--vscode-input-border, var(--line)); border-radius: 8px; background: var(--vscode-menu-background, var(--vscode-input-background)); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1); transition: border-color 0.15s, box-shadow 0.15s; }
+.saybox.inputbox:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent), 0 1px 2px rgba(0, 0, 0, 0.1); }
+.inputbox textarea.msg { width: 100%; resize: none; border: none; background: transparent; color: var(--vscode-input-foreground); padding: 10px 14px; min-height: 1.5em; max-height: 200px; line-height: 1.5; overflow-y: auto; }
+.inputbox textarea.msg:focus, .inputbox textarea.msg:focus-visible { outline: none; }
+.inputbox textarea.msg::placeholder { color: var(--vscode-input-placeholderForeground, var(--dim)); }
+.inputbox > .attached { padding: 8px 10px 0; }
+.inputfoot { display: flex; align-items: center; gap: 4px; min-width: 0; padding: 4px 5px; border-top: 0.5px solid var(--vscode-input-border, var(--line)); color: var(--dim); }
+.inputfoot .menuwrap { display: inline-flex; }
+.inputfoot button.chip.attach, button.ghost, select.ghost { background: none; border: none; color: var(--dim); font-size: 0.9em; padding: 2px 8px; min-height: 24px; border-radius: 4px; font-weight: 400; }
+select.ghost { cursor: pointer; max-width: 220px; }
+.inputfoot button.chip.attach:hover, button.ghost:hover:not(:disabled), select.ghost:hover { background: var(--vscode-toolbar-hoverBackground, var(--soft)); color: var(--vscode-foreground); }
+button.ghost.on { color: var(--vscode-foreground); background: var(--vscode-toolbar-activeBackground, var(--soft)); }
+button.sendbtn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; min-height: 0; padding: 0; border-radius: 5px; font-weight: 700; font-size: 1em; }
+.dock > .row.muted.small { padding: 0 4px; }
+
+/* The options, above the message box when asked for. */
+.dock .card.options.docked { max-height: 42vh; overflow-y: auto; padding: 10px 14px; border-radius: 8px; background: var(--vscode-menu-background, var(--surface)); }
+.dock .card.options.docked .optionshead { align-items: center; }
+
+/* The judge's questions: a dialog where the message box was. */
+.askdialog { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 8px; background: var(--vscode-menu-background, var(--surface)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent), 0 4px 18px -8px rgba(0, 0, 0, 0.5); max-height: 70vh; }
+.askdialog:focus { outline: none; }
+.askhead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.askwho { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.askmark { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-size: 0.8em; font-weight: 700; }
+.asktabs { display: flex; gap: 10px; min-width: 0; }
+button.asktab { background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0; color: var(--vscode-foreground); padding: 2px 2px; min-height: 0; font-size: 0.85em; font-weight: 500; }
+button.asktab:hover:not(:disabled) { background: none; opacity: 0.8; }
+button.asktab.done { color: var(--dim); font-weight: 400; }
+button.asktab.on { border-bottom-color: var(--accent); color: var(--vscode-foreground); }
+.askbody { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 0; }
+.askq { font-weight: 500; }
+.askq p:first-child { margin-top: 0; }
+.askopts { display: flex; flex-direction: column; gap: 2px; }
+.askopt { display: flex; align-items: flex-start; gap: 10px; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
+.askopt:hover { background: var(--vscode-toolbar-hoverBackground, var(--soft)); }
+.askopt.hl { background: var(--vscode-list-hoverBackground, var(--soft)); box-shadow: inset 2px 0 0 0 var(--accent); }
+.askopt .radio { flex: none; margin-top: 3px; width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--dim); display: inline-flex; align-items: center; justify-content: center; }
+.askopt .radio.on { border-color: var(--accent); background: var(--vscode-button-background); }
+.askopt .radio.on::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--vscode-button-foreground); }
+.askopt-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.askopt-label { font-size: 0.95em; font-weight: 500; overflow-wrap: anywhere; }
+.askopt-sub { font-size: 0.85em; color: var(--dim); }
+.askkey { flex: none; font-size: 0.85em; opacity: 0.55; font-variant-numeric: tabular-nums; margin-top: 2px; }
+input.askown { width: 100%; font-size: 0.92em; padding: 4px 8px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-input-border, var(--line)); border-radius: 4px; }
+input.askown:focus { outline: none; border-color: var(--accent); }
+.askfoot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--line); }
+
+/* The conversation with the team scrolls inside its own window, newest message at the bottom. */
+.chatbox .chat { max-height: 36vh; overflow-y: auto; padding-right: 4px; scrollbar-gutter: stable; }
+.card.talk .talkthread { max-height: 46vh; overflow-y: auto; padding-right: 4px; scrollbar-gutter: stable; }
