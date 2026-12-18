@@ -20,7 +20,7 @@ import { UNWATCHED_TALK_LIMIT } from './types';
 import type {
   Attached,
   Attachment,
-  Agent, AgentConfig, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
+  Agent, AgentConfig, LiveOptions, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
   NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
@@ -173,6 +173,8 @@ export class Arena extends EventEmitter {
   private readonly aborter = new AbortController();
   /** Agents still on their first result, each with what stops it when the others are done waiting for it (see `grace`). */
   private readonly cuts = new Map<string, AbortController>();
+  /** Seats that say for themselves whether they may start subagents: the run's setting does not change them. */
+  private readonly ownSubagents = new Set<string>();
   /** Per account: the models that reached a limit of their own in this run (lower-case names). */
   private readonly limited = new Map<string, string[]>();
   /** Proposals tested while the others still worked, and not changed since: the test step does not run them again. */
@@ -256,7 +258,10 @@ export class Arena extends EventEmitter {
     const factory = opts.agentFactory ?? createAgent;
     const all = [...this.contestants, ...(this.judge ? [this.judge] : [])];
     // A seat that does not say whether it may start subagents goes by the run's setting.
-    for (const a of all) this.agents.set(a.id, factory(a.subagents === undefined && this.config.subagents ? { ...a, subagents: true } : a));
+    for (const a of all) {
+      if (a.subagents !== undefined) this.ownSubagents.add(a.id);
+      this.agents.set(a.id, factory({ ...a, subagents: a.subagents ?? (this.config.subagents || undefined) }));
+    }
 
     const id = opts.runId ?? newRunId();
     const testCommand = this.config.mode === 'solve' ? this.config.test.command : '';
@@ -812,6 +817,57 @@ export class Arena extends EventEmitter {
     }
   }
 
+  /**
+   * The user changed settings while the run goes on. Each counts from the next point the run reads
+   * it: a discussion already going keeps its length, a look already started finishes. Returns what
+   * changed, in words.
+   */
+  /** The settings that can change while the run goes on, as they stand now. */
+  options(): LiveOptions {
+    const c = this.config;
+    return { ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch };
+  }
+
+  setOptions(o: LiveOptions): string[] {
+    const c = this.config;
+    const said: string[] = [];
+    if (o.ask && ['never', 'start', 'always'].includes(o.ask) && o.ask !== c.ask) {
+      c.ask = o.ask;
+      said.push({ always: 'the agents may ask you questions', start: 'questions only before the work starts', never: 'no questions' }[o.ask]);
+    }
+    if (o.discussion !== undefined && o.discussion !== c.discussion && (o.discussion === 'unlimited' || (Number.isInteger(o.discussion) && o.discussion >= 0 && o.discussion <= 100))) {
+      c.discussion = o.discussion;
+      said.push(o.discussion === 'unlimited' ? 'the agents talk for as long as they need' : o.discussion === 0 ? 'the agents do not talk it over' : `the agents talk it over in up to ${o.discussion} message${o.discussion === 1 ? '' : 's'} each`);
+    }
+    if ((o.watch === 'off' || o.watch === 'peers') && o.watch !== c.watch) {
+      c.watch = o.watch;
+      said.push(o.watch === 'peers' ? 'the agents look at each other while they work' : 'the agents no longer look at each other');
+    }
+    if (typeof o.grace === 'number' && o.grace >= 0 && o.grace <= 100 && o.grace !== c.grace) {
+      c.grace = o.grace;
+      said.push(o.grace === 0 ? 'every agent is waited for' : `a slow agent is waited for ${o.grace === 1 ? 'as long again' : `${o.grace} times as long`} as the first passing result took`);
+    }
+    if (typeof o.subagents === 'boolean' && o.subagents !== c.subagents) {
+      c.subagents = o.subagents;
+      for (const [id, a] of this.agents) if (!this.ownSubagents.has(id)) a.config.subagents = o.subagents || undefined;
+      said.push(o.subagents ? 'an agent may start subagents of its own' : 'no subagents');
+    }
+    if ((o.apply === 'auto' || o.apply === 'approve' || o.apply === 'manual') && o.apply !== c.apply) {
+      c.apply = o.apply;
+      said.push({ approve: 'you are asked before a result goes into your project', auto: 'the picked result goes into your project by itself', manual: 'you pick the result yourself' }[o.apply]);
+    }
+    if (typeof o.writeup === 'boolean' && o.writeup !== c.writeup) {
+      c.writeup = o.writeup;
+      said.push(o.writeup ? 'a commit message and PR text are written' : 'no commit message or PR text');
+    }
+    if (typeof o.branch === 'boolean' && o.branch !== c.branch) {
+      c.branch = o.branch;
+      said.push(o.branch ? 'the result is saved on a new branch' : 'no branch is made');
+    }
+    if (said.length) this.log('info', `You changed the settings for the rest of this run: ${said.join('; ')}.`);
+    return said;
+  }
+
   /** This agent's first result was stopped because the others stopped waiting for it. */
   private wasCut(agentId: string, job: Job, beside: boolean): boolean {
     return !beside && job === 'propose' && this.cuts.get(agentId)?.signal.aborted === true;
@@ -1114,11 +1170,12 @@ export class Arena extends EventEmitter {
       const timer = setTimeout(done, ms);
       stop.signal.addEventListener('abort', done, { once: true });
     });
-    this.state.looks = 0;
     const loop = (async (): Promise<void> => {
       for (let round = 0; !stop.signal.aborted; round++) {
         await pause(this.config.watchEverySec * 1000);
         if (stop.signal.aborted) return;
+        // It can be turned off and on again while they work.
+        if (this.config.watch !== 'peers') continue;
         const lookers = ids.filter((id) => this.agentState(id).status !== 'failed' && (this.lookFails.get(id) ?? 0) < 2 && !this.spent.has(accountOf(this.agents.get(id)!.config)));
         const looks: Promise<void>[] = [];
         for (const target of ids) {
@@ -1722,12 +1779,14 @@ export class Arena extends EventEmitter {
       /** Agents still building, or reworking. The step is open until none is. */
       const busy = new Set(active.map((a) => a.id));
       const judge = this.judge?.id;
-      const stopWatching = this.config.watch === 'peers' && active.length > 1 ? this.watchPeers(active.map((a) => a.id)) : undefined;
+      // Started whenever two or more work: looking can be turned on while they do.
+      const stopWatching = active.length > 1 ? this.watchPeers(active.map((a) => a.id)) : undefined;
       // With `grace`: once one result passes every test, the agents still on their first one get a set time more.
       const began = Date.now();
       const first = new Set(active.map((a) => a.id));
-      const grace = this.config.grace > 0 && this.solving && !!this.config.test.command && active.length > 1;
-      if (grace) for (const a of active) this.cuts.set(a.id, new AbortController());
+      // Read when a result is in, not now: it can be turned on or off while they work.
+      const grace = (): boolean => this.config.grace > 0 && this.solving && !!this.config.test.command && active.length > 1;
+      if (this.solving && active.length > 1) for (const a of active) this.cuts.set(a.id, new AbortController());
       let timer: ReturnType<typeof setTimeout> | undefined;
       let graced = '';
       let left: string[] = [];
@@ -1768,7 +1827,7 @@ export class Arena extends EventEmitter {
             this.changed();
             busy.delete(a.id);
             if (c.status !== 'ready') return;
-            if (grace && !graced && first.size) {
+            if (grace() && !graced && first.size) {
               // Tested now, not after everyone is done: if it passes, nobody needs to be waited for much longer.
               // Tests that may not run side by side wait for each other here too.
               await (this.config.test.parallel ? this.testOne(c) : alone('\0tests', () => this.testOne(c)));
@@ -1781,6 +1840,8 @@ export class Arena extends EventEmitter {
                 graced = `${this.ctx.labels[a.id] ?? a.id} passed every test after ${minutes(took)}, and the others were given ${minutes(wait)} more`;
                 this.log('info', `${graced}: ${late} ${first.size === 1 ? 'is' : 'are'} stopped if not finished by then (grace ${this.config.grace}).`);
                 timer = setTimeout(() => {
+                  // Turned off meanwhile: everyone is waited for after all.
+                  if (!grace()) return;
                   for (const id of first) this.cuts.get(id)?.abort();
                 }, wait);
               }
@@ -1815,7 +1876,7 @@ export class Arena extends EventEmitter {
         await stopWatching?.();
       }
       const notes: string[] = [];
-      if (stopWatching) {
+      if (stopWatching && (this.state.looks !== undefined || this.config.watch === 'peers')) {
         const looks = this.state.looks ?? 0;
         const said = this.state.watch?.length ?? 0;
         notes.push(`the agents looked at each other's work ${looks} time${looks === 1 ? '' : 's'}: ${said ? `${said} remark${said === 1 ? '' : 's'}` : 'nothing to remark on'}`);

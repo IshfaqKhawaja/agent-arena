@@ -441,3 +441,20 @@ button.gear.on { border-color: var(--vscode-focusBorder, #0078d4); }
 .chatbox .chat { display: flex; flex-direction: column; gap: 8px; padding: 2px 0; }
 .chatbox .chat > * { flex: none; }
 
+
+/* Options: radio buttons drawn as pills, on the start screen and under a run. */
+.options { display: flex; flex-direction: column; gap: 10px; }
+.optionshead { gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.optionshead h3 { margin: 0; }
+.optgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px 18px; }
+.opt { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.opt.off { opacity: 0.55; }
+.opt-label { font-size: 0.85em; font-weight: 600; }
+.pills { display: inline-flex; flex-wrap: wrap; gap: 0; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; width: fit-content; max-width: 100%; }
+.pill { position: relative; display: inline-flex; align-items: center; padding: 3px 11px; font-size: 0.85em; cursor: pointer; white-space: nowrap; border-left: 1px solid var(--line); }
+.pill:first-child { border-left: none; }
+.pill input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
+.pill:hover { background: var(--vscode-list-hoverBackground); }
+.pill.on { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.pill:has(input:focus-visible) { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.opt.off .pill { cursor: default; }

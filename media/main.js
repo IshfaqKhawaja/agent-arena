@@ -334,6 +334,8 @@
     const found = host.providers.filter((p) => p.source !== '.arena.json');
     const untested = [...new Set(draft.agents.concat(draft.judge ? [draft.judge] : []).map((e) => provider(e.provider)).filter((p) => p && !p.verified).map((p) => p.label))];
     const field = (label, control, help) => el('label', { class: 'field' }, el('span', { class: 'field-label', text: label }), control, help ? el('span', { class: 'muted small', text: help }) : null);
+    // Radio buttons are not put inside a label: a click on the question would pick the first answer.
+    const group = (label, control, help) => el('div', { class: 'field' }, el('span', { class: 'field-label', text: label }), control, help ? el('span', { class: 'muted small', text: help }) : null);
 
     return el('div', { class: 'center' },
       el('header', { class: 'hero' },
@@ -358,68 +360,22 @@
       noTools ? el('p', { class: 'error', text: 'No agent tool was found on this machine. Install Claude Code or Codex, then press "Look again".' }) : null,
       untested.length ? el('p', { class: 'muted small', text: `${untested.join(', ')}: set up from the tool's documentation and not yet tested with the real tool.` }) : null,
 
+      optionsCard({ ask, discussion, watch, grace, subagents, apply, writeup, branch },
+        { judge: !!draft.judge, agents: draft.agents.length, solve: mode === 'solve', test: !!String(test || '').trim() },
+        (key, v) => { draft[key === 'discussion' ? 'talkLength' : key] = v; persist(); render(); },
+        'Options', 'You can change these at any time, also while the agents work.'),
+
       !settingsOpen ? null : el('section', { class: 'card settings' },
         settingsHead('Settings'),
         el('div', { class: 'grid2' },
-          field('Should the agents change code?',
-            el('select', { 'aria-label': 'Should the agents change code', onchange: (e) => { draft.mode = e.target.value; persist(); render(); } },
-              el('option', { value: 'solve', text: 'Yes, each in its own private copy', selected: mode === 'solve' }),
-              el('option', { value: 'discuss', text: 'No, only answer', selected: mode === 'discuss' }))),
-          field('May the agents ask you questions?',
-            el('select', { 'aria-label': 'May the agents ask you questions', disabled: !draft.judge, onchange: (e) => { draft.ask = e.target.value; persist(); } },
-              el('option', { value: 'always', text: 'Yes, when something is unclear', selected: ask === 'always' }),
-              el('option', { value: 'start', text: 'Only before they start', selected: ask === 'start' }),
-              el('option', { value: 'never', text: 'No, let them decide', selected: ask === 'never' })),
-            draft.judge ? '' : 'Needs a judge: the judge decides what is worth asking.'),
+          group('Should the agents change code?',
+            radios('Should the agents change code', 'mode', mode, [['solve', 'Yes, each in its own copy'], ['discuss', 'No, only answer']], (v) => { draft.mode = v; persist(); render(); })),
           mode === 'solve' ? el('label', { class: 'field wide' }, el('span', { class: 'field-label', text: 'Check every result with a command (optional)' }),
             el('input', { type: 'text', value: test, 'aria-label': 'Command that checks a result', placeholder: 'for example: npm test', oninput: (e) => { draft.test = e.target.value; persist(); } }),
             el('span', { class: 'muted small', text: 'With one, every result is run and scored. Without one, the agents and the judge decide by reading.' })) : null,
-          field('What may the agents use?',
-            el('select', { 'aria-label': 'What may the agents use', onchange: (e) => { draft.access = e.target.value; persist(); } },
-              el('option', { value: 'full', text: 'Everything they normally can', selected: draft.access === 'full' }),
-              el('option', { value: 'restricted', text: 'Only the files in their copy', selected: draft.access === 'restricted' })),
+          group('What may the agents use?',
+            radios('What may the agents use', 'access', draft.access, [['full', 'Everything they normally can'], ['restricted', 'Only the files in their copy']], (v) => { draft.access = v; persist(); render(); }),
             'Everything: the web and the tools you have connected to them.'),
-          el('label', { class: 'field check' },
-            el('input', { type: 'checkbox', checked: subagents, onchange: (e) => { draft.subagents = e.target.checked; persist(); } }),
-            el('span', {}, el('span', { class: 'field-label', text: 'Let an agent start subagents of its own' }), el('span', { class: 'muted small', text: 'Off: each agent works alone. On: an agent may hand parts of its work to helpers that run beside it on its own model. Several at once can use up a plan\'s limit in minutes.' }))),
-          field('Do the agents talk to each other?',
-            el('select', { 'aria-label': 'Do the agents talk to each other', disabled: draft.agents.length < 2, onchange: (e) => { draft.talkLength = e.target.value === 'unlimited' ? 'unlimited' : Number(e.target.value); persist(); render(); } },
-              el('option', { value: 'unlimited', text: 'Yes, for as long as they need', selected: discussion === 'unlimited' }),
-              el('option', { value: String(few), text: `Yes, but briefly: up to ${few} messages each`, selected: discussion !== 'unlimited' && Number(discussion) > 1 }),
-              el('option', { value: '1', text: 'One message each', selected: Number(discussion) === 1 }),
-              el('option', { value: '0', text: 'No, each only reviews the others once', selected: Number(discussion) === 0 })),
-            draft.agents.length < 2 ? 'Needs at least two agents.'
-              : discussion === 'unlimited' ? (draft.judge ? 'After reviewing they talk one at a time until nobody has more to add. The judge looks in and closes it only if they go in circles. Each message is one more turn.' : 'After reviewing they talk one at a time until nobody has more to add. With no judge to watch for circles, it stops after 40 messages at the latest. Each message is one more turn.')
-                : 'After reviewing they talk one at a time, each seeing everything said so far. It stops early when nobody has more to add. Each message is one more turn.'),
-          field('Do they look at each other while they work?',
-            el('select', { 'aria-label': 'Do the agents look at each other while they work', disabled: draft.agents.length < 2, onchange: (e) => { draft.watch = e.target.value; persist(); render(); } },
-              el('option', { value: 'off', text: 'No, each works unseen until the reviews', selected: watch === 'off' }),
-              el('option', { value: 'peers', text: 'Yes, and they speak up when one goes off course', selected: watch === 'peers' })),
-            draft.agents.length < 2 ? 'Needs at least two agents.'
-              : watch === 'peers' ? `Every ${every} one agent is shown what another is thinking and doing, and tells it only when it is going off course. That agent answers and goes on. Each look is one more short turn.`
-                : 'Nobody sees another agent\'s work before every result is finished.'),
-          mode === 'solve' ? field('Wait for a slow agent?',
-            el('select', { 'aria-label': 'Wait for a slow agent', disabled: draft.agents.length < 2, onchange: (e) => { draft.grace = Number(e.target.value); persist(); render(); } },
-              el('option', { value: '0', text: 'Yes, always', selected: grace === 0 }),
-              el('option', { value: '1', text: 'Up to as long again as the first passing result took', selected: grace === 1 }),
-              el('option', { value: '0.5', text: 'Up to half as long again', selected: grace === 0.5 }),
-              ![0, 1, 0.5].includes(grace) ? el('option', { value: String(grace), text: `Up to ${grace} times as long again (from the config)`, selected: true }) : null),
-            draft.agents.length < 2 ? 'Needs at least two agents.'
-              : !test.trim() ? 'Needs a test command: without one, no result is known to pass, so every agent is waited for.'
-                : grace === 0 ? 'Every agent finishes its own result before the reviews start.'
-                  : 'Once one result passes every test, the others get that much more time (at least a minute). Whoever has not finished by then is stopped, and the run goes on without its result: faster, with fewer results to compare.') : null,
-          mode === 'solve' ? field('When a result is picked',
-            el('select', { 'aria-label': 'When a result is picked', onchange: (e) => { draft.apply = e.target.value; persist(); render(); } },
-              el('option', { value: 'approve', text: 'Approve: ask me before it goes into my project', selected: apply === 'approve' }),
-              el('option', { value: 'auto', text: 'Auto: put it into my project by itself', selected: apply === 'auto' }),
-              el('option', { value: 'manual', text: 'Manual: nobody picks, I choose the result', selected: apply === 'manual' })),
-            { approve: 'The judge picks a result and you press Apply.', auto: 'The judge\'s pick is applied as soon as the run ends. Undo takes it out again.', manual: 'The run ends with every result side by side. The judge does not pick one.' }[apply]) : null,
-          mode === 'solve' ? el('label', { class: 'field check' },
-            el('input', { type: 'checkbox', checked: writeup, onchange: (e) => { draft.writeup = e.target.checked; persist(); } }),
-            el('span', {}, el('span', { class: 'field-label', text: 'Draft a commit message and PR description' }), el('span', { class: 'muted small', text: 'Text only. Nothing is pushed.' }))) : null,
-          mode === 'solve' ? el('label', { class: 'field check' },
-            el('input', { type: 'checkbox', checked: branch, onchange: (e) => { draft.branch = e.target.checked; persist(); } }),
-            el('span', {}, el('span', { class: 'field-label', text: 'Save the result on a new branch' }), el('span', { class: 'muted small', text: 'Done by itself when the run ends, in a git project. Your files and your current branch stay as they are.' }))) : null,
           fold('advanced', 'Advanced', { class: 'advanced' },
             el('div', { class: 'grid2' },
               field('Combining the results into one',
@@ -452,6 +408,47 @@
     const d = new Date(t);
     const today = new Date().toDateString() === d.toDateString();
     return today ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  }
+
+  /**
+   * The settings that can be changed at any time, as radio buttons: on the start screen for the next
+   * task, under a run for the rest of it and the next follow-up. `o` holds the values, `ctx` what the
+   * run has (a judge, how many agents, solve mode, a test command), `set(key, value)` changes one.
+   */
+  /** A row of radio buttons drawn as pills. `choices` are [value, text] pairs. */
+  function radios(label, name, current, choices, pick, off) {
+    return el('div', { class: 'pills', role: 'radiogroup', 'aria-label': label },
+      choices.map(([v, text]) => el('label', { class: 'pill' + (current === v ? ' on' : '') },
+        el('input', { type: 'radio', name: 'opt-' + name, value: v, checked: current === v, disabled: !!off, onchange: () => pick(v) }),
+        el('span', { text }))));
+  }
+
+  function optionsCard(o, ctx, set, title, note) {
+    const many = ctx.agents > 1;
+    const few = o.discussion !== 'unlimited' && Number(o.discussion) > 1 ? Number(o.discussion) : 3;
+    const talk = o.discussion === 'unlimited' ? 'unlimited' : String(Number(o.discussion) > 1 ? few : Number(o.discussion));
+    const groups = [
+      ['ask', 'Ask me questions', o.ask, [['always', 'When unclear'], ['start', 'Only at the start'], ['never', 'Never']], !ctx.judge && 'Needs a judge: the judge decides what is worth asking.',
+        'The judge reads the task, and later the agents\' questions, and asks you only what the work depends on.'],
+      ['discussion', 'Talk it over', talk, [['unlimited', 'As long as needed'], [String(few), `Up to ${few} each`], ['1', 'One each'], ['0', 'No']], !many && 'Needs two agents.',
+        'After reviewing, the agents talk one at a time, each seeing everything said so far. Each message is one more turn.'],
+      ['watch', 'Look at each other while working', o.watch, [['peers', 'Yes'], ['off', 'No']], !many && 'Needs two agents.',
+        'Every few minutes one agent is shown what another is doing, and says so only when it is going off course. Each look is one more short turn.'],
+      ctx.solve ? ['grace', 'Wait for a slow agent', String(o.grace || 0), [['0', 'Always'], ['1', 'As long again'], ['0.5', 'Half as long']], !many ? 'Needs two agents.' : !ctx.test && 'Needs a test command: without one every agent is waited for.',
+        'Once one result passes every test, the others get that much more time than it took; whoever has not finished is left out. Faster, but in the benchmark it lost a task the full arena solved.'] : null,
+      ['subagents', 'Subagents', o.subagents ? 'yes' : 'no', [['no', 'No'], ['yes', 'Yes']], false,
+        'Yes: an agent may hand parts of its work to helpers on its own model. Several at once can use up a plan\'s limit in minutes.'],
+      ctx.solve ? ['apply', 'When a result is picked', o.apply, [['approve', 'Ask me'], ['auto', 'Apply it'], ['manual', 'I pick']], false,
+        'Ask me: you press Apply. Apply it: it goes into your project when the run ends; Undo takes it out. I pick: the judge does not pick, you choose.'] : null,
+      ctx.solve ? ['writeup', 'Commit message and PR text', o.writeup === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'Text only. Nothing is pushed.'] : null,
+      ctx.solve ? ['branch', 'Save the result on a new branch', o.branch === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'In a git project, when the run ends. Your files and current branch stay as they are.'] : null,
+    ].filter(Boolean);
+    const value = (key, v) => (key === 'discussion' ? (v === 'unlimited' ? v : Number(v)) : key === 'grace' ? Number(v) : ['subagents', 'writeup', 'branch'].includes(key) ? v === 'yes' : v);
+    return el('section', { class: 'card options' },
+      el('div', { class: 'row optionshead' }, el('h3', { text: title }), note ? el('span', { class: 'muted small', text: note }) : null),
+      el('div', { class: 'optgrid' }, groups.map(([key, label, current, choices, off, tip]) => el('div', { class: 'opt' + (off ? ' off' : ''), title: off || tip },
+        el('span', { class: 'opt-label', text: label }),
+        radios(label, key, current, choices, (v) => set(key, value(key, v)), off)))));
   }
 
   /** One row per conversation: the task it began with, and how its last message stands. Every run of it is kept. */
@@ -1259,6 +1256,10 @@
       agentsSection(state),
       // The conversation is shown in full, under the agents and right above where you write.
       chat(state),
+      host.runOptions ? optionsCard(host.runOptions,
+        { judge: state.agents.some((a) => a.role === 'judge'), agents: state.agents.filter((a) => a.role === 'contestant').length, solve: state.mode === 'solve', test: !!state.testCommand },
+        (key, v) => { host.runOptions = Object.assign({}, host.runOptions, { [key]: v }); render(); vscode.postMessage({ type: 'options', id: state.id, options: { [key]: v } }); },
+        'Options', live ? 'Changes count for the rest of this run, and for what you send next.' : 'For what you send next.') : null,
       // Docked: the judge's questions and the message box are in view wherever the page is scrolled.
       el('div', { class: 'dock' }, questionCard(state), sayBox(state)),
     ];
@@ -1336,6 +1337,10 @@
         talkOpen = null;
         watchOpen = null;
       }
+      render();
+    } else if (m.type === 'options') {
+      if (!host.state || host.state.id !== m.id) return;
+      host.runOptions = m.options;
       render();
     } else if (m.type === 'state') {
       if (!host.state || host.state.id !== m.state.id) return;

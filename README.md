@@ -122,10 +122,11 @@ want.
 
 ### The agents looking at each other while they work
 
-Off by default: normally nobody sees another agent's work until every result is finished, which is
-what makes the results independent. Turn it on when you would rather catch an agent that has
-misread the task after three minutes than after thirty: **Settings → Do they look at each other
-while they work?**, `"watch": "peers"` in the config file, or `--watch` on the command line.
+On by default with two or more agents: an agent that has misread the task is caught after three
+minutes rather than thirty. Turn it off when you want the results fully independent, with nobody
+seeing another's work before every result is finished: **Options → Look at each other while
+working**, at any time, also while they work; `"watch": "off"` in the config file, or `--no-watch`
+on the command line.
 
 - **A look.** Every three minutes (`"watchEverySec"`), each agent still working is looked at by one
   of the others, who take turns. The one who looks is shown the other's latest thinking, its
@@ -255,9 +256,15 @@ off (**Settings → Save the result on a new branch**, `"branch": false`, `--no-
 4. When the run ends, the result is at the top in plain words: read it, press **See the changes**,
    then **Apply to my project**. A question gets its answer there instead.
 
-**Settings** under the box holds the rest: whether the agents may change code, a command that
-checks every result, whether they may ask you questions, what they may use, and under **Advanced**
-how results are combined and how strong a model each step gets.
+**Options**, under the box on the start screen and above the message box under a run, are radio
+buttons you can change at any time, also while the agents work: whether they may ask you
+questions, whether they talk it over and for how long, whether they look at each other while they
+work, how long a slow agent is waited for, subagents, what happens when a result is picked, the
+commit message and PR text, and the result branch. Under a run, a change counts for the rest of
+that run from the next point it is used (a discussion already going keeps its length), and for what
+you send next. **Settings** holds what is fixed once a task starts: whether the agents may change
+code, a command that checks every result, what they may use, and under **Advanced** how results
+are combined and how strong a model each step gets.
 
 ### Attaching files
 
@@ -464,7 +471,7 @@ writes a sample.
   "maxRounds": 2,
   "discussion": "unlimited",
   "talkLimit": 0,
-  "watch": "off",
+  "watch": "peers",
   "watchEverySec": 180,
   "grace": 0,
   "subagents": false,

@@ -145,8 +145,8 @@ export interface ArenaConfig {
   /**
    * While each agent works on its own result, the others look at what it is doing. `peers`: every
    * `watchEverySec` one of the other agents is shown its latest thinking, commands and changed
-   * files, and tells it when it is going off course. The agent answers and goes on. `off`
-   * (default): nobody sees another's work before the reviews.
+   * files, and tells it when it is going off course. The agent answers and goes on (default).
+   * `off`: nobody sees another's work before the reviews.
    */
   watch: 'off' | 'peers';
   /** With `watch`: how long after one round of looks the next one starts, in seconds. */
@@ -380,6 +380,9 @@ export interface Candidate {
   test?: TestResult;
   error?: string;
 }
+
+/** The settings that can be changed while a run goes on: each counts from the next point the run reads it. */
+export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'subagents' | 'apply' | 'writeup' | 'branch'>>;
 
 export interface Review {
   agentId: string;

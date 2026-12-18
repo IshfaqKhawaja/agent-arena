@@ -2,11 +2,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
-  Arena, CONFIG_FILE, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, sandboxExists,
+  Arena, CONFIG_FILE, DEFAULT_CONFIG, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, sandboxExists,
   branchSlug, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
   type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
   JOBS, JOB_LABEL, TIERS, type Job, type Tier,
-  type Attachment,
+  type Attachment, type LiveOptions,
 } from './engine';
 
 const FILE_SCHEME = 'arena-file';
@@ -153,6 +153,7 @@ type FromView =
   | { type: 'openRun' | 'deleteRun' | 'deleteConversation' | 'followUp'; id: string }
   | { type: 'continue'; id: string; text: string; attachments?: Attachment[]; talk?: boolean; to?: string }
   | { type: 'wrapUp' }
+  | { type: 'options'; id: string; options: LiveOptions }
   | { type: 'answer'; answers: Record<string, string> | null }
   | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
   | { type: 'copy'; text: string; what?: string }
@@ -609,6 +610,7 @@ class Controller {
       state: this.shown ?? null,
       // The earlier exchanges of the conversation the run on screen belongs to.
       thread: this.shown?.parent ? this.chain(this.shown).slice(0, -1).map(exchange) : [],
+      runOptions: this.shown ? this.optionsOf(this.shown) : null,
       transcripts,
       live: this.arena?.state.status === 'running' && this.shown === this.arena.state,
       busy: this.arena?.state.status === 'running',
@@ -696,6 +698,9 @@ class Controller {
       }
       case 'continue':
         await this.continueRun(m.id, m.text, m.attachments, m.talk === true, m.to);
+        return;
+      case 'options':
+        this.setOptions(m.id, m.options);
         return;
       case 'wrapUp':
         if (!(this.arena && this.shown === this.arena.state && this.arena.wrapUp())) this.notice('error', 'The agents are not talking right now, so there is nothing to wrap up.');
@@ -936,7 +941,6 @@ class Controller {
     if (typeof m.subagents === 'boolean') config.subagents = m.subagents;
     if (typeof m.grace === 'number' && Number.isFinite(m.grace)) config.grace = Math.max(0, Math.min(100, m.grace));
     if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
-    const applyMode = config.apply;
 
     const runId = newRunId();
     let arena: Arena;
@@ -997,10 +1001,11 @@ class Controller {
       if (state.status === 'done' && state.reply) return tell('Agent Arena: the judge answered your follow-up.');
       if (state.status === 'done' && state.kind === 'talk') return tell(state.outcome ? 'Agent Arena: the agents finished discussing, and the judge summed it up.' : 'Agent Arena: the agents finished discussing.');
       if (state.status !== 'done') return tell(`Agent Arena ${state.status}${state.error ? ': ' + state.error : ''}`);
-      if (applyMode === 'manual' && !v && state.mode === 'solve') return tell('Agent Arena finished: the results are ready for you to pick one.');
+      // Read now, not at the start: it can be changed while the run goes on.
+      if (config.apply === 'manual' && !v && state.mode === 'solve') return tell('Agent Arena finished: the results are ready for you to pick one.');
       if (!changes) return tell('Agent Arena finished.');
       const what = this.nameOf(state, changes);
-      if (applyMode !== 'auto') return tell(`Agent Arena finished and picked ${what}.`, 'Apply to my project');
+      if (config.apply !== 'auto') return tell(`Agent Arena finished and picked ${what}.`, 'Apply to my project');
       // Results are applied by themselves when the user chose so; Undo takes one out again.
       void this.apply(state, changes, false).then((ok) => {
         if (ok) tell(`Agent Arena finished: ${what} is in your project.`, 'Undo');
@@ -1188,6 +1193,45 @@ class Controller {
     for (const t of this.hub.tabs) t.dropped(run.id);
     this.dropped(run.id);
     this.tree.refresh();
+  }
+
+  /**
+   * The settings that can change at any time, as they stand for a run: what it was started with and
+   * changed since. For a run that is going, what it goes by now.
+   */
+  private optionsOf(run: RunState): LiveOptions {
+    const live = this.hub.running().find((a) => a.state.id === run.id);
+    let how: Partial<StartMessage> = {};
+    try {
+      how = JSON.parse(fs.readFileSync(path.join(run.runDir, 'start.json'), 'utf8')) as StartMessage;
+    } catch {
+      // an older run: the project's settings
+    }
+    const c = live?.options() ?? this.config().config ?? DEFAULT_CONFIG;
+    const pick = <K extends keyof LiveOptions>(k: K): LiveOptions[K] => (live ? c[k] : (how[k as keyof StartMessage] as LiveOptions[K]) ?? c[k]);
+    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), subagents: pick('subagents'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch') };
+  }
+
+  /** Settings changed from under a run: the run takes them if it is going, and a follow-up from it starts with them. */
+  private setOptions(id: string, raw: LiveOptions): void {
+    const run = this.listRuns().find((r) => r.id === id);
+    if (!run) return;
+    const o: LiveOptions = {};
+    if (raw.ask === 'never' || raw.ask === 'start' || raw.ask === 'always') o.ask = raw.ask;
+    if (raw.discussion === 'unlimited' || (typeof raw.discussion === 'number' && Number.isInteger(raw.discussion) && raw.discussion >= 0 && raw.discussion <= 100)) o.discussion = raw.discussion;
+    if (raw.watch === 'off' || raw.watch === 'peers') o.watch = raw.watch;
+    if (typeof raw.grace === 'number' && raw.grace >= 0 && raw.grace <= 100) o.grace = raw.grace;
+    if (raw.apply === 'auto' || raw.apply === 'approve' || raw.apply === 'manual') o.apply = raw.apply;
+    for (const k of ['subagents', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
+    this.hub.running().find((a) => a.state.id === id)?.setOptions(o);
+    const file = path.join(run.runDir, 'start.json');
+    try {
+      const how = JSON.parse(fs.readFileSync(file, 'utf8')) as StartMessage;
+      fs.writeFileSync(file, JSON.stringify({ ...how, ...o }));
+    } catch {
+      // an older run with no record of how it started: a follow-up from it uses the project's settings
+    }
+    this.post({ type: 'options', id, options: this.optionsOf(run) });
   }
 
   /** A whole conversation: every run of it, asked first when there is more than one. */

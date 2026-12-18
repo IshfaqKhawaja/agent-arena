@@ -29,9 +29,10 @@ Options for run:
   --rounds <n>          merge/vote rounds
   --discuss <n>         after the reviews the agents talk to each other, one at a time: at most n
                         messages each, or "unlimited" (the default); 0 turns it off
-  --watch               while the agents work, each on its own, they look at each other: one is
+  --watch, --no-watch   while the agents work, each on its own, they look at each other: one is
                         shown what another is thinking and doing, and tells it when it is going
-                        off course (needs two agents; "watch": "peers" in the config)
+                        off course (on by default with two agents; "watch": "off" in the config
+                        turns it off)
   --watch-every <sec>   with --watch: seconds between two rounds of looks (default: 180)
   --grace <n>           once one result passes every test, the others get n times as long as it
                         took (at least a minute); whoever is still on its first result is then
@@ -175,6 +176,7 @@ async function main(): Promise<number> {
   }
   if (flags.has('subagents')) config.subagents = true;
   if (flags.has('watch')) config.watch = 'peers';
+  if (flags.has('no-watch')) config.watch = 'off';
   if (flags.has('watch-every')) {
     const sec = Number(flags.get('watch-every'));
     if (!(sec > 0)) throw new Error('--watch-every takes a number of seconds above 0');

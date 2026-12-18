@@ -337,7 +337,7 @@ test('config errors name the problem', () => {
   assert.equal(resolveConfig(undefined).subagents, false);
   assert.throws(() => resolveConfig({ watch: 'judge' }), /"watch" must be "off" or "peers"/);
   assert.throws(() => resolveConfig({ watch: 'peers', watchEverySec: 0 }), /"watchEverySec" must be/);
-  assert.deepEqual([resolveConfig(undefined).watch, resolveConfig(undefined).watchEverySec, resolveConfig(undefined).routing.watch], ['off', 180, 'cheap']);
+  assert.deepEqual([resolveConfig(undefined).watch, resolveConfig(undefined).watchEverySec, resolveConfig(undefined).routing.watch], ['peers', 180, 'cheap']);
   assert.equal(resolveConfig({ test: { command: ' npm test ', report: '' } }).test.command, 'npm test');
   // No agents written out: whoever starts the run fills them in from what is installed.
   const auto = resolveConfig(undefined);
@@ -2842,7 +2842,7 @@ test('an agent that cannot take a look is no longer asked to, and the run goes o
   const state = await running;
   assert.equal(state.status, 'done', state.error);
   assert.equal(seen.filter((x) => x.id === 'b' && x.phase === 'watch').length, 2, 'two failed looks, and no third');
-  assert.deepEqual([state.looks, state.watch, state.agents.find((x) => x.id === 'b')!.status], [0, undefined, 'done']);
+  assert.deepEqual([state.looks, state.watch, state.agents.find((x) => x.id === 'b')!.status], [undefined, undefined, 'done']);
   await removeSandboxes(state.sandboxRoot);
 
   const off: typeof seen = [];
@@ -3014,4 +3014,58 @@ test('runs are kept per project, by its path; runs kept elsewhere before move th
   assert.equal(moveRuns(old, path.dirname(root)), 0, 'moving again moves nothing');
   assert.ok(allRunRoots(home).includes(root));
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('settings changed while a run goes on count from the next point the run reads them', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const configs: AgentConfig[] = [];
+  const inner = factory({
+    a: async (phase, req) => {
+      if (phase === 'watch') return nothingOff();
+      if (phase === 'propose') {
+        const tick = setInterval(() => req.onEvent({ t: Date.now(), kind: 'tool', text: 'node check.js' }), 10);
+        await gate;
+        clearInterval(tick);
+        fix(req.cwd, 'add', 'sub');
+      }
+      return ok(phase === 'propose' ? 'a first' : json({ best: 'a', approve: true, done: true }));
+    },
+    b: async (phase, req) => {
+      if (phase === 'watch') return nothingOff();
+      if (phase === 'propose') {
+        const tick = setInterval(() => req.onEvent({ t: Date.now(), kind: 'tool', text: 'node check.js' }), 10);
+        await gate;
+        clearInterval(tick);
+        fix(req.cwd, 'mul');
+      }
+      return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true, done: true }));
+    },
+  }, seen);
+  const arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+    config: resolveConfig({ ...watching, watch: 'off', discussion: 0, writeup: false, branch: true }),
+    agentFactory: (c) => {
+      const agent = inner(c);
+      configs.push(agent.config);
+      return agent;
+    },
+  });
+  const running = arena.run();
+  await until(() => arena.state.phases.some((p) => p.name === 'propose'));
+  await sleep(120);
+  assert.equal(seen.filter((x) => x.phase === 'watch').length, 0, 'off: nobody looks');
+  const said = arena.setOptions({ watch: 'peers', discussion: 1, subagents: true, branch: false, ask: 'bogus' as never });
+  assert.deepEqual(said, ['the agents talk it over in up to 1 message each', 'the agents look at each other while they work', 'an agent may start subagents of its own', 'no branch is made']);
+  assert.deepEqual(configs.map((c) => c.subagents), [true, true], 'the seats take the run\'s setting at once');
+  await until(() => seen.some((x) => x.phase === 'watch'));
+  release();
+  const state = await running;
+  assert.equal(state.status, 'done', state.error);
+  assert.ok(seen.some((x) => x.phase === 'discuss'), 'the discussion turned on before it was due takes place');
+  assert.equal(state.branch, undefined, 'no branch once it was turned off');
+  assert.match(state.log.find((l) => /You changed the settings/.test(l.text))?.text ?? '', /look at each other/);
+  assert.deepEqual(arena.setOptions({ watch: 'peers' }), [], 'the same value again changes nothing');
+  await removeSandboxes(state.sandboxRoot);
 });
