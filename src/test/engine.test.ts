@@ -39,9 +39,10 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'rank' | 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
+  if (prompt.includes('is finished. Judge them: rank every candidate')) return 'rank';
   if (prompt.includes('It is your turn to look at')) return 'watch';
   if (prompt.includes('looked at what you were doing and said this to you')) return 'peers';
   if (prompt.includes('Their answers are in.')) return 'followup';
@@ -107,6 +108,8 @@ const base = {
   lead: 'best',
   writeup: false,
   discussion: 0,
+  // The agents' ranking at the end has tests of its own.
+  peerVote: false,
   // These agents run inside this process and write to `req.cwd` directly, so each needs a real folder of its own.
   sandbox: { mode: 'copy' },
 };
@@ -2236,8 +2239,8 @@ test('a new task that asks the agents to talk something over becomes a discussio
       judge: (phase, req) => {
         phases.push('judge ' + phase);
         if (phase === 'intake') {
-          assert.match(req.prompt, /set `"discussion": true`/);
-          return ok('They are asked to talk.\n\n```json\n{"discussion": true, "questions": [{"question": "Dropped, since questions are off?", "why": "x"}]}\n```');
+          assert.match(req.prompt, /set `"only_talk": true`/);
+          return ok('They are asked to talk.\n\n```json\n{"only_talk": true, "questions": [{"question": "Dropped, since questions are off?", "why": "x"}]}\n```');
         }
         return ok('They agree.\n\n```json\n{"agreed": ["drop sub"], "open": [], "recommend": "Drop it.", "act": ""}\n```');
       },
@@ -3068,4 +3071,73 @@ test('settings changed while a run goes on count from the next point the run rea
   assert.match(state.log.find((l) => /You changed the settings/.test(l.text))?.text ?? '', /look at each other/);
   assert.deepEqual(arena.setOptions({ watch: 'peers' }), [], 'the same value again changes nothing');
   await removeSandboxes(state.sandboxRoot);
+});
+
+test('the agents judge each other: each ranks every result, its own included; the judge must say why it picks another', async () => {
+  const ranking = (order: string[]) => (phase: Phase, req: TurnRequest): TurnResult => {
+    if (phase === 'propose') {
+      fix(req.cwd, ...(order === byA ? ['add', 'sub'] as const : ['mul'] as const));
+      return ok('report');
+    }
+    if (phase === 'rank') {
+      assert.equal(req.readOnly, true);
+      return ok('Ranked.\n\n' + json({ ranking: [...order, 'nonsense'], why: `${order[0]} is best` }));
+    }
+    return ok(json({ best: 'a', approve: true }));
+  };
+  const byA = ['a', 'b'];
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const judged = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+    config: resolveConfig({ ...base, peerVote: true, maxRounds: 0 }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        if (phase === 'rank') assert.match(req.prompt, /`a` is yours\. Hold it to the same standard/);
+        return ranking(byA)(phase, req);
+      },
+      b: (phase, req) => ranking(phase === 'rank' ? ['a', 'b'] : ['b'])(phase, req),
+      judge: (phase, req) => {
+        assert.equal(phase, 'judge');
+        assert.match(req.prompt, /Their choice: `a` \(2 of 2 ranked it first; points: `a` 2, `b` 0\)/);
+        assert.match(req.prompt, /If you pick another, say in "overrides" what they got wrong/);
+        return ok(json({ winner: 'b', reasons: 'b is smaller', overrides: 'they missed that a breaks the API' }));
+      },
+    }, seen),
+  }).run();
+  assert.equal(judged.status, 'done', judged.error);
+  assert.deepEqual(judged.rankings?.map((r) => [r.agentId, r.order]), [['a', ['a', 'b']], ['b', ['a', 'b']]], 'ids that are not candidates are dropped');
+  assert.deepEqual([judged.peerPick?.winner, judged.peerPick?.firsts, judged.peerPick?.voters], ['a', 2, 2]);
+  assert.deepEqual([judged.verdict?.winner, judged.verdict?.decidedBy, judged.verdict?.peerPick, judged.verdict?.overrides], ['b', 'judge', 'a', 'they missed that a breaks the API']);
+  assert.ok(judged.log.some((l) => l.text === 'The judge picked b over the agents\' choice, a: they missed that a breaks the API'));
+  assert.ok(seen.filter((x) => x.phase === 'rank').every((x) => x.resume === `${x.id}-session`), 'each ranks in its own session');
+  await removeSandboxes(judged.sandboxRoot);
+
+  // Without a judge the agents' ranking decides, and a tie goes to the scoreboard.
+  const alone = async (aRanks: string[], bRanks: string[]) => {
+    const state = await new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+      config: resolveConfig({ ...base, judge: null, peerVote: true, maxRounds: 0 }),
+      agentFactory: factory({
+        a: (phase, req) => (phase === 'rank' ? ok(json({ ranking: aRanks, why: '' })) : ranking(byA)(phase, req)),
+        b: (phase, req) => (phase === 'rank' ? ok(json({ ranking: bRanks, why: '' })) : ranking(['b'])(phase, req)),
+      }),
+    }).run();
+    await removeSandboxes(state.sandboxRoot);
+    return state;
+  };
+  const generous = await alone(['b', 'a'], ['b', 'a']);
+  assert.deepEqual([generous.verdict?.winner, generous.verdict?.decidedBy], ['b', 'agents'], 'both ranked b best, though a passes more');
+  const split = await alone(['a', 'b'], ['b', 'a']);
+  assert.deepEqual([split.verdict?.winner, split.verdict?.decidedBy, split.peerPick?.points], ['a', 'agents', { a: 1, b: 1 }], 'a tie goes to the scoreboard');
+
+  // Turned off, nobody ranks.
+  const seenOff: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const off = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+    config: resolveConfig({ ...base, judge: null, peerVote: false, maxRounds: 0 }),
+    agentFactory: factory({ a: ranking(byA), b: ranking(['b']) }, seenOff),
+  }).run();
+  assert.ok(!seenOff.some((x) => x.phase === 'rank'));
+  assert.equal(off.verdict?.decidedBy, 'scoreboard');
+  await removeSandboxes(off.sandboxRoot);
 });

@@ -6,7 +6,7 @@ import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { tail } from './proc';
 import {
-  answerPrompt, handPrompt, intakePrompt, judgePrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
+  answerPrompt, handPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
@@ -14,13 +14,13 @@ import {
   branchSlug, createSandbox, defaultSandboxRoot, discardChanges as dropNow, folderOf, hasChanges as dirtyNow, isShared, markBase, pathIn, peek, resultBranch, runIn,
   sandboxExists, shareable, snapshot as recordNow,
 } from './sandbox';
-import { compareCandidates, lostCases, rank } from './score';
+import { compareCandidates, lostCases, peerPick, rank } from './score';
 import { runTests as testNow } from './tests';
 import { UNWATCHED_TALK_LIMIT } from './types';
 import type {
   Attached,
   Attachment,
-  Agent, AgentConfig, LiveOptions, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
+  Agent, AgentConfig, LiveOptions, Ranking, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
   NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
@@ -101,6 +101,7 @@ const STEP_WORDS: Record<PhaseName, string> = {
   plan: 'deciding whether the results are combined',
   merge: 'one agent writes the common result',
   vote: 'the agents vote on the common result',
+  rank: 'the agents rank every result',
   judge: 'the result is named',
   writeup: 'the commit message is written',
 };
@@ -825,7 +826,7 @@ export class Arena extends EventEmitter {
   /** The settings that can change while the run goes on, as they stand now. */
   options(): LiveOptions {
     const c = this.config;
-    return { ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch };
+    return { ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch };
   }
 
   setOptions(o: LiveOptions): string[] {
@@ -846,6 +847,10 @@ export class Arena extends EventEmitter {
     if (typeof o.grace === 'number' && o.grace >= 0 && o.grace <= 100 && o.grace !== c.grace) {
       c.grace = o.grace;
       said.push(o.grace === 0 ? 'every agent is waited for' : `a slow agent is waited for ${o.grace === 1 ? 'as long again' : `${o.grace} times as long`} as the first passing result took`);
+    }
+    if (typeof o.peerVote === 'boolean' && o.peerVote !== c.peerVote) {
+      c.peerVote = o.peerVote;
+      said.push(o.peerVote ? 'the agents rank every result at the end' : 'the agents do not rank the results');
     }
     if (typeof o.subagents === 'boolean' && o.subagents !== c.subagents) {
       c.subagents = o.subagents;
@@ -1367,7 +1372,10 @@ export class Arena extends EventEmitter {
     }
     // Picking by hand: nobody names a winner, so there is nothing to write up or to put on a branch yet.
     if (this.solving && this.config.apply === 'manual') this.skip('judge', 0, 'you pick the result yourself');
-    else await this.decide();
+    else {
+      await this.peerRank();
+      await this.decide();
+    }
     await this.writeup();
     await this.branch();
   }
@@ -1723,7 +1731,8 @@ export class Arena extends EventEmitter {
       await discardChanges(dir);
       const read = result.ok ? extractJson(result.text) : undefined;
       const questions = result.ok && asks ? parseQuestions(read?.questions) : [];
-      if (mayTalk && asBool(read?.discussion) === true) {
+      // `discussion` is what earlier versions asked for: a reply that still uses it means the same.
+      if (mayTalk && asBool(read?.only_talk ?? read?.discussion) === true) {
         // Asked to talk it over: the agents do that from the start, instead of each building alone first.
         this.talking = true;
         this.state.kind = 'talk';
@@ -2432,6 +2441,52 @@ export class Arena extends EventEmitter {
     this.changed();
   }
 
+  /**
+   * The agents judge each other: each ranks every finished result, its own included. Without a
+   * judge their ranking picks the winner; with one, the judge sees it and must say why if it picks
+   * another. Every agent having approved the common result already is their vote: nobody is asked.
+   */
+  private async peerRank(): Promise<void> {
+    const candidates = this.ready();
+    const voters = this.contestants
+      .map((a) => a.id)
+      .filter((id) => this.alive.has(id) && this.sandboxes.has(id) && !this.spent.has(accountOf(this.agents.get(id)!.config)));
+    if (!this.config.peerVote || candidates.length < 2 || voters.length < 2) return;
+    if (this.consensus) {
+      this.state.peerPick = { winner: this.consensus, points: {}, firsts: voters.length, voters: voters.length };
+      this.skip('rank', 0, `every agent already approved ${this.consensus}`);
+      return;
+    }
+    await this.phase('rank', 0, async (p) => {
+      const ids = new Set(candidates.map((c) => c.id));
+      const got = new Map<string, Ranking>();
+      await Promise.all(voters.map(async (id) => {
+        const dir = this.sandboxes.get(id)!;
+        const result = await this.turn(id, 'vote', 'ranking every result', rankPrompt(this.ctx, id, candidates), dir, true);
+        if (await discardChanges(dir)) this.stream(id, 'info', 'Files changed while ranking were restored.');
+        if (!result.ok) return;
+        const j = extractJson(result.text);
+        const order = [...new Set(asStringList(j?.ranking).filter((x) => ids.has(x)))];
+        if (!order.length) {
+          this.stream(id, 'error', 'Its ranking named none of the candidates, so it does not count.');
+          return;
+        }
+        got.set(id, { agentId: id, order, why: typeof j?.why === 'string' ? j.why.trim() : '' });
+        this.changed();
+      }));
+      // In the order of the seats, whoever finished first.
+      this.state.rankings = voters.filter((id) => got.has(id)).map((id) => got.get(id)!);
+      const pick = peerPick(this.state.rankings, candidates);
+      if (!pick) {
+        p.note = 'no agent gave a usable ranking';
+        return;
+      }
+      this.state.peerPick = pick;
+      p.note = `the agents chose ${pick.winner}: ${pick.firsts} of ${pick.voters} ranked it first`;
+      this.changed();
+    });
+  }
+
   private async decide(): Promise<void> {
     const candidates = this.ready();
     const ranked = rank(candidates);
@@ -2441,7 +2496,11 @@ export class Arena extends EventEmitter {
       }
       const consensus = candidates.find((c) => c.id === this.consensus);
       if (consensus) {
-        return { winner: consensus.id, decidedBy: 'consensus', consensus: true, reasons: 'Every agent approved it and it passes at least as many cases as any single proposal.', risks: [], followups: [] };
+        return { winner: consensus.id, decidedBy: 'consensus', consensus: true, peerPick: consensus.id, reasons: 'Every agent approved it and it passes at least as many cases as any single proposal.', risks: [], followups: [] };
+      }
+      const peers = this.state.peerPick;
+      if (peers && candidates.some((c) => c.id === peers.winner)) {
+        return { winner: peers.winner, decidedBy: 'agents', consensus: false, peerPick: peers.winner, reasons: `The agents judged each other's results and ranked it best: ${peers.firsts} of ${peers.voters} put it first.`, risks: [], followups: [] };
       }
       if (candidates.some((c) => c.test)) {
         const top = ranked[0];
@@ -2464,7 +2523,7 @@ export class Arena extends EventEmitter {
     }
     await this.phase('judge', 0, async (p) => {
       const own = [...candidates].reverse().find((c) => c.kind === 'merged' && c.author === judge.id)?.id;
-      const prompt = judgePrompt(this.ctx, { candidates, reviews: this.state.reviews, votes: this.state.votes, consensus: this.consensus, own });
+      const prompt = judgePrompt(this.ctx, { candidates, reviews: this.state.reviews, votes: this.state.votes, consensus: this.consensus, own, rankings: this.state.rankings, peerPick: this.state.peerPick });
       const result = await this.turn(judge.id, 'judge', 'judging', prompt, judgeDir, true);
       await discardChanges(judgeDir);
       const j = result.ok ? extractJson(result.text) : undefined;
@@ -2477,10 +2536,15 @@ export class Arena extends EventEmitter {
         return;
       }
       const confidence = typeof j.confidence === 'number' && j.confidence >= 0 && j.confidence <= 1 ? j.confidence : undefined;
+      const peers = this.state.peerPick?.winner;
+      const overrides = peers && peers !== winner.id && typeof j.overrides === 'string' && j.overrides.trim() ? j.overrides.trim() : undefined;
+      if (peers && peers !== winner.id) this.log('info', `The judge picked ${winner.id} over the agents' choice, ${peers}${overrides ? `: ${overrides}` : '.'}`);
       this.state.verdict = {
         winner: winner.id,
         decidedBy: 'judge',
         consensus: this.consensus !== undefined,
+        peerPick: peers,
+        overrides,
         confidence,
         reasons: typeof j.reasons === 'string' ? j.reasons : result.text,
         risks: asStringList(j.risks),

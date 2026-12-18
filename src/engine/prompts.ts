@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import { scoreboardText } from './score';
-import type { Candidate, Clarification, Mode, Review, TalkMessage, UserQuestion, Verdict, Vote } from './types';
+import type { Candidate, Clarification, Mode, PeerPick, Ranking, Review, TalkMessage, UserQuestion, Verdict, Vote } from './types';
 
 /** Everything a prompt may need. Every prompt is complete on its own: an agent may have no memory of earlier turns. */
 export interface PromptContext {
@@ -355,11 +355,40 @@ End your message with a JSON block:
 \`\`\``;
 }
 
+/** At the end: an agent ranks every finished result, its own included, as a judge of the others' work. */
+export function rankPrompt(ctx: PromptContext, self: string, candidates: Candidate[]): string {
+  const thing = ctx.mode === 'solve' ? 'solution' : 'answer';
+  const mine = candidates.filter((c) => c.author === self).map((c) => `\`${c.id}\``);
+  return `You are ${who(ctx, self)}. Every ${thing} is finished. Judge them: rank every candidate below from best to worst for the task, as the judge of the others' work and of your own.
+
+${taskBlock(ctx)}
+${scoreBlock(ctx, candidates)}
+# The candidates
+
+${candidates.map((c) => candidateBlock(ctx, c)).join('\n\n')}${talkBlock(ctx)}
+
+# How to rank
+
+- Do not change files in this turn. Read the patches and run checks where the reports are not enough.
+- ${mine.length ? `${mine.join(' and ')} ${mine.length === 1 ? 'is' : 'are'} yours. Hold ${mine.length === 1 ? 'it' : 'them'} to the same standard as the others: rank another first when it is better, and say so.` : 'None of these is yours alone: rank them on their merits.'}
+- ${ctx.mode === 'solve' && ctx.testCommand ? 'The tests are the ground truth for what works. Above that: whether a change solves the general problem or is fitted to the cases, correctness risks, needless scope, and how well it fits the codebase.' : 'Weigh what each one actually checked against what it only asserts.'}
+- Every candidate id above goes in the ranking once.
+
+Say in a few sentences why the first is best and what is wrong with the others, then end your message with a JSON block:
+
+\`\`\`json
+{"ranking": ["<best candidate id>", "<next>", "..."], "why": "<one or two sentences>"}
+\`\`\``;
+}
+
 export interface JudgeInputs {
   candidates: Candidate[];
   reviews: Review[];
   votes: Vote[];
   consensus?: string;
+  /** How the agents ranked the finished results, and whom that picks. */
+  rankings?: Ranking[];
+  peerPick?: PeerPick;
   /** Candidate the judge wrote itself, now in its copy. */
   own?: string;
 }
@@ -385,18 +414,25 @@ ${j.reviews.map((r) => `### Review by ${who(ctx, r.agentId)}\n\n${clip(r.text.tr
 
 ${votes}
 ${j.consensus ? `\nThe agents reached agreement on \`${j.consensus}\`.` : '\nThe agents did not reach agreement.'}
+${j.peerPick ? `
+# How the agents ranked the results
 
+${(j.rankings ?? []).map((r) => `- ${who(ctx, r.agentId)}: ${r.order.map((id) => `\`${id}\``).join(' > ')}.${r.why ? ' ' + clip(r.why, 1500) : ''}`).join('\n')}
+
+Their choice: \`${j.peerPick.winner}\` (${j.peerPick.firsts} of ${j.peerPick.voters} ranked it first; points: ${Object.entries(j.peerPick.points).map(([id, n]) => `\`${id}\` ${n}`).join(', ')}).
+` : ''}
 # How to judge
 
 - ${j.own ? `The current directory holds candidate \`${j.own}\`, which you wrote yourself in an earlier step. Hold it to the same standard as the others` : 'The current directory is a clean copy of the project before anyone\'s changes'}. Do not change files. Read the patches and the test output yourself where the reports are not enough.
 - ${ctx.mode === 'solve' && ctx.testCommand ? 'Test results are the ground truth for what works. Your job is what tests cannot see: whether a change solves the general problem or is fitted to the cases, correctness risks, needless scope, and how well it fits the codebase.' : 'Nothing was scored automatically, so weigh the evidence each candidate gives: what was actually checked, against what is only asserted.'}
-- Agreement among the agents is evidence, not proof. You may pick an original candidate over the common one if the common one is worse.
+- Agreement among the agents is evidence, not proof. You may pick an original candidate over the common one if the common one is worse.${j.peerPick ? `
+- The agents judged each other: their choice is \`${j.peerPick.winner}\`. Go along with it unless you find something concrete they missed. If you pick another, say in "overrides" what they got wrong.` : ''}
 - You must pick one of the candidate ids listed above.
 
 Explain your decision briefly, then end your message with a JSON block:
 
 \`\`\`json
-{"winner": "<candidate id>", "confidence": 0.0, "reasons": "<why this one>", "risks": ["<what could still be wrong>"], "followups": ["<what a person should check or do next>"]}
+{"winner": "<candidate id>", "confidence": 0.0, "reasons": "<why this one>", ${j.peerPick ? '"overrides": "<only if the winner is not the agents\' choice: what they got wrong>", ' : ''}"risks": ["<what could still be wrong>"], "followups": ["<what a person should check or do next>"]}
 \`\`\``;
 }
 
@@ -462,9 +498,10 @@ const QUESTION_SHAPE =
 /** Before the agents start: does the user need to be asked anything? */
 export function intakePrompt(ctx: PromptContext, agents: string[], mayTalk = false): string {
   const talk = mayTalk
-    ? `\n- First read what kind of request this is. If the user asks the agents to talk something over with each other (to discuss, debate, compare views, agree on an approach or a plan together), set \`"discussion": true\`: then nobody builds anything on their own; the agents talk it through in turns, checking the project as they go, and you sum up what came of it. Set it only when a conversation between the agents is what was asked for, not for a task that merely needs thought. For a discussion, ask only what the agents cannot talk about without knowing.`
+    ? `\n- First read what kind of request this is. If the user asks the agents to talk something over with each other (to discuss, debate, compare views, agree on an approach or a plan together), set \`"only_talk": true\`: then nobody builds anything on their own; the agents talk it through in turns, checking the project as they go, and you sum up what came of it. Set it only when a conversation between the agents is what was asked for, not for a task that merely needs thought. For a discussion, ask only what the agents cannot talk about without knowing.`
     : '';
-  const shape = mayTalk ? '"discussion": <true or false>, ' : '';
+  // Not "discussion": that reads as the talk after the reviews, which happens either way.
+  const shape = mayTalk ? '"only_talk": <true or false>, ' : '';
   return `You are the judge of a run in which ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => who(ctx, a)).join(', ')}) will work on the task below, each on its own${ctx.mode === 'solve' ? ', and you will later name the solution to adopt' : ', and you will later name the answer to adopt'}. Before they start, decide whether the user must be asked anything. You control what the user is asked.
 
 ${taskBlock(ctx)}

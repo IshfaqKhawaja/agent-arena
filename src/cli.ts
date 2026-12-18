@@ -37,6 +37,8 @@ Options for run:
   --grace <n>           once one result passes every test, the others get n times as long as it
                         took (at least a minute); whoever is still on its first result is then
                         stopped and the run goes on without it (default 0: wait for everyone)
+  --no-peer-vote        the agents do not rank every result at the end (by default each one
+                        does, its own included; without a judge their ranking picks the winner)
   --subagents           let an agent start subagents of its own (off by default: each helper runs
                         on the seat's model, and several at once use up a plan's limit fast)
   --talk                the agents discuss the prompt among themselves and the judge sums it up;
@@ -187,6 +189,7 @@ async function main(): Promise<number> {
     if (!(g >= 0) || g > 100) throw new Error('--grace takes a number from 0 to 100');
     config.grace = g;
   }
+  if (flags.has('no-peer-vote')) config.peerVote = false;
   if (flags.has('no-judge')) config.judge = null;
   if (flags.has('no-writeup')) config.writeup = false;
   if (flags.has('no-branch')) config.branch = false;

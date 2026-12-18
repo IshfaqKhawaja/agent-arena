@@ -1,8 +1,28 @@
-import type { Candidate } from './types';
+import type { Candidate, PeerPick, Ranking } from './types';
 
 function meanScore(c: Candidate): number | undefined {
   const scores = (c.test?.cases ?? []).map((k) => k.score).filter((s): s is number => typeof s === 'number');
   return scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : undefined;
+}
+
+/**
+ * Whom the agents' rankings pick. Each ranking gives a candidate as many points as it ranks others
+ * below it; one it left out gets none. Most points wins; a tie goes to the scoreboard's order.
+ */
+export function peerPick(rankings: Ranking[], candidates: Candidate[]): PeerPick | undefined {
+  if (!rankings.length || !candidates.length) return undefined;
+  const n = candidates.length;
+  const points: Record<string, number> = Object.fromEntries(candidates.map((c) => [c.id, 0]));
+  const firsts = new Map<string, number>();
+  for (const r of rankings) {
+    r.order.forEach((id, i) => {
+      if (id in points) points[id] += n - 1 - i;
+    });
+    if (r.order[0]) firsts.set(r.order[0], (firsts.get(r.order[0]) ?? 0) + 1);
+  }
+  const board = [...candidates].sort(compareCandidates).map((c) => c.id);
+  const winner = [...board].sort((a, b) => points[b] - points[a] || board.indexOf(a) - board.indexOf(b))[0];
+  return { winner, points, firsts: firsts.get(winner) ?? 0, voters: rankings.length };
 }
 
 /** Negative: `a` ranks ahead of `b`. Tests first, then scores, then the merged one, then the smaller change. */

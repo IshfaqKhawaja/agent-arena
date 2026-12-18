@@ -45,7 +45,8 @@ extension can hand it a task.
 | Plan | The judge decides whether a common solution is worth writing at all, and who writes it: one of the agents, or the judge itself. Tell it in the prompt or in a message if you want it a certain way ("merge using Claude", "judge, merge it yourself", "do not merge"). The judge is not asked when every review chose the same base, at least one named ideas from the others to add to it, no other candidate passes more tests, and you said nothing since the work began: the author of that base writes it. |
 | Common solution | The chosen writer edits the candidates into one solution that takes the best of each. Without a judge: always, by the author of the leading candidate. |
 | Vote | The other agents approve it or name exact changes they require. Tests run again. Repeats up to the number of rounds you set. |
-| Judge | The judge reads everything and names the winner. Without a judge, agreement or the scoreboard decides. |
+| Judging each other | Each agent ranks every finished result, its own included, and says why. When every agent already approved the common result, that is their vote and nobody is asked again. |
+| Judge | The judge reads everything, the agents' rankings included, and names the winner. If it picks another than the agents chose, it must say what they got wrong, and the result says so. Without a judge, the agents' ranking decides (a tie goes to the scoreboard). |
 | Write-up | Solve mode: the cheapest model writes a commit message and pull-request text for the winner. |
 | Branch | Solve mode, git projects: the winner is put on a new branch `arena/...` by itself, as one commit in your name. Your files and your current branch are not touched; nothing is pushed or opened. |
 
@@ -259,7 +260,7 @@ off (**Settings → Save the result on a new branch**, `"branch": false`, `--no-
 **Options**, under the box on the start screen and above the message box under a run, are radio
 buttons you can change at any time, also while the agents work: whether they may ask you
 questions, whether they talk it over and for how long, whether they look at each other while they
-work, how long a slow agent is waited for, subagents, what happens when a result is picked, the
+work, how long a slow agent is waited for, whether they judge each other's results, subagents, what happens when a result is picked, the
 commit message and PR text, and the result branch. Under a run, a change counts for the rest of
 that run from the next point it is used (a discussion already going keeps its length), and for what
 you send next. **Settings** holds what is fixed once a task starts: whether the agents may change
@@ -474,6 +475,7 @@ writes a sample.
   "watch": "peers",
   "watchEverySec": 180,
   "grace": 0,
+  "peerVote": true,
   "subagents": false,
   "lead": "auto",
   "writeup": true,
@@ -569,7 +571,7 @@ Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `
 agents discuss the prompt and the judge sums it up; nothing is built), `--watch` (the agents look
 at each other while they work; `--watch-every sec` sets how often), `--grace n` (once a result
 passes every test, the others get n times as long as it took, then the run goes on without them),
-`--subagents` (an agent may
+`--no-peer-vote` (the agents do not rank the results at the end), `--subagents` (an agent may
 start subagents of its own), `--no-writeup`,
 `--no-branch` and
 `--attach file.png,notes/` (files and folders for the agents to read). A seat written

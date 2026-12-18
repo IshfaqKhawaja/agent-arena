@@ -1,7 +1,7 @@
 /** Shared types of the arena engine. Nothing in src/engine imports `vscode`. */
 
 export type Mode = 'solve' | 'discuss';
-export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'writeup';
+export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'summary' | 'plan' | 'merge' | 'vote' | 'rank' | 'judge' | 'writeup';
 /** How strong a model a step needs. */
 export type Tier = 'strong' | 'balanced' | 'cheap';
 /** The kinds of work an agent turn can be. */
@@ -151,6 +151,12 @@ export interface ArenaConfig {
   watch: 'off' | 'peers';
   /** With `watch`: how long after one round of looks the next one starts, in seconds. */
   watchEverySec: number;
+  /**
+   * At the end, each agent ranks every finished result, its own included. Without a judge their
+   * ranking picks the winner; with one, the judge sees it and must say why if it picks another.
+   * true (default).
+   */
+  peerVote: boolean;
   /**
    * How long the arena waits for a slow agent once another's result passes every test, as a
    * multiple of the time that result took (at least a minute). An agent still on its first result
@@ -382,7 +388,7 @@ export interface Candidate {
 }
 
 /** The settings that can be changed while a run goes on: each counts from the next point the run reads it. */
-export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'subagents' | 'apply' | 'writeup' | 'branch'>>;
+export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'subagents' | 'apply' | 'writeup' | 'branch'>>;
 
 export interface Review {
   agentId: string;
@@ -421,13 +427,33 @@ export interface Vote {
 
 export interface Verdict {
   winner: string;
-  /** `judge`, `consensus`, `scoreboard`, `peer-review`, `only-candidate`, or `user` (picked by hand). */
+  /** `judge`, `consensus`, `agents` (their ranking), `scoreboard`, `peer-review`, `only-candidate`, or `user` (picked by hand). */
   decidedBy: string;
+  /** The agents' own choice, when they ranked the results. */
+  peerPick?: string;
+  /** The judge picked another than the agents did: what it says they got wrong. */
+  overrides?: string;
   consensus: boolean;
   confidence?: number;
   reasons: string;
   risks: string[];
   followups: string[];
+}
+
+/** One agent's ranking of every finished result, best first: it judges the others' work and its own. */
+export interface Ranking {
+  agentId: string;
+  order: string[];
+  why: string;
+}
+
+/** Whom the agents' rankings pick: points by rank (last place 0, each place up one more), ties to the scoreboard. */
+export interface PeerPick {
+  winner: string;
+  points: Record<string, number>;
+  /** How many ranked it first, of how many voters. */
+  firsts: number;
+  voters: number;
 }
 
 export interface UserQuestion {
@@ -539,6 +565,9 @@ export interface RunState {
   candidates: Candidate[];
   reviews: Review[];
   votes: Vote[];
+  /** At the end, each agent's ranking of every finished result. */
+  rankings?: Ranking[];
+  peerPick?: PeerPick;
   /** `talk`: the user asked the agents to discuss something. No results, no verdict: a conversation and what came of it. */
   kind?: 'talk';
   /** What the agents said to each other, and what the user said to them meanwhile, in order. */

@@ -33,6 +33,8 @@ interface StartMessage {
   subagents?: boolean;
   /** How long a slow agent is still waited for once a result passes every test; 0 is always. */
   grace?: number;
+  /** At the end each agent ranks every finished result. */
+  peerVote?: boolean;
   /** Once a result is picked: ask first, apply by itself, or let the user pick. */
   apply?: 'auto' | 'approve' | 'manual';
   /** Who writes the common solution: auto, best, judge or an agent id from the config file. */
@@ -605,7 +607,7 @@ class Controller {
         };
       }),
       followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
-      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, subagents: config.subagents, lead: config.lead },
+      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, peerVote: config.peerVote, subagents: config.subagents, lead: config.lead },
       jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
       state: this.shown ?? null,
       // The earlier exchanges of the conversation the run on screen belongs to.
@@ -940,6 +942,7 @@ class Controller {
     if (m.watch === 'off' || m.watch === 'peers') config.watch = m.watch;
     if (typeof m.subagents === 'boolean') config.subagents = m.subagents;
     if (typeof m.grace === 'number' && Number.isFinite(m.grace)) config.grace = Math.max(0, Math.min(100, m.grace));
+    if (typeof m.peerVote === 'boolean') config.peerVote = m.peerVote;
     if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
 
     const runId = newRunId();
@@ -1209,7 +1212,7 @@ class Controller {
     }
     const c = live?.options() ?? this.config().config ?? DEFAULT_CONFIG;
     const pick = <K extends keyof LiveOptions>(k: K): LiveOptions[K] => (live ? c[k] : (how[k as keyof StartMessage] as LiveOptions[K]) ?? c[k]);
-    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), subagents: pick('subagents'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch') };
+    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch') };
   }
 
   /** Settings changed from under a run: the run takes them if it is going, and a follow-up from it starts with them. */
@@ -1222,7 +1225,7 @@ class Controller {
     if (raw.watch === 'off' || raw.watch === 'peers') o.watch = raw.watch;
     if (typeof raw.grace === 'number' && raw.grace >= 0 && raw.grace <= 100) o.grace = raw.grace;
     if (raw.apply === 'auto' || raw.apply === 'approve' || raw.apply === 'manual') o.apply = raw.apply;
-    for (const k of ['subagents', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
+    for (const k of ['peerVote', 'subagents', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
     this.hub.running().find((a) => a.state.id === id)?.setOptions(o);
     const file = path.join(run.runDir, 'start.json');
     try {

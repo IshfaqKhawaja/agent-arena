@@ -15,7 +15,7 @@
   let wrapAsked = '';
   let transcripts = {};
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
-  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, grace: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, grace: null, peerVote: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
   /** A task sent to the extension and not yet started there: its text stays in the box until it is. */
   let sending = null;
@@ -286,6 +286,7 @@
     const watch = draft.agents.length < 2 ? 'off' : draft.watch || cfg.watch || 'off';
     const everySec = cfg.watchEverySec || 180;
     const grace = draft.grace === null || draft.grace === undefined ? Number(cfg.grace) || 0 : Number(draft.grace);
+    const peerVote = draft.peerVote === null || draft.peerVote === undefined ? cfg.peerVote !== false : draft.peerVote;
     const every = everySec < 90 ? `${everySec} seconds` : `${Math.round(everySec / 60)} minutes`;
     const anyAuto = draft.agents.concat(draft.judge ? [draft.judge] : []).some((e) => e.model === 'auto');
     // In the panel the judge decides unless you say otherwise here; a config file that names one agent is offered too.
@@ -297,7 +298,7 @@
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
-      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, grace, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, grace, peerVote, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
       // The box keeps the task until the run has started: a refusal or a host that does not answer loses nothing.
       sending = { at: Date.now() };
       render();
@@ -360,7 +361,7 @@
       noTools ? el('p', { class: 'error', text: 'No agent tool was found on this machine. Install Claude Code or Codex, then press "Look again".' }) : null,
       untested.length ? el('p', { class: 'muted small', text: `${untested.join(', ')}: set up from the tool's documentation and not yet tested with the real tool.` }) : null,
 
-      optionsCard({ ask, discussion, watch, grace, subagents, apply, writeup, branch },
+      optionsCard({ ask, discussion, watch, grace, peerVote, subagents, apply, writeup, branch },
         { judge: !!draft.judge, agents: draft.agents.length, solve: mode === 'solve', test: !!String(test || '').trim() },
         (key, v) => { draft[key === 'discussion' ? 'talkLength' : key] = v; persist(); render(); },
         'Options', 'You can change these at any time, also while the agents work.'),
@@ -436,6 +437,8 @@
         'Every few minutes one agent is shown what another is doing, and says so only when it is going off course. Each look is one more short turn.'],
       ctx.solve ? ['grace', 'Wait for a slow agent', String(o.grace || 0), [['0', 'Always'], ['1', 'As long again'], ['0.5', 'Half as long']], !many ? 'Needs two agents.' : !ctx.test && 'Needs a test command: without one every agent is waited for.',
         'Once one result passes every test, the others get that much more time than it took; whoever has not finished is left out. Faster, but in the benchmark it lost a task the full arena solved.'] : null,
+      ['peerVote', 'Agents judge each other\'s results', o.peerVote === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], !many ? 'Needs two agents.' : ctx.solve && o.apply === 'manual' && 'Off when you pick the result yourself.',
+        'At the end each agent ranks every result, its own included. Without a judge their ranking picks the winner; with one, the judge sees it and must say why if it picks another. One more turn per agent.'],
       ['subagents', 'Subagents', o.subagents ? 'yes' : 'no', [['no', 'No'], ['yes', 'Yes']], false,
         'Yes: an agent may hand parts of its work to helpers on its own model. Several at once can use up a plan\'s limit in minutes.'],
       ctx.solve ? ['apply', 'When a result is picked', o.apply, [['approve', 'Ask me'], ['auto', 'Apply it'], ['manual', 'I pick']], false,
@@ -443,7 +446,7 @@
       ctx.solve ? ['writeup', 'Commit message and PR text', o.writeup === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'Text only. Nothing is pushed.'] : null,
       ctx.solve ? ['branch', 'Save the result on a new branch', o.branch === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'In a git project, when the run ends. Your files and current branch stay as they are.'] : null,
     ].filter(Boolean);
-    const value = (key, v) => (key === 'discussion' ? (v === 'unlimited' ? v : Number(v)) : key === 'grace' ? Number(v) : ['subagents', 'writeup', 'branch'].includes(key) ? v === 'yes' : v);
+    const value = (key, v) => (key === 'discussion' ? (v === 'unlimited' ? v : Number(v)) : key === 'grace' ? Number(v) : ['peerVote', 'subagents', 'writeup', 'branch'].includes(key) ? v === 'yes' : v);
     return el('section', { class: 'card options' },
       el('div', { class: 'row optionshead' }, el('h3', { text: title }), note ? el('span', { class: 'muted small', text: note }) : null),
       el('div', { class: 'optgrid' }, groups.map(([key, label, current, choices, off, tip]) => el('div', { class: 'opt' + (off ? ' off' : ''), title: off || tip },
@@ -483,7 +486,7 @@
 
   // ----------------------------------------------------------------- run
 
-  const STEP = { setup: 'Getting ready', ask: 'Questions', propose: 'Working', test: 'Checking', review: 'Reviewing', discuss: 'Talking it over', summary: 'Summing up', plan: 'Deciding', merge: 'Combining', vote: 'Agreeing', judge: 'Picking the best', writeup: 'Writing it up' };
+  const STEP = { setup: 'Getting ready', ask: 'Questions', propose: 'Working', test: 'Checking', review: 'Reviewing', discuss: 'Talking it over', summary: 'Summing up', plan: 'Deciding', merge: 'Combining', vote: 'Agreeing', rank: 'Judging each other', judge: 'Picking the best', writeup: 'Writing it up' };
 
   /** The steps so far, in plain words. Steps that were not needed are left out. */
   function stepper(state) {
@@ -543,6 +546,18 @@
         el('button', { class: 'primary', text: 'Send answers', onclick: () => send(false) })));
   }
 
+  /** How each agent ranked the finished results, best first. */
+  function rankingsView(state) {
+    const rs = state.rankings || [];
+    if (!rs.length) return null;
+    const pick = state.peerPick;
+    return fold('rankings', `How the agents judged each other (${rs.length})`, { class: 'rankings' },
+      rs.map((r) => el('div', { class: 'ranking' },
+        el('div', { class: 'row' }, el('strong', { text: labelOf(r.agentId) }), el('span', { class: 'muted small', text: r.order.join('  ›  ') })),
+        r.why ? el('div', { class: 'muted small', text: r.why }) : null)),
+      pick && Object.keys(pick.points).length ? el('div', { class: 'muted small', text: `Points: ${Object.entries(pick.points).sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}. ${pick.firsts} of ${pick.voters} ranked ${pick.winner} first.` }) : null);
+  }
+
   function verdictCard(state) {
     const v = state.verdict;
     if (!v) {
@@ -559,6 +574,7 @@
       consensus: `Everyone agreed on ${name}`,
       scoreboard: `${cap(name)} scored best`,
       'peer-review': `Most agents preferred ${name}`,
+      agents: `The agents judged ${name} best`,
       'only-candidate': `${cap(name)} is the only one that finished`,
     }[v.decidedBy] || `Picked: ${name}`;
     const changed = winner && winner.patchFile && winner.changedFiles.length;
@@ -566,6 +582,7 @@
       winner && winner.test ? `${winner.test.passed} of ${winner.test.total} checks passed` : '',
       changed ? `${winner.changedFiles.length} file${winner.changedFiles.length === 1 ? '' : 's'} changed` : '',
       v.decidedBy === 'judge' && v.consensus ? 'the agents agreed too' : '',
+      v.decidedBy === 'judge' && v.peerPick && v.peerPick === v.winner && !v.consensus ? 'the agents ranked it best too' : '',
       v.confidence !== undefined ? `confidence ${Math.round(v.confidence * 100)}%` : '',
     ].filter(Boolean);
     const act = (type) => () => vscode.postMessage({ type, candidateId: v.winner });
@@ -575,6 +592,10 @@
       el('div', { class: 'row' }, el('span', { class: 'check', text: '✓' }), el('h2', { text: headline })),
       facts.length ? el('div', { class: 'muted small facts', text: facts.join(' · ') }) : null,
       prose(v.reasons),
+      v.peerPick && v.peerPick !== v.winner ? el('div', { class: 'override' },
+        el('h4', { text: `The agents chose ${nameOf(state.candidates.find((c) => c.id === v.peerPick) || { id: v.peerPick, author: v.peerPick, kind: 'proposal' })}; the judge did not` }),
+        prose(v.overrides || 'The judge gave no reason for picking another.')) : null,
+      rankingsView(state),
       answer ? el('div', { class: 'answer' }, el('h4', { text: 'The answer' }), prose(winner.summary)) : null,
       v.risks.length || v.followups.length ? el('div', { class: 'grid2' },
         v.risks.length ? el('div', {}, el('h4', { text: 'Things to watch' }), el('ul', {}, v.risks.map((r) => el('li', { text: r })))) : null,
