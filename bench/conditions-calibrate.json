@@ -1,0 +1,6 @@
+{
+  "sonnet": {
+    "label": "Claude Sonnet alone (calibration: a hard task is one this does not fully solve)",
+    "args": ["--agents", "claude:sonnet:high", "--no-judge", "--no-watch", "--no-peer-vote"]
+  }
+}
