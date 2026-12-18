@@ -152,6 +152,13 @@ export interface ArenaConfig {
   /** With `watch`: how long after one round of looks the next one starts, in seconds. */
   watchEverySec: number;
   /**
+   * How long the arena waits for a slow agent once another's result passes every test, as a
+   * multiple of the time that result took (at least a minute). An agent still on its first result
+   * when that time is up is stopped, and the run goes on without it. 0 (default): wait for every
+   * agent. Needs a test command; without one nothing is known to pass and every agent is waited for.
+   */
+  grace: number;
+  /**
    * Whether an agent may start subagents of its own. false (default): each seat is one agent. A
    * seat's own `subagents` wins over this.
    */
@@ -267,6 +274,12 @@ export interface TurnRequest {
   readOnly: boolean;
   /** Session id from an earlier turn in the same cwd. */
   resume?: string;
+  /**
+   * What the resumed session had reported in all by the end of its last turn (that turn's `totals`).
+   * A tool that reports figures for the whole session, not for the turn, has this subtracted, so
+   * a turn counts only what it used itself.
+   */
+  before?: SessionTotals;
   /** For this turn only, in place of the agent's own model and effort. */
   model?: string;
   effort?: string;
@@ -294,7 +307,32 @@ export interface TurnResult {
   text: string;
   sessionId?: string;
   error?: string;
+  /** What this turn used. */
   usage?: Partial<Usage>;
+  /** The figures the tool reported for the whole session so far: the next turn's `before`. */
+  totals?: SessionTotals;
+}
+
+/**
+ * Figures a tool reports for a whole session rather than for one turn: Claude Code's cost and
+ * Codex's token counts grow with every turn of a resumed session.
+ */
+export interface SessionTotals {
+  costUsd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+/** What one step of the run used, for seeing where a run's cost goes. */
+export interface StepUsage {
+  agent: string;
+  job: string;
+  what: string;
+  model?: string;
+  /** It carried on an earlier session of the agent's, rather than starting one. */
+  resumed: boolean;
+  usage: Usage;
+  seconds: number;
 }
 
 export interface Agent {
@@ -348,6 +386,8 @@ export interface Review {
   text: string;
   /** Candidate the reviewer would build on. */
   best?: string;
+  /** Ideas from the other candidates the reviewer would add to that base. */
+  adopt?: string[];
 }
 
 /** Something said in a conversation between the agents: by one of them, or by the user. */
@@ -512,6 +552,10 @@ export interface RunState {
   copies?: Record<string, string>;
   /** Each agent's sessions with its tool, so a later discussion carries on where the agent left off. */
   sessions?: Record<string, string>;
+  /** By session id: what each session's tool had reported in all, so a later turn in it counts only its own use. */
+  sessionTotals?: Record<string, SessionTotals>;
+  /** What each step used, in the order the steps ended. */
+  steps?: StepUsage[];
   verdict?: Verdict;
   writeup?: Writeup;
   /** A follow-up: how the judge decided to handle it. */

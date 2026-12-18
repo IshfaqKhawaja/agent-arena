@@ -37,12 +37,12 @@ extension can hand it a task.
 |---|---|
 | Open | Every agent (and the judge) opens the project. On Linux they all work in the project folder itself: nothing is copied, each one's changes are kept in a layer of its own, and your files are not touched. Elsewhere each gets a private copy outside the workspace. |
 | Questions | The judge reads the task and decides whether you must be asked anything first. The run waits for your answer; the answers go to every agent. |
-| Propose | All agents work at the same time, without seeing each other. With **look at each other** on, one agent is shown now and then what another is doing, and tells it when it is going off course ([below](#the-agents-looking-at-each-other-while-they-work)). |
+| Propose | All agents work at the same time, without seeing each other. With **look at each other** on, one agent is shown now and then what another is doing, and tells it when it is going off course ([below](#the-agents-looking-at-each-other-while-they-work)). With **wait for a slow agent** set to a limit, the first result is tested as soon as it is in; once one passes every test, the others get that much more time and whoever is not finished by then is left out. |
 | Test | The test command runs on every agent's result. Results are recorded per case. |
 | Review | Each agent reads the others' diffs, reports and the scoreboard, says what the common solution should keep, and may raise a question only you can decide. |
 | Talk it over | The agents talk to each other, one at a time. Each is handed what the others wrote about its work and everything said so far, and answers directly: concedes a point, defends a choice, asks a question. It goes on until nobody has more to add or the messages you allowed are used. Nothing is changed in this step. |
 | Questions | The judge answers the agents' questions where the evidence settles them, and puts only the rest to you. |
-| Plan | The judge decides whether a common solution is worth writing at all, and who writes it: one of the agents, or the judge itself. Tell it in the prompt or in a message if you want it a certain way ("merge using Claude", "judge, merge it yourself", "do not merge"). |
+| Plan | The judge decides whether a common solution is worth writing at all, and who writes it: one of the agents, or the judge itself. Tell it in the prompt or in a message if you want it a certain way ("merge using Claude", "judge, merge it yourself", "do not merge"). The judge is not asked when every review chose the same base, at least one named ideas from the others to add to it, no other candidate passes more tests, and you said nothing since the work began: the author of that base writes it. |
 | Common solution | The chosen writer edits the candidates into one solution that takes the best of each. Without a judge: always, by the author of the leading candidate. |
 | Vote | The other agents approve it or name exact changes they require. Tests run again. Repeats up to the number of rounds you set. |
 | Judge | The judge reads everything and names the winner. Without a judge, agreement or the scoreboard decides. |
@@ -461,6 +461,7 @@ writes a sample.
   "talkLimit": 0,
   "watch": "off",
   "watchEverySec": 180,
+  "grace": 0,
   "subagents": false,
   "lead": "auto",
   "writeup": true,
@@ -505,7 +506,11 @@ id. `routing` changes the strength a step asks of seats on `auto`: the steps are
 messages per agent, or 0 for not at all. `talkLimit` stops a conversation that has no limit of its
 own after that many messages; 0 means no stop. The conversation runs at the strength of the
 `review` step. `watch` is `"off"` or `"peers"`: with `peers` the agents look at each other while they
-work, every `watchEverySec` seconds, and say so when one is going off course. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+work, every `watchEverySec` seconds, and say so when one is going off course. `grace` is how long a
+slow agent is still waited for once another's result passes every test, as a multiple of the time
+that result took (at least a minute): `1` gives it as long again, `0` (the default) always waits.
+An agent still on its first result when that time is up is stopped, and the run goes on without
+it. It needs a test command. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
 branch the result is saved on.
 
 ### Tests
@@ -550,7 +555,9 @@ node out/cli.js clean
 Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `--apply`, `--quiet`,
 `--lead auto|best|judge|<agent id>`, `--route step=strength,...`, `--discuss n`, `--talk` (the
 agents discuss the prompt and the judge sums it up; nothing is built), `--watch` (the agents look
-at each other while they work; `--watch-every sec` sets how often), `--subagents` (an agent may
+at each other while they work; `--watch-every sec` sets how often), `--grace n` (once a result
+passes every test, the others get n times as long as it took, then the run goes on without them),
+`--subagents` (an agent may
 start subagents of its own), `--no-writeup`,
 `--no-branch` and
 `--attach file.png,notes/` (files and folders for the agents to read). A seat written
@@ -565,7 +572,16 @@ and reply in `turns/`.
 - **Cost.** A run is roughly 3 turns per agent, plus one per message when they talk it over (as many
   as they need unless you set a limit), plus one per extra round, plus 2 to 4 judge turns and one
   for every four messages of talk. Each turn is a full agent session. With **look at each other**
-  on, add one short turn per working agent every three minutes.
+  on, add one short turn per working agent every three minutes. The turns after the first carry on
+  the agent's own session, so they mostly reread what is already cached. Measured on one task of
+  the benchmark in `bench/`: Claude Opus alone used $0.83; an arena of Claude Opus and Codex with a
+  Sonnet judge used $2.46 on the Claude side ($1.26 of it Opus building its own solution), plus
+  what Codex used.
+- **Time.** An arena takes about twice as long as its slowest agent alone: every agent finishes its
+  own result first, then the reviews, the talk, the merge and the votes add two to four minutes. In
+  the benchmark Claude Opus was the slower agent and Codex waited up to ten minutes for it. Set
+  **wait for a slow agent** (`grace`) to stop waiting once a result passes every test, at the price
+  of fewer results to compare.
 - **When a plan's limit is reached.** The step that met it fails, the run's notes say so once with
   what the tool said (for Claude, when the limit resets), and nothing more is asked of the seats on
   that account in this run: a judge on the same tool included. What was finished before still

@@ -21,7 +21,7 @@ import type {
   Attached,
   Attachment,
   Agent, AgentConfig, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
-  NoteReply, PeerRemark, RunState, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
 export interface ArenaOptions {
@@ -59,7 +59,7 @@ export interface ArenaOptions {
    * Copies and sessions left by earlier runs of this conversation, by agent id and by session key.
    * A discussion carries on in them, so each agent still has what it built and what it said.
    */
-  carry?: { copies?: Record<string, string>; sessions?: Record<string, string> };
+  carry?: { copies?: Record<string, string>; sessions?: Record<string, string>; sessionTotals?: Record<string, SessionTotals> };
 }
 
 /**
@@ -76,6 +76,13 @@ function alone<T>(dir: string, fn: () => Promise<T>): Promise<T> {
     if (lanes.get(dir) === after) lanes.delete(dir);
   });
   return mine;
+}
+/** A span of time the way a person says it: "40 s", "3 min", "1 h 5 min". */
+function minutes(ms: number): string {
+  const sec = Math.round(ms / 1000);
+  if (sec < 90) return `${sec} s`;
+  const min = Math.round(sec / 60);
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ''}`;
 }
 const snapshot = (dir: string, label: string): ReturnType<typeof recordNow> => alone(dir, () => recordNow(dir, label));
 const hasChanges = (dir: string): Promise<boolean> => alone(dir, () => dirtyNow(dir));
@@ -159,7 +166,17 @@ export class Arena extends EventEmitter {
   private readonly agents = new Map<string, Agent>();
   private readonly sandboxes = new Map<string, string>();
   private readonly sessions = new Map<string, string>();
+  /** By session id: what its tool had reported for the whole session by the end of its last turn. */
+  private readonly totals = new Map<string, SessionTotals>();
+  /** The least time a slow agent is still given once another's result passes every test (see `grace`). */
+  static graceFloorMs = 60_000;
   private readonly aborter = new AbortController();
+  /** Agents still on their first result, each with what stops it when the others are done waiting for it (see `grace`). */
+  private readonly cuts = new Map<string, AbortController>();
+  /** Proposals tested while the others still worked, and not changed since: the test step does not run them again. */
+  private readonly early = new Set<Candidate>();
+  /** How many questions were settled before the reviews: what is settled after them may bear on the merge. */
+  private settledBeforeReview = 0;
   /** Agents still taking part: their copy exists and their proposal turn succeeded. */
   private readonly alive = new Set<string>();
   private readonly ctx: PromptContext;
@@ -227,6 +244,7 @@ export class Arena extends EventEmitter {
     this.to = opts.to;
     this.carry = { copies: opts.carry?.copies ?? {}, sessions: opts.carry?.sessions ?? {} };
     for (const [key, session] of Object.entries(this.carry.sessions)) this.sessions.set(key, session);
+    for (const [session, t] of Object.entries(opts.carry?.sessionTotals ?? {})) this.totals.set(session, t);
     if (!this.contestants.length) throw new Error('No agent is enabled for this run');
     if (this.talking && this.contestants.length < 2) throw new Error('A discussion needs at least two agents');
     const ids = [...this.contestants, ...(this.judge ? [this.judge] : [])].map((a) => a.id);
@@ -688,6 +706,7 @@ export class Arena extends EventEmitter {
       // Kept with the run so a later discussion can carry on in the same copies and sessions.
       this.state.copies = Object.fromEntries(this.sandboxes);
       this.state.sessions = Object.fromEntries(this.sessions);
+      this.state.sessionTotals = Object.fromEntries(this.totals);
       fs.writeFileSync(file + '.tmp', JSON.stringify(this.state, null, 1));
       fs.renameSync(file + '.tmp', file);
     } catch {
@@ -791,6 +810,11 @@ export class Arena extends EventEmitter {
     }
   }
 
+  /** This agent's first result was stopped because the others stopped waiting for it. */
+  private wasCut(agentId: string, job: Job, beside: boolean): boolean {
+    return !beside && job === 'propose' && this.cuts.get(agentId)?.signal.aborted === true;
+  }
+
   private skip(name: PhaseName, round: number, note: string): void {
     const now = Date.now();
     this.state.phases.push({ name, round, status: 'skipped', startedAt: now, endedAt: now, note });
@@ -859,16 +883,20 @@ export class Arena extends EventEmitter {
     };
     const once = async (text: string): Promise<TurnResult> => {
       let r: TurnResult;
+      const resume = look ? undefined : this.sessions.get(key);
+      const started = Date.now();
+      const cut = !look && !beside && job === 'propose' ? this.cuts.get(agentId) : undefined;
       try {
         r = await agent.run({
           prompt: text,
           cwd,
           readOnly,
-          resume: look ? undefined : this.sessions.get(key),
+          resume,
+          before: resume ? this.totals.get(resume) : undefined,
           model: pick?.choice.model,
           effort: pick?.choice.effort,
           timeoutMs: look?.timeoutMs ?? this.config.limits.agentTimeoutSec * 1000,
-          signal: look?.signal ?? this.aborter.signal,
+          signal: look?.signal ?? (cut ? AbortSignal.any([this.aborter.signal, cut.signal]) : this.aborter.signal),
           workspace: this.state.workspace,
           scratchDir: path.join(this.state.runDir, 'scratch'),
           onEvent: look ? (item) => this.aside(agentId, item) : (item) => this.push(agentId, item),
@@ -898,13 +926,16 @@ export class Arena extends EventEmitter {
       let per = st.models.find((m) => m.model === name);
       if (!per) st.models.push((per = { model: name, jobs: [], usage: emptyUsage() }));
       if (!per.jobs.includes(job)) per.jobs.push(job);
-      for (const u of [st.usage, per.usage]) {
+      if (r.sessionId && r.totals) this.totals.set(r.sessionId, r.totals);
+      const step: StepUsage = { agent: agentId, job, what: look ? `${what} (a look beside its work)` : what, model: name, resumed: resume !== undefined, usage: emptyUsage(), seconds: Math.round((Date.now() - started) / 1000) };
+      for (const u of [st.usage, per.usage, step.usage]) {
         u.inputTokens += r.usage?.inputTokens ?? 0;
         u.outputTokens += r.usage?.outputTokens ?? 0;
         u.costUsd += r.usage?.costUsd ?? 0;
         u.planUsd = (u.planUsd ?? 0) + (r.usage?.planUsd ?? 0);
         u.turns += r.usage?.turns ?? 1;
       }
+      (this.state.steps ??= []).push(step);
       return r;
     };
 
@@ -921,7 +952,7 @@ export class Arena extends EventEmitter {
       const sent = withNotes();
       if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
       result = await once(sent);
-      if (this.aborter.signal.aborted || look?.signal.aborted) break;
+      if (this.aborter.signal.aborted || look?.signal.aborted || this.wasCut(agentId, job, beside)) break;
       if (result.ok) {
         if (result.sessionId && !look) this.sessions.set(key, result.sessionId);
         break;
@@ -956,7 +987,7 @@ export class Arena extends EventEmitter {
 
     // What another agent said about this work and got no answer to inside the step: the agent reads it
     // now, in the same session. Its reply stands, or it gives a new one.
-    for (let extra = 1; extra <= 3 && !beside && result.ok && !this.aborter.signal.aborted; extra++) {
+    for (let extra = 1; extra <= 3 && !beside && result.ok && !this.aborter.signal.aborted && !this.wasCut(agentId, job, beside); extra++) {
       const said = (this.state.watch ?? []).filter((r) => r.to === agentId && r.status === 'waiting');
       if (!said.length) break;
       for (const r of said) r.status = 'handed';
@@ -991,7 +1022,7 @@ export class Arena extends EventEmitter {
 
     // The user wrote while this agent was working: hand it over now, in the same session, and take the
     // new reply in place of the old one. A few rounds at most, so a stream of messages cannot hold the run.
-    for (let extra = 1; extra <= 5 && !beside && result.ok && !this.aborter.signal.aborted; extra++) {
+    for (let extra = 1; extra <= 5 && !beside && result.ok && !this.aborter.signal.aborted && !this.wasCut(agentId, job, beside); extra++) {
       const fresh = this.notesFor(agentId, true);
       if (!fresh.length) break;
       for (const n of fresh) n.seenBy.push(agentId);
@@ -1630,6 +1661,14 @@ export class Arena extends EventEmitter {
       const busy = new Set(active.map((a) => a.id));
       const judge = this.judge?.id;
       const stopWatching = this.config.watch === 'peers' && active.length > 1 ? this.watchPeers(active.map((a) => a.id)) : undefined;
+      // With `grace`: once one result passes every test, the agents still on their first one get a set time more.
+      const began = Date.now();
+      const first = new Set(active.map((a) => a.id));
+      const grace = this.config.grace > 0 && this.solving && !!this.config.test.command && active.length > 1;
+      if (grace) for (const a of active) this.cuts.set(a.id, new AbortController());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let graced = '';
+      let left: string[] = [];
       try {
         await Promise.all(
           active.map(async (a) => {
@@ -1642,6 +1681,20 @@ export class Arena extends EventEmitter {
             const others = active.filter((o) => o.id !== a.id).map((o) => o.id);
             const prompt = proposePrompt(this.ctx, a.id, others);
             const result = await this.turn(a.id, 'propose', this.solving ? 'solving' : 'answering', prompt, c.sandbox, !this.solving);
+            first.delete(a.id);
+            if (!first.size && timer) clearTimeout(timer);
+            const cut = this.cuts.get(a.id)?.signal.aborted === true && !result.ok;
+            this.cuts.delete(a.id);
+            if (cut) {
+              c.status = 'failed';
+              c.error = 'stopped: another result passed every test and this one was not finished in the time the others were given';
+              left.push(a.id);
+              this.setAgent(a.id, 'idle', '');
+              this.stream(a.id, 'info', `Stopped before it finished: ${graced}. The run goes on without its ${this.solving ? 'solution' : 'answer'}.`);
+              busy.delete(a.id);
+              this.changed();
+              return;
+            }
             try {
               await this.capture(c, result, `proposal by ${a.id}`);
             } catch (e) {
@@ -1653,6 +1706,23 @@ export class Arena extends EventEmitter {
             this.changed();
             busy.delete(a.id);
             if (c.status !== 'ready') return;
+            if (grace && !graced && first.size) {
+              // Tested now, not after everyone is done: if it passes, nobody needs to be waited for much longer.
+              // Tests that may not run side by side wait for each other here too.
+              await (this.config.test.parallel ? this.testOne(c) : alone('\0tests', () => this.testOne(c)));
+              this.early.add(c);
+              const t = c.test;
+              if (!graced && first.size && t && t.total > 0 && t.passed === t.total) {
+                const took = Date.now() - began;
+                const wait = Math.max(Arena.graceFloorMs, Math.round(this.config.grace * took));
+                const late = [...first].map((id) => this.ctx.labels[id] ?? id).join(' and ');
+                graced = `${this.ctx.labels[a.id] ?? a.id} passed every test after ${minutes(took)}, and the others were given ${minutes(wait)} more`;
+                this.log('info', `${graced}: ${late} ${first.size === 1 ? 'is' : 'are'} stopped if not finished by then (grace ${this.config.grace}).`);
+                timer = setTimeout(() => {
+                  for (const id of first) this.cuts.get(id)?.abort();
+                }, wait);
+              }
+            }
             // Finished, while others still build: what reaches this agent now can still change its result.
             const said: UserNote[] = [];
             this.standby.set(a.id, said);
@@ -1677,14 +1747,19 @@ export class Arena extends EventEmitter {
           }),
         );
       } finally {
+        if (timer) clearTimeout(timer);
+        this.cuts.clear();
         this.standby.clear();
         await stopWatching?.();
       }
+      const notes: string[] = [];
       if (stopWatching) {
         const looks = this.state.looks ?? 0;
         const said = this.state.watch?.length ?? 0;
-        p.note = `the agents looked at each other's work ${looks} time${looks === 1 ? '' : 's'}: ${said ? `${said} remark${said === 1 ? '' : 's'}` : 'nothing to remark on'}`;
+        notes.push(`the agents looked at each other's work ${looks} time${looks === 1 ? '' : 's'}: ${said ? `${said} remark${said === 1 ? '' : 's'}` : 'nothing to remark on'}`);
       }
+      if (left.length) notes.push(`not waited for: ${left.map((id) => this.ctx.labels[id] ?? id).join(', ')} (${graced})`);
+      if (notes.length) p.note = notes.join('; ');
     });
   }
 
@@ -1714,6 +1789,7 @@ export class Arena extends EventEmitter {
     const was = c.summary;
     try {
       await this.capture(c, result, `proposal by ${id}, reworked`);
+      this.early.delete(c);
       line('reworked its result for this.');
     } catch (e) {
       c.summary = was;
@@ -1728,35 +1804,42 @@ export class Arena extends EventEmitter {
       return;
     }
     if (!candidates.length) return;
-    await this.phase('test', round, async () => {
-      const one = async (c: Candidate): Promise<void> => {
-        this.check();
-        this.setAgent(c.author, 'working', `testing ${c.id}`);
-        this.stream(c.author, 'phase', `testing ${c.id}`);
-        c.test = await runTests({
-          config: this.config.test,
-          sandbox: c.sandbox,
-          logFile: path.join(this.state.runDir, 'tests', `${c.id}.log`),
-          env: this.harnessEnv(c.sandbox, c.id),
-          signal: this.aborter.signal,
-        });
-        // Whatever the tests wrote into the copy is not part of anyone's solution.
-        await discardChanges(c.sandbox);
-        const failed = c.test.cases.filter((k) => !k.pass).map((k) => k.id);
-        this.stream(
-          c.author,
-          c.test.passed === c.test.total ? 'info' : 'result',
-          `Tests for ${c.id}: ${c.test.passed}/${c.test.total} passed${failed.length ? `. Failing: ${failed.slice(0, 20).join(', ')}` : ''}`,
-        );
-        this.setAgent(c.author, 'idle', '');
-      };
-      if (this.config.test.parallel) await Promise.all(candidates.map(one));
-      else for (const c of candidates) await one(c);
+    await this.phase('test', round, async (p) => {
+      // Tested while the others were still working, and not changed since.
+      const done = candidates.filter((c) => this.early.has(c) && c.test);
+      const todo = candidates.filter((c) => !done.includes(c));
+      if (this.config.test.parallel) await Promise.all(todo.map((c) => this.testOne(c)));
+      else for (const c of todo) await this.testOne(c);
+      if (done.length) p.note = `${done.map((c) => c.id).join(', ')} tested while the others were still working`;
       this.check();
     });
   }
 
+  private async testOne(c: Candidate): Promise<void> {
+    this.check();
+    this.setAgent(c.author, 'working', `testing ${c.id}`);
+    this.stream(c.author, 'phase', `testing ${c.id}`);
+    c.test = await runTests({
+      config: this.config.test,
+      sandbox: c.sandbox,
+      logFile: path.join(this.state.runDir, 'tests', `${c.id}.log`),
+      env: this.harnessEnv(c.sandbox, c.id),
+      signal: this.aborter.signal,
+    });
+    // Whatever the tests wrote into the copy is not part of anyone's solution.
+    await discardChanges(c.sandbox);
+    const failed = c.test.cases.filter((k) => !k.pass).map((k) => k.id);
+    this.stream(
+      c.author,
+      c.test.passed === c.test.total ? 'info' : 'result',
+      `Tests for ${c.id}: ${c.test.passed}/${c.test.total} passed${failed.length ? `. Failing: ${failed.slice(0, 20).join(', ')}` : ''}`,
+    );
+    this.setAgent(c.author, 'idle', '');
+    this.changed();
+  }
+
   private async review(): Promise<void> {
+    this.settledBeforeReview = this.state.clarifications.length;
     await this.phase('review', 0, async () => {
       const all = this.ready('proposal');
       await Promise.all(
@@ -1774,6 +1857,7 @@ export class Arena extends EventEmitter {
             agentId: id,
             text: result.text,
             best: typeof best === 'string' && all.some((c) => c.id === best) ? best : undefined,
+            adopt: asStringList(j?.adopt),
           });
           this.changed();
         }),
@@ -2009,6 +2093,27 @@ export class Arena extends EventEmitter {
     return { id: proposals[0].author, why: 'No candidate stood out, so the first agent writes it.' };
   }
 
+  /**
+   * The base every review chose, when the judge's plan would only say so again: every agent still
+   * in the run reviewed and chose the same candidate, at least one of them named ideas from the
+   * others to add to it, no candidate passes more tests, and the user said nothing since the work
+   * began. In every run where that held, the judge decided to merge on that base.
+   */
+  private agreedBase(proposals: Candidate[]): Candidate | undefined {
+    const reviews = this.state.reviews.filter((r) => this.alive.has(r.agentId));
+    if (this.alive.size < 2 || reviews.length !== this.alive.size) return undefined;
+    const pick = reviews[0].best;
+    if (!pick || reviews.some((r) => r.best !== pick)) return undefined;
+    const base = proposals.find((c) => c.id === pick && this.alive.has(c.author));
+    if (!base) return undefined;
+    if (!reviews.some((r) => (r.adopt ?? []).length > 0)) return undefined;
+    if (proposals.some((c) => c.test && (!base.test || c.test.passed > base.test.passed))) return undefined;
+    const userSpoke = this.state.notes.length > 0
+      || (this.state.talk ?? []).some((m) => m.from === 'user')
+      || this.state.clarifications.length > this.settledBeforeReview;
+    return userSpoke ? undefined : base;
+  }
+
   private async converge(): Promise<void> {
     if (this.config.maxRounds < 1) {
       this.skip('merge', 1, 'maxRounds is 0');
@@ -2020,6 +2125,14 @@ export class Arena extends EventEmitter {
     const judgeCanWrite = judge !== null && this.sandboxes.has(judge.id);
     if (this.config.lead === 'judge' && judge && judgeCanWrite) {
       lead = { id: judge.id, why: 'The run is configured to have the judge write it.' };
+    } else if (this.config.lead === 'auto' && judge && judgeCanWrite && this.agreedBase(proposals)) {
+      // Nothing for the judge to decide: it would merge on the base everyone chose.
+      const base = this.agreedBase(proposals)!;
+      const why = `Every review chose ${base.id} as the base and named ideas from the others to add to it.`;
+      lead = { id: base.author, why: 'Every review chose your candidate as the base, and named ideas from the others to add to it.' };
+      this.state.plan = { merge: true, lead: base.author, why };
+      this.skip('plan', 0, `${this.ctx.labels[base.author] ?? base.author} writes it: every review chose ${base.id} and named ideas to add`);
+      this.stream(judge.id, 'info', `Not asked to decide: ${why} ${this.ctx.labels[base.author] ?? base.author} writes the common ${this.solving ? 'solution' : 'answer'}.`);
     } else if (this.config.lead === 'auto' && judge && judgeCanWrite) {
       // The judge decides whether a common solution is worth writing at all, and who writes it.
       const decided = await this.phase('plan', 0, async (p) => {

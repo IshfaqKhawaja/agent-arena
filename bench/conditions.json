@@ -1,0 +1,14 @@
+{
+  "claude": {
+    "label": "Claude alone",
+    "args": ["--agents", "claude:opus:high", "--no-judge"]
+  },
+  "codex": {
+    "label": "Codex alone",
+    "args": ["--agents", "codex:gpt-5.6-luna:medium", "--no-judge"]
+  },
+  "arena": {
+    "label": "Agent Arena (Claude + Codex, Sonnet judge)",
+    "args": ["--agents", "claude:opus:high,codex:gpt-5.6-luna:medium", "--judge", "claude:sonnet"]
+  }
+}

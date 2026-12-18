@@ -31,6 +31,8 @@ interface StartMessage {
   watch?: 'off' | 'peers';
   /** An agent may start subagents of its own. */
   subagents?: boolean;
+  /** How long a slow agent is still waited for once a result passes every test; 0 is always. */
+  grace?: number;
   /** Once a result is picked: ask first, apply by itself, or let the user pick. */
   apply?: 'auto' | 'approve' | 'manual';
   /** Who writes the common solution: auto, best, judge or an agent id from the config file. */
@@ -525,7 +527,7 @@ class Controller {
         winner: r.verdict?.winner ?? '', agents: r.agents.filter((a) => a.role === 'contestant').map((a) => a.label), parent: r.parent ?? '',
       })),
       followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
-      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, subagents: config.subagents, lead: config.lead },
+      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, subagents: config.subagents, lead: config.lead },
       jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
       state: this.shown ?? null,
       // The earlier exchanges of the conversation the run on screen belongs to.
@@ -849,6 +851,7 @@ class Controller {
     else if (typeof m.discussion === 'number' && Number.isFinite(m.discussion)) config.discussion = Math.max(0, Math.min(100, Math.round(m.discussion)));
     if (m.watch === 'off' || m.watch === 'peers') config.watch = m.watch;
     if (typeof m.subagents === 'boolean') config.subagents = m.subagents;
+    if (typeof m.grace === 'number' && Number.isFinite(m.grace)) config.grace = Math.max(0, Math.min(100, m.grace));
     if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
     const applyMode = config.apply;
 
@@ -858,10 +861,11 @@ class Controller {
       const parent = m.followUp ? this.load(path.join(this.runsRoot(), m.followUp)) : undefined;
       const chain = parent ? this.chain(parent) : [];
       // What the earlier runs of this conversation left: a discussion carries on in the same copies and sessions.
-      const carry = { copies: {} as Record<string, string>, sessions: {} as Record<string, string> };
+      const carry = { copies: {} as Record<string, string>, sessions: {} as Record<string, string>, sessionTotals: {} as NonNullable<RunState['sessionTotals']> };
       for (const run of chain) {
         Object.assign(carry.copies, run.copies ?? {});
         Object.assign(carry.sessions, run.sessions ?? {});
+        Object.assign(carry.sessionTotals, run.sessionTotals ?? {});
       }
       arena = new Arena({
         workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true,

@@ -1,0 +1,15 @@
+{
+  "title": "Fix the CSV parser to follow RFC 4180",
+  "language": "javascript",
+  "category": "bug fix",
+  "difficulty": "easy",
+  "prompt": "parse(text) in src/csv.js returns the rows of a CSV document as arrays of strings, but it gets several cases wrong. Make it follow these rules exactly:\n\n1. Fields are separated by commas and records by line breaks. A line break is \\n or \\r\\n.\n2. A field may be enclosed in double quotes. Inside a quoted field, commas and line breaks are part of the value, and a doubled quote (\"\") stands for one quote.\n3. A line break at the very end of the text does not start another record. An empty text gives an empty array.\n4. Empty fields are kept: \"a,,b\" is [\"a\", \"\", \"b\"] and \"a,b,\" is [\"a\", \"b\", \"\"].\n5. Spaces are part of the value; nothing is trimmed.\n6. A quote that is opened and never closed is an error: throw an Error whose message contains \"unterminated quote\" and the 1-based line number where the quoted field started (for example \"unterminated quote at line 3\").\n7. A quote in the middle of an unquoted field is an ordinary character: a\"b,c is [\"a\\\"b\", \"c\"].\n\nKeep the function's name, file and export. Do not add dependencies.",
+  "test": {
+    "command": "node --test --test-reporter=tap 'test/**/*.test.js'",
+    "format": "node-tap"
+  },
+  "grade": {
+    "command": "node --test --test-reporter=tap 'bench_hidden/**/*.test.js'",
+    "format": "node-tap"
+  }
+}

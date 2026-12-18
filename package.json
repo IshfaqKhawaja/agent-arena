@@ -2,7 +2,7 @@
   "name": "agent-arena",
   "displayName": "Agent Arena",
   "description": "Several coding agents (Claude Code, Codex, or any CLI agent, in any mix of models) work on one prompt in private copies of the project, are scored case by case, review each other, and converge on one common solution. A judge asks you what the agents need to know and names the winner.",
-  "version": "0.14.6",
+  "version": "0.14.7",
   "publisher": "IshfaqKhawaja",
   "license": "MIT",
   "repository": {
@@ -172,7 +172,10 @@
     "build": "tsc -p .",
     "watch": "tsc -p . --watch",
     "test": "tsc -p . && node --test out/test/engine.test.js",
-    "package": "npm run build && vsce package --no-dependencies"
+    "package": "npm run build && vsce package --no-dependencies",
+    "bench:validate": "node bench/validate.mjs",
+    "bench": "npm run build && node bench/run.mjs",
+    "bench:report": "node bench/report.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

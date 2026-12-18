@@ -658,6 +658,65 @@ test('the thinking of Claude and of Codex reaches the stream', async () => {
   assert.deepEqual(codex.items, ['thinking:**Counting the sheep**', 'tool:ls', 'text:27']);
 });
 
+test('a turn in a resumed session counts only what it used, not the session\'s earlier turns', async () => {
+  const scratch = runsDir();
+  const turn = (config: AgentConfig, before?: TurnRequest['before']): Promise<TurnResult> => createAgent(config).run({
+    prompt: 'hello', cwd: scratch, readOnly: true, timeoutMs: 20000, signal: new AbortController().signal, workspace: scratch, scratchDir: scratch,
+    onEvent: () => {}, resume: before ? 's' : undefined, before,
+  });
+  // Claude Code gives the session's cost so far: 0.50 after this turn, of which 0.40 was the turns before.
+  const claudeCli = fakeCli([
+    { type: 'system', subtype: 'init', session_id: 's', apiKeySource: 'none' },
+    { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 's', total_cost_usd: 0.5, usage: { input_tokens: 7, output_tokens: 3 } },
+  ]);
+  const claude = await turn({ id: 'c', type: 'claude', env: { ANTHROPIC_API_KEY: null }, command: claudeCli }, { costUsd: 0.4 });
+  assert.deepEqual([claude.usage?.costUsd?.toFixed(2), claude.usage?.planUsd?.toFixed(2), claude.usage?.inputTokens, claude.totals?.costUsd], ['0.10', '0.10', 7, 0.5]);
+  const first = await turn({ id: 'c', type: 'claude', env: { ANTHROPIC_API_KEY: null }, command: claudeCli });
+  assert.equal(first.usage?.costUsd, 0.5, 'a new session counts everything');
+  // Codex gives the thread's tokens so far.
+  const codexCli = fakeCli([
+    { type: 'thread.started', thread_id: 's' },
+    { type: 'item.completed', item: { id: 'i', type: 'agent_message', text: 'ok' } },
+    { type: 'turn.completed', usage: { input_tokens: 61507, output_tokens: 386 } },
+  ]);
+  const codex = await turn({ id: 'x', type: 'codex', command: codexCli }, { inputTokens: 37421, outputTokens: 381 });
+  assert.deepEqual([codex.usage?.inputTokens, codex.usage?.outputTokens, codex.totals], [24086, 5, { inputTokens: 61507, outputTokens: 386 }]);
+});
+
+test('each step is recorded with what it used, and a resumed session is told what it had reported before', async () => {
+  const befores: string[] = [];
+  let total = 0;
+  const agentScript = (phase: Phase, req: TurnRequest): TurnResult => {
+    befores.push(`${phase} ${req.before?.costUsd ?? '-'}`);
+    if (phase === 'propose') fix(req.cwd, 'add', 'sub', 'mul');
+    total += 1;
+    const r = phase === 'review' ? ok(json({ best: 'a' })) : ok('done');
+    return { ...r, usage: { costUsd: 1, inputTokens: 10, outputTokens: 1, turns: 1 }, totals: { costUsd: total } };
+  };
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, agents: [base.agents[0]], judge: null }),
+    agentFactory: factory({ a: (phase, req) => agentScript(phase, req) }),
+  }).run();
+  assert.equal(state.status, 'done');
+  assert.deepEqual(befores, ['propose -'], 'a single agent has one turn');
+  assert.deepEqual(state.steps?.map((s) => [s.agent, s.job, s.resumed, s.usage.costUsd]), [['a', 'propose', false, 1]]);
+  assert.deepEqual(state.sessionTotals, { 'a-session': { costUsd: 1 } });
+  await removeSandboxes(state.sandboxRoot);
+
+  // Two agents: the review resumes the session the proposal started, and is told its total so far.
+  befores.length = 0;
+  total = 0;
+  const two = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, maxRounds: 0, judge: null }),
+    agentFactory: factory({ a: (phase, req) => agentScript(phase, req), b: (phase, req) => agentScript(phase, req) }),
+  }).run();
+  assert.equal(two.status, 'done');
+  const a = two.steps!.filter((s) => s.agent === 'a');
+  assert.deepEqual(a.map((s) => [s.job, s.resumed]), [['propose', false], ['review', true]]);
+  assert.ok(befores.filter((b) => b.startsWith('review')).every((b) => b !== 'review -'), `each review gets its session's total: ${befores.join(', ')}`);
+  await removeSandboxes(two.sandboxRoot);
+});
+
 const TIERED = { strong: { model: 'big', effort: 'high' }, balanced: { model: 'mid' }, cheap: { model: 'small', effort: 'low' } };
 const autoBase = {
   ...base,
@@ -908,6 +967,121 @@ test('the judge decides whether a common solution is written, and may write it i
   await removeSandboxes(own.sandboxRoot);
 });
 
+test('the judge is not asked to plan when every review chose the same base and named ideas to add; it is asked otherwise', async () => {
+  const run = async (best: string, prompt = 'Fix the calculator.') => {
+    const asked: Phase[] = [];
+    const state = await new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt, config: resolveConfig({ ...base, lead: 'auto' }),
+      agentFactory: factory({
+        a: (phase, req) => {
+          if (phase === 'propose') fix(req.cwd, 'add', 'sub');
+          if (phase === 'merge') fix(req.cwd, 'mul');
+          return ok(phase === 'propose' || phase === 'merge' ? 'report a' : json({ best, adopt: ['the mul fix from b'], approve: true }));
+        },
+        b: (phase, req) => {
+          if (phase === 'propose') fix(req.cwd, 'mul');
+          if (phase === 'merge') fix(req.cwd, 'add', 'sub');
+          return ok(phase === 'propose' || phase === 'merge' ? 'report b' : json({ best, adopt: [], approve: true }));
+        },
+        judge: (phase) => {
+          asked.push(phase);
+          return ok(json(phase === 'plan' ? { merge: true, lead: 'b', why: 'the judge chose' } : { winner: 'merged-r1', reasons: 'passes everything' }));
+        },
+      }),
+    }).run();
+    assert.equal(state.status, 'done', state.error);
+    await removeSandboxes(state.sandboxRoot);
+    return { state, asked };
+  };
+
+  const agreed = await run('a');
+  assert.ok(!agreed.asked.includes('plan'), 'the judge is not asked what the reviews already settled');
+  assert.deepEqual([agreed.state.plan?.merge, agreed.state.plan?.lead], [true, 'a']);
+  const plan = agreed.state.phases.find((p) => p.name === 'plan');
+  assert.equal(plan?.status, 'skipped');
+  assert.match(plan?.note ?? '', /every review chose a/);
+  assert.equal(agreed.state.candidates.find((c) => c.id === 'merged-r1')?.author, 'a');
+
+  // Both chose b, which passes fewer tests than a: that is for the judge to weigh.
+  const fewer = await run('b');
+  assert.ok(fewer.asked.includes('plan'));
+  assert.equal(fewer.state.plan?.lead, 'b');
+});
+
+test('with grace, a slow agent is stopped once another result passes every test and the time given is up; the run goes on without it', async () => {
+  const floor = Arena.graceFloorMs;
+  Arena.graceFloorMs = 300;
+  try {
+    let stopped = false;
+    const asked: string[] = [];
+    const started = Date.now();
+    const state = await new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, grace: 1 }),
+      agentFactory: factory({
+        a: (phase, req) => {
+          asked.push(`a ${phase}`);
+          if (phase === 'propose') fix(req.cwd, 'add', 'sub', 'mul');
+          return ok('report a');
+        },
+        b: (phase, req) => {
+          asked.push(`b ${phase}`);
+          // Still at work long after a is done: it ends only when it is stopped.
+          return new Promise<TurnResult>((resolve) => {
+            const t = setTimeout(() => resolve(ok('report b, much later')), 30_000);
+            req.signal.addEventListener('abort', () => {
+              clearTimeout(t);
+              stopped = true;
+              resolve({ ok: false, text: '', error: 'stopped' });
+            }, { once: true });
+          });
+        },
+        judge: () => ok(json({ winner: 'a', reasons: 'the only result' })),
+      }),
+    }).run();
+    assert.equal(state.status, 'done', state.error);
+    assert.ok(stopped, 'b was stopped');
+    assert.ok(Date.now() - started < 10_000, 'nobody waited for b to finish');
+    const b = state.candidates.find((c) => c.id === 'b')!;
+    assert.equal(b.status, 'failed');
+    assert.match(b.error ?? '', /^stopped: another result passed every test/);
+    assert.notEqual(state.agents.find((x) => x.id === 'b')?.status, 'failed', 'b is not shown as broken: it was not waited for');
+    assert.deepEqual(asked, ['a propose', 'b propose'], 'b reviews nothing and nobody reviews it');
+    assert.equal(state.verdict?.winner, 'a');
+    assert.equal(state.candidates.find((c) => c.id === 'a')?.test?.passed, 3);
+    assert.match(state.phases.find((p) => p.name === 'propose')?.note ?? '', /not waited for: b/);
+    assert.match(state.phases.find((p) => p.name === 'test')?.note ?? '', /a tested while the others were still working/);
+    await removeSandboxes(state.sandboxRoot);
+
+    // Without grace, or when the first result does not pass everything, every agent is waited for.
+    for (const config of [resolveConfig(base), resolveConfig({ ...base, grace: 1 })]) {
+      const full = config.grace === 0;
+      const late = await new Arena({
+        workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config,
+        agentFactory: factory({
+          a: (phase, req) => {
+            if (phase === 'propose') fix(req.cwd, ...(full ? ['add', 'sub', 'mul'] as const : ['add'] as const));
+            return ok(phase === 'propose' ? 'report a' : json({ best: 'b', approve: true }));
+          },
+          b: async (phase, req) => {
+            if (phase === 'propose') {
+              await new Promise((r) => setTimeout(r, 900));
+              fix(req.cwd, 'add', 'sub', 'mul');
+            }
+            return ok(phase === 'propose' ? 'report b' : json({ best: 'b', approve: true }));
+          },
+          judge: () => ok(json({ winner: 'b', reasons: 'b is complete' })),
+        }),
+      }).run();
+      assert.equal(late.status, 'done', late.error);
+      assert.equal(late.candidates.find((c) => c.id === 'b')?.status, 'ready', `b is waited for (grace ${config.grace})`);
+      assert.equal(late.verdict?.winner, 'b');
+      await removeSandboxes(late.sandboxRoot);
+    }
+  } finally {
+    Arena.graceFloorMs = floor;
+  }
+});
+
 test('auto needs a model for each strength, and the step table is checked', () => {
   const claude = resolveConfig({ agents: [{ id: 'c', type: 'claude', model: 'auto' }] }).agents[0];
   assert.deepEqual([claude.tiers?.strong?.model, claude.tiers?.balanced?.model, claude.tiers?.cheap?.model], ['fable', 'sonnet', 'haiku']);
@@ -958,9 +1132,11 @@ test('a step\'s model and effort reach the command line of each tool', async () 
   assert.match(await run({ ...claude, model: 'opus', effort: 'max' }, 'sonnet'), /--model sonnet(?! --effort)/, 'a step\'s model does not inherit the seat\'s effort');
 
   // One agent per seat: the tools that start helpers are denied unless the seat may use them.
-  assert.match(await run(claude), /--disallowedTools Edit,Write,NotebookEdit,Agent,Task,Workflow( |$)/);
-  assert.match(await run({ ...claude, subagents: true }), /--disallowedTools Edit,Write,NotebookEdit( |$)/);
-  assert.match(await run({ ...claude, access: 'restricted' }), /--allowedTools \S+ --disallowedTools Edit,Write,NotebookEdit,Agent,Task,Workflow( |$)/);
+  // A read-only turn keeps the session's tools (taking some away would throw away its prompt cache).
+  assert.match(await run(claude), /--disallowedTools Agent,Task,Workflow( |$)/);
+  assert.doesNotMatch(await run({ ...claude, subagents: true }), /--disallowedTools/);
+  // Restricted access only allows the reading tools, which keeps the tool list and the cache as they are.
+  assert.match(await run({ ...claude, access: 'restricted' }), /--allowedTools Bash,Read,Glob,Grep,WebFetch,WebSearch --disallowedTools Agent,Task,Workflow( |$)/);
 
   const codex: AgentConfig = { id: 'x', type: 'codex', command: echo('codex'), model: 'auto' };
   assert.match(await run(codex), /-c features\.multi_agent=false/);

@@ -15,7 +15,7 @@
   let wrapAsked = '';
   let transcripts = {};
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
-  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, grace: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
   /** A task sent to the extension and not yet started there: its text stays in the box until it is. */
   let sending = null;
@@ -285,6 +285,7 @@
     const subagents = draft.subagents === null || draft.subagents === undefined ? cfg.subagents === true : draft.subagents;
     const watch = draft.agents.length < 2 ? 'off' : draft.watch || cfg.watch || 'off';
     const everySec = cfg.watchEverySec || 180;
+    const grace = draft.grace === null || draft.grace === undefined ? Number(cfg.grace) || 0 : Number(draft.grace);
     const every = everySec < 90 ? `${everySec} seconds` : `${Math.round(everySec / 60)} minutes`;
     const anyAuto = draft.agents.concat(draft.judge ? [draft.judge] : []).some((e) => e.model === 'auto');
     // In the panel the judge decides unless you say otherwise here; a config file that names one agent is offered too.
@@ -296,7 +297,7 @@
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
-      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, grace, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
       // The box keeps the task until the run has started: a refusal or a host that does not answer loses nothing.
       sending = { at: Date.now() };
       render();
@@ -397,6 +398,16 @@
             draft.agents.length < 2 ? 'Needs at least two agents.'
               : watch === 'peers' ? `Every ${every} one agent is shown what another is thinking and doing, and tells it only when it is going off course. That agent answers and goes on. Each look is one more short turn.`
                 : 'Nobody sees another agent\'s work before every result is finished.'),
+          mode === 'solve' ? field('Wait for a slow agent?',
+            el('select', { 'aria-label': 'Wait for a slow agent', disabled: draft.agents.length < 2, onchange: (e) => { draft.grace = Number(e.target.value); persist(); render(); } },
+              el('option', { value: '0', text: 'Yes, always', selected: grace === 0 }),
+              el('option', { value: '1', text: 'Up to as long again as the first passing result took', selected: grace === 1 }),
+              el('option', { value: '0.5', text: 'Up to half as long again', selected: grace === 0.5 }),
+              ![0, 1, 0.5].includes(grace) ? el('option', { value: String(grace), text: `Up to ${grace} times as long again (from the config)`, selected: true }) : null),
+            draft.agents.length < 2 ? 'Needs at least two agents.'
+              : !test.trim() ? 'Needs a test command: without one, no result is known to pass, so every agent is waited for.'
+                : grace === 0 ? 'Every agent finishes its own result before the reviews start.'
+                  : 'Once one result passes every test, the others get that much more time (at least a minute). Whoever has not finished by then is stopped, and the run goes on without its result: faster, with fewer results to compare.') : null,
           mode === 'solve' ? field('When a result is picked',
             el('select', { 'aria-label': 'When a result is picked', onchange: (e) => { draft.apply = e.target.value; persist(); render(); } },
               el('option', { value: 'approve', text: 'Approve: ask me before it goes into my project', selected: apply === 'approve' }),

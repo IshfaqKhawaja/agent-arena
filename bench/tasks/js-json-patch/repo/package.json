@@ -1,0 +1,1 @@
+{ "name": "doc-store", "version": "0.6.0", "type": "commonjs", "main": "src/index.js", "scripts": { "test": "node --test 'test/**/*.test.js'" } }

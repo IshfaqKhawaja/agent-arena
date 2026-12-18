@@ -33,6 +33,9 @@ Options for run:
                         shown what another is thinking and doing, and tells it when it is going
                         off course (needs two agents; "watch": "peers" in the config)
   --watch-every <sec>   with --watch: seconds between two rounds of looks (default: 180)
+  --grace <n>           once one result passes every test, the others get n times as long as it
+                        took (at least a minute); whoever is still on its first result is then
+                        stopped and the run goes on without it (default 0: wait for everyone)
   --subagents           let an agent start subagents of its own (off by default: each helper runs
                         on the seat's model, and several at once use up a plan's limit fast)
   --talk                the agents discuss the prompt among themselves and the judge sums it up;
@@ -53,7 +56,7 @@ Options for run:
 function parse(argv: string[]): { cmd: string; rest: string[]; flags: Map<string, string | true> } {
   const flags = new Map<string, string | true>();
   const rest: string[] = [];
-  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach', 'watch-every']);
+  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach', 'watch-every', 'grace']);
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -172,6 +175,11 @@ async function main(): Promise<number> {
     const sec = Number(flags.get('watch-every'));
     if (!(sec > 0)) throw new Error('--watch-every takes a number of seconds above 0');
     config.watchEverySec = sec;
+  }
+  if (flags.has('grace')) {
+    const g = Number(flags.get('grace'));
+    if (!(g >= 0) || g > 100) throw new Error('--grace takes a number from 0 to 100');
+    config.grace = g;
   }
   if (flags.has('no-judge')) config.judge = null;
   if (flags.has('no-writeup')) config.writeup = false;

@@ -1,0 +1,15 @@
+{
+  "title": "Free meeting slots from busy calendars",
+  "language": "python",
+  "category": "feature",
+  "difficulty": "easy",
+  "prompt": "Implement free_slots in scheduler/slots.py (it currently raises NotImplementedError). It finds the times when everyone is free.\n\nfree_slots(busy, day_start, day_end, min_minutes=0)\n- busy: a list of calendars, one per person; each calendar is a list of (start, end) pairs. Times are minutes from midnight (ints).\n- Returns the free intervals inside [day_start, day_end) when nobody is busy, as a list of (start, end) tuples sorted by start.\n\nRules:\n1. Intervals are half-open: (60, 90) is busy from 60 up to but not including 90, so a meeting may start at 90.\n2. Busy intervals that overlap or touch, from the same person or different people, count as one busy block.\n3. Busy time outside the day is ignored; an interval that crosses day_start or day_end is cut at the edge.\n4. An interval with start == end is empty and ignored.\n5. An interval with start > end, or a day with day_start > day_end, raises ValueError.\n6. A free interval shorter than min_minutes is left out. A free interval of length exactly min_minutes is kept. With min_minutes=0, zero-length gaps are never returned.\n7. The input lists must not be changed.\n\nUse the helpers in scheduler/timeutil.py where they fit. Standard library only.",
+  "test": {
+    "command": "python3 -m unittest discover -s tests -t . -v",
+    "format": "unittest"
+  },
+  "grade": {
+    "command": "python3 -m unittest discover -s bench_hidden -t . -v",
+    "format": "unittest"
+  }
+}

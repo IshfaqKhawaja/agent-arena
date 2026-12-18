@@ -1,0 +1,1 @@
+{ "name": "term-text", "version": "0.2.3", "type": "commonjs", "main": "src/index.js", "scripts": { "test": "node --test 'test/**/*.test.js'" } }

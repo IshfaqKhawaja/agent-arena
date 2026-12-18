@@ -104,9 +104,10 @@ export class CodexAgent implements Agent {
           }
           break;
         case 'turn.completed': {
+          // Totals for the whole thread so far, earlier turns of a resumed one included.
           const u = (ev.usage ?? {}) as Record<string, number>;
-          input += u.input_tokens ?? 0;
-          output += u.output_tokens ?? 0;
+          input = Math.max(input, u.input_tokens ?? 0);
+          output = Math.max(output, u.output_tokens ?? 0);
           break;
         }
         case 'turn.failed':
@@ -135,13 +136,16 @@ export class CodexAgent implements Agent {
     } catch {
       /* no last-message file: the stream's last message stands */
     }
-    const usage = { inputTokens: input, outputTokens: output, costUsd: 0, turns: 1 };
+    // This turn's own use is what the thread's totals grew by.
+    const less = (now: number, was: number | undefined): number => (req.resume && was !== undefined && now >= was ? now - was : now);
+    const usage = { inputTokens: less(input, req.before?.inputTokens), outputTokens: less(output, req.before?.outputTokens), costUsd: 0, turns: 1 };
+    const totals = input || output ? { inputTokens: input, outputTokens: output } : undefined;
     if (r.error) return { ok: false, text: '', error: `Could not start "${this.config.command ?? 'codex'}": ${r.error}`, usage };
-    if (r.aborted) return { ok: false, text, sessionId, error: 'stopped', usage };
-    if (r.timedOut) return { ok: false, text, sessionId, error: `timed out after ${Math.round(req.timeoutMs / 1000)} s`, usage };
-    if (failure) return { ok: false, text, sessionId, error: failure, usage };
-    if (r.code !== 0) return { ok: false, text, sessionId, error: `exit ${r.code}: ${tail(r.stderr, 600).trim()}`, usage };
-    if (!text) return { ok: false, text, sessionId, error: 'ended without a message', usage };
-    return { ok: true, text, sessionId, usage };
+    if (r.aborted) return { ok: false, text, sessionId, error: 'stopped', usage, totals };
+    if (r.timedOut) return { ok: false, text, sessionId, error: `timed out after ${Math.round(req.timeoutMs / 1000)} s`, usage, totals };
+    if (failure) return { ok: false, text, sessionId, error: failure, usage, totals };
+    if (r.code !== 0) return { ok: false, text, sessionId, error: `exit ${r.code}: ${tail(r.stderr, 600).trim()}`, usage, totals };
+    if (!text) return { ok: false, text, sessionId, error: 'ended without a message', usage, totals };
+    return { ok: true, text, sessionId, usage, totals };
   }
 }

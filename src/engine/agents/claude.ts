@@ -84,7 +84,12 @@ export class ClaudeAgent implements Agent {
     if (req.resume) args.push('--resume', req.resume);
     // One agent per seat unless the run allows more: a helper runs on the seat's model beside it,
     // and a few of them at once can use up a plan's limit before the seat has written its reply.
-    const deny = [...(req.readOnly ? ['Edit', 'Write', 'NotebookEdit'] : []), ...(this.config.subagents === true ? [] : SUBAGENT_TOOLS)];
+    // A read-only turn keeps the tools the session has. Taking tools away changes the start of what the
+    // model is sent, which throws away the session's prompt cache: the turn after it pays again for the
+    // whole conversation, at the price of writing it, and so does the next turn that gives them back.
+    // Read-only is said in the prompt and the engine restores the copy after the turn (Bash could
+    // always write); with restricted access the tools are only not allowed, which keeps the cache.
+    const deny = this.config.subagents === true ? [] : SUBAGENT_TOOLS;
     if (this.full && !autoRefused) args.push('--permission-mode', 'auto');
     else if (req.readOnly) args.push('--allowedTools', READ_TOOLS);
     else args.push('--permission-mode', 'acceptEdits', '--allowedTools', WRITE_TOOLS);
@@ -175,19 +180,24 @@ export class ClaudeAgent implements Agent {
 
     // On the login the figure is an estimate at API prices, not a charge. Said only when Claude itself says "no key".
     const onPlan = keySource === 'none' && !PAID_ELSEWHERE.some((k) => env[k]);
+    // Claude Code gives the cost of the whole session, earlier turns of a resumed one included (its
+    // token counts are the turn's own). This turn's cost is what the session cost grew by.
+    const before = req.resume ? req.before?.costUsd : undefined;
+    const cost = final ? (before !== undefined && final.cost >= before ? final.cost - before : final.cost) : 0;
     const usage = final
-      ? { inputTokens: final.input, outputTokens: final.output, costUsd: final.cost, planUsd: onPlan ? final.cost : 0, turns: 1 }
+      ? { inputTokens: final.input, outputTokens: final.output, costUsd: cost, planUsd: onPlan ? cost : 0, turns: 1 }
       : { turns: 1 };
+    const totals = final ? { costUsd: final.cost } : undefined;
     if (r.error) return { ok: false, text: '', error: `Could not start "${this.config.command ?? 'claude'}": ${r.error}`, usage };
-    if (r.aborted) return { ok: false, text: lastText, sessionId, error: 'stopped', usage };
-    if (r.timedOut) return { ok: false, text: lastText, sessionId, error: `timed out after ${Math.round(req.timeoutMs / 1000)} s`, usage };
+    if (r.aborted) return { ok: false, text: lastText, sessionId, error: 'stopped', usage, totals };
+    if (r.timedOut) return { ok: false, text: lastText, sessionId, error: `timed out after ${Math.round(req.timeoutMs / 1000)} s`, usage, totals };
     if (!final) {
       return { ok: false, text: lastText, sessionId, error: `ended without a result (exit ${r.code}): ${tail(r.stderr, 600).trim()}`, usage };
     }
-    if (final.isError) return { ok: false, text: final.text || lastText, sessionId, error: final.text || `error (exit ${r.code})`, usage };
+    if (final.isError) return { ok: false, text: final.text || lastText, sessionId, error: final.text || `error (exit ${r.code})`, usage, totals };
     // A turn cut off by the plan's limit ends "successfully", with the limit notice in place of a reply.
     const reply = (final.text || lastText).trim();
-    if (reply.length < 300 && limitReached(reply)) return { ok: false, text: '', sessionId, error: reply, usage };
-    return { ok: true, text: final.text || lastText, sessionId, usage };
+    if (reply.length < 300 && limitReached(reply)) return { ok: false, text: '', sessionId, error: reply, usage, totals };
+    return { ok: true, text: final.text || lastText, sessionId, usage, totals };
   }
 }

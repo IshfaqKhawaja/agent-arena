@@ -15,6 +15,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   talkLimit: 0,
   watch: 'off',
   watchEverySec: 180,
+  grace: 0,
   subagents: false,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
@@ -39,6 +40,8 @@ export const SAMPLE_CONFIG = {
   '// watch': 'While the agents work, each on its own: "peers" has them look at each other every watchEverySec seconds and say so when one is going off course. "off": nobody sees another\'s work before the reviews.',
   watch: 'off',
   watchEverySec: 180,
+  '// grace': 'Once one result passes every test, how long the others still get, as a multiple of the time that result took (at least a minute). Whoever has not finished by then is stopped and the run goes on without it. 0: wait for every agent.',
+  grace: 0,
   '// subagents': 'false: each seat is one agent. true: an agent may start subagents of its own, each on the seat\'s model; several at once can use up a plan\'s limit in minutes.',
   subagents: false,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
@@ -180,9 +183,11 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   if (watch !== 'off' && watch !== 'peers') throw new Error('"watch" must be "off" or "peers"');
   const watchEverySec = r.watchEverySec ?? d.watchEverySec;
   if (typeof watchEverySec !== 'number' || !(watchEverySec > 0) || watchEverySec > 86400) throw new Error('"watchEverySec" must be a number of seconds above 0');
+  const grace = r.grace ?? d.grace;
+  if (typeof grace !== 'number' || !(grace >= 0) || grace > 100) throw new Error('"grace" must be 0 (wait for every agent) or a number up to 100: how many times as long as the first passing result took');
   const subagents = r.subagents ?? d.subagents;
   if (typeof subagents !== 'boolean') throw new Error('"subagents" must be true or false');
-  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, watch, watchEverySec, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
+  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, watch, watchEverySec, grace, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }
 
 /** Read `<workspace>/.arena.json`; a missing file means defaults. */
