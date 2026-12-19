@@ -678,8 +678,10 @@ project: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt an
   the task, deciding, judging) the answer comes when that step ends.
 - **An agent in the middle of a step answers when the step ends,** not before. Ask the judge when
   you want to know now what an agent is doing: it can see the agent's activity and files.
-- **A run does not survive a window reload.** It is marked interrupted; its finished candidates and
-  transcripts stay readable.
+- **A run does not survive a window reload.** It is marked stopped; its finished candidates and
+  transcripts stay readable. Send a follow-up in its conversation to carry on: after a run that was
+  stopped (or failed) before its result, every agent picks up where it was, in the same folder and
+  the same session, and is shown what the agents said to each other in it.
 
 ## Not built yet
 

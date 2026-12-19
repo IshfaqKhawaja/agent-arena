@@ -3378,3 +3378,50 @@ test('talk while working: an agent that finished hears what is said to it, answe
     Arena.hearAfterMs = 8000;
   }
 });
+
+test('a follow-up after a stopped run carries on in the same folders and sessions', async () => {
+  const ws = makeRepo();
+  let arena: Arena;
+  const first = await (arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, judge: null }),
+    agentFactory: (config: AgentConfig): Agent => ({
+      config,
+      async run(req: TurnRequest): Promise<TurnResult> {
+        // Half done when the run is stopped (a reload, Stop).
+        fix(req.cwd, config.id === 'a' ? 'add' : 'mul');
+        if (config.id === 'a') {
+          setTimeout(() => arena.stop(), 20);
+          await new Promise((r) => setTimeout(r, 200));
+          return { ok: false, text: '', error: 'stopped', sessionId: 'a-stopped-session' };
+        }
+        return { ok: true, text: '## Approach\nmul', sessionId: 'b-session' };
+      },
+    }),
+  })).run();
+  assert.equal(first.status, 'stopped');
+  assert.ok(Object.values(first.sessions ?? {}).includes('a-stopped-session'), 'a stopped turn keeps its session');
+
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const state = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Carry on.', parent: first.id, context: 'Earlier.', interactive: true, carryOn: true,
+    carry: { copies: first.copies, sessions: first.sessions }, config: resolveConfig({ ...base, judge: null }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        if (phase === 'propose') {
+          assert.equal(req.cwd, first.copies!.a, 'a works in its folder from the stopped run');
+          assert.match(fs.readFileSync(path.join(req.cwd, 'calc.js'), 'utf8'), /exports\.add = \(a, b\) => a \+ b;/, 'what it had done is there');
+          fix(req.cwd, 'sub', 'mul');
+          return ok('## Approach\nfinished');
+        }
+        return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+      },
+      b: (phase, req) => {
+        if (phase === 'propose') assert.equal(req.cwd, first.copies!.b);
+        return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+      },
+    }, seen),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(seen.find((s) => s.id === 'a' && s.phase === 'propose')?.resume, 'a-stopped-session', 'and in its session');
+  assert.equal(state.candidates.find((c) => c.id === 'a')?.test?.passed, 3, 'its result holds the earlier work and the new');
+});

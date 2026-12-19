@@ -57,6 +57,11 @@ export interface ArenaOptions {
    */
   talk?: boolean;
   /**
+   * The run before this one was stopped (or failed) before it had a result: each agent carries on in
+   * the folder it worked in then, and in its session, instead of starting again from the project.
+   */
+  carryOn?: boolean;
+  /**
    * Who a follow-up is for, when the user named someone: an agent's id (it alone works on it), the
    * judge's id (the judge answers it itself unless files must change), or `all` (every agent works
    * on it). Unset, or an id not in the run: the judge decides, as it always has.
@@ -216,6 +221,9 @@ export class Arena extends EventEmitter {
   private readonly raised: { agentId: string; question: string }[] = [];
   /** This run is a discussion the user asked for (from the start, or because the judge read the follow-up that way). */
   private talking: boolean;
+  private readonly carryOn: boolean;
+  /** Turns whose agent is running now. A stopped run waits a little for them, to keep their sessions. */
+  private readonly inflight = new Set<Promise<TurnResult>>();
   private readonly carry: { copies: Record<string, string>; sessions: Record<string, string> };
   /** Agents working in a copy an earlier run left: it is restored only if it was clean before the turn. */
   private readonly borrowed = new Set<string>();
@@ -261,6 +269,7 @@ export class Arena extends EventEmitter {
     this.interactive = opts.interactive === true;
     this.attachments = opts.attachments ?? [];
     this.talking = opts.talk === true;
+    this.carryOn = opts.carryOn === true && !this.talking;
     this.to = opts.to;
     this.limitsFile = opts.limitsFile;
     this.carry = { copies: opts.carry?.copies ?? {}, sessions: opts.carry?.sessions ?? {} };
@@ -1062,7 +1071,17 @@ export class Arena extends EventEmitter {
       }
       const sent = withNotes();
       if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
-      result = await once(sent);
+      const going = once(sent).then((r) => {
+        // Stopped in the middle: the session holds what it did so far, and a follow-up carries on in it.
+        if (this.aborter.signal.aborted && r.sessionId && !look) this.sessions.set(key, r.sessionId);
+        return r;
+      });
+      this.inflight.add(going);
+      try {
+        result = await going;
+      } finally {
+        this.inflight.delete(going);
+      }
       if (this.aborter.signal.aborted || look?.signal.aborted || this.wasCut(agentId, job, beside)) break;
       if (result.ok) {
         if (result.sessionId && !look) this.sessions.set(key, result.sessionId);
@@ -1489,6 +1508,8 @@ export class Arena extends EventEmitter {
     if (this.chatTimer) clearInterval(this.chatTimer);
     this.readChat();
     while (this.answering.size) await Promise.allSettled([...this.answering]);
+    // Stopped: the agents still running were told to stop; their sessions come back as they end.
+    if (status === 'stopped' && this.inflight.size) await Promise.race([Promise.allSettled([...this.inflight]), new Promise((r) => setTimeout(r, 10_000).unref())]);
     this.state.status = status;
     this.state.endedAt = Date.now();
     for (const a of this.state.agents) {
@@ -1507,7 +1528,8 @@ export class Arena extends EventEmitter {
       await Promise.all(
         ids.map(async (id) => {
           // A discussion carries on where the agent was: in the copy an earlier run of this conversation left.
-          const had = this.talking ? this.carry.copies[id] : undefined;
+          // So does every agent after a run that was stopped before its result: its work is in that copy.
+          const had = this.talking || this.carryOn ? this.carry.copies[id] : undefined;
           if (had && sandboxExists(had)) {
             this.sandboxes.set(id, had);
             this.borrowed.add(id);

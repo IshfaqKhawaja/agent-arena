@@ -72,6 +72,11 @@ function carried(run: RunState): Attachment[] {
  * What came before in the conversation, for the agents of a follow-up run: every earlier message
  * of the user and what became of it, oldest first. `chain` ends with the run being followed up.
  */
+/** A run that ended before it had a result, whatever the reason: a follow-up carries on from where it was. */
+function unfinished(run: RunState): boolean {
+  return (run.status === 'stopped' || run.status === 'failed') && !run.verdict && !run.reply && run.kind !== 'talk';
+}
+
 function earlier(chain: RunState[]): string {
   const lines = ['# Earlier in this conversation', ''];
   chain.forEach((run, i) => {
@@ -102,6 +107,16 @@ function earlier(chain: RunState[]): string {
     }
     if (!v || !winner) {
       lines.push(`That ended as "${run.status}" without a result.`, '');
+      if (last && unfinished(run)) {
+        const name = (id: string): string => (id === 'user' ? 'The user' : run.agents.find((a) => a.id === id)?.label ?? id);
+        lines.push('It was stopped before the agents finished. Each of you carries on in the same folder and session: what you had done is still there. Do not start over; pick up where you were.', '');
+        const said = run.chat ?? [];
+        if (said.length) {
+          lines.push('What the agents said to each other while they worked (some of it may never have reached the one it was for):', '');
+          for (const t of said) lines.push(`- ${name(t.from)} to ${t.to === 'all' ? 'everyone' : name(t.to)}: ${clip(t.text.replace(/\s+/g, ' ').trim(), 1500)}`);
+          lines.push('');
+        }
+      }
       return;
     }
     lines.push(`Outcome: candidate "${winner.id}" was chosen (${v.decidedBy}). ${clip(v.reasons, last ? 1500 : 500)}`, '');
@@ -962,9 +977,12 @@ class Controller {
         Object.assign(carry.sessions, run.sessions ?? {});
         Object.assign(carry.sessionTotals, run.sessionTotals ?? {});
       }
+      // Stopped before its result (Stop, a reload, a crash): the agents carry on with what they had done.
+      const carryOn = !!parent && unfinished(parent) && m.talk !== true;
+      if (carryOn) carry.copies = { ...(parent.copies ?? {}) };
       arena = new Arena({
         workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true, limitsFile: defaultLimitsFile(),
-        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry,
+        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry, carryOn,
         // A follow-up keeps what the run before it was given, so "the image" still means something.
         attachments: [...(parent ? carried(parent) : []), ...attachmentsOf(m.attachments)]
           .filter((a, i, all) => all.findIndex((x) => x.path === a.path && x.text === a.text && x.from === a.from) === i),
