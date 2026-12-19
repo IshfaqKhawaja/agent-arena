@@ -5,10 +5,10 @@ import { createAgent } from './agents';
 import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { knownLimits, rememberLimit, type KnownLimit } from './limits';
-import { markSeen, readChat, type Mate } from './talkserver';
+import { markSeen, readChat, unheard, type ChatMessage, type Mate } from './talkserver';
 import { tail } from './proc';
 import {
-  answerPrompt, handPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
+  answerPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
@@ -178,6 +178,8 @@ export class Arena extends EventEmitter {
   private readonly totals = new Map<string, SessionTotals>();
   /** The least time a slow agent is still given once another's result passes every test (see `grace`). */
   static graceFloorMs = 60_000;
+  /** Messages often come several in a row: a finished agent hears them together, once the newest is this old. */
+  static hearAfterMs = 8_000;
   private readonly aborter = new AbortController();
   /** Agents still on their first result, each with what stops it when the others are done waiting for it (see `grace`). */
   private readonly cuts = new Map<string, AbortController>();
@@ -1966,6 +1968,15 @@ export class Arena extends EventEmitter {
                 busy.delete(a.id);
                 continue;
               }
+              // What the others said to it after its step ended (or while it worked, and it never listened):
+              // nothing of its own is running to hear it, so it gets a short turn of its own session for it.
+              const heard = this.unheardBy(a.id);
+              if (heard.length) {
+                busy.add(a.id);
+                await this.hear(c, prompt, heard);
+                busy.delete(a.id);
+                continue;
+              }
               // An answer still being written may end in "my result has to change", and the judge's may bring an instruction.
               const open = this.state.notes.some((n) => !n.inTalk && n.waiting?.some((id) => id === judge || (!n.ask && this.standby.has(id))));
               if (!busy.size && !open) break;
@@ -1991,8 +2002,36 @@ export class Arena extends EventEmitter {
     });
   }
 
+  /** Messages on the agents' line that `id` has not heard, once the newest is a few seconds old; they count as heard from here. */
+  private unheardBy(id: string): ChatMessage[] {
+    if (!this.ctx.liveTalk) return [];
+    const list = unheard(this.chatDir, id);
+    if (!list.length || Date.now() - list[list.length - 1].t < Arena.hearAfterMs) return [];
+    markSeen(this.chatDir, id, list.map((m) => m.id));
+    return list;
+  }
+
+  /**
+   * A finished agent hears what the others said to it: it answers them with `say`, and says whether its
+   * result has to change. If it does, it reworks it, as for a message from the user.
+   */
+  private async hear(c: Candidate, prompt: string, heard: ChatMessage[]): Promise<void> {
+    const id = c.author;
+    const name = (m: string): string => (m === 'user' ? 'The user' : (this.ctx.labels[m] ?? m));
+    const text = heard.map((m) => `${name(m.from)}${m.to === 'all' ? ' (to everyone)' : ''}: ${m.text}`).join('\n\n');
+    this.stream(id, 'info', `Its step is over, so it hears in a short turn what was said to it (${heard.length} message${heard.length === 1 ? '' : 's'}).`);
+    const r = await this.turn(id, 'propose', 'hearing what the others said', hearPrompt(this.ctx, id, text, c.summary, this.solving), c.sandbox, true);
+    if (!r.ok) {
+      // Its result stands; not hearing is not a failure of the agent.
+      this.setAgent(id, 'idle', '');
+      this.stream(id, 'error', `Could not hear what was said to it (${r.error ?? 'no reply'}); its result stands.`);
+      return;
+    }
+    if (asBool(extractJson(r.text)?.rework) === true) await this.rework(c, prompt, [], `What the others said to you after you finished:\n\n${text}`);
+  }
+
   /** A finished result is taken up again for what reached its author afterwards. If that fails, the result stands as it was. */
-  private async rework(c: Candidate, prompt: string, notes: UserNote[]): Promise<void> {
+  private async rework(c: Candidate, prompt: string, notes: UserNote[], heard?: string): Promise<void> {
     const id = c.author;
     for (const n of notes) if (!n.seenBy.includes(id)) n.seenBy.push(id);
     const line = (text: string, failed = false): void => {
@@ -2007,7 +2046,7 @@ export class Arena extends EventEmitter {
       this.stream(id, 'error', `Could not rework the result (${why}); the earlier one stands.`);
       line(`could not rework its result (${why}); its earlier result stands.`, true);
     };
-    const result = await this.turn(id, 'propose', 'reworking its result for your message', reworkPrompt(prompt, Arena.noteLines(notes), this.solving), c.sandbox, !this.solving);
+    const result = await this.turn(id, 'propose', 'reworking its result for your message', reworkPrompt(prompt, heard ?? Arena.noteLines(notes), this.solving), c.sandbox, !this.solving);
     if (!result.ok) {
       // What a failed turn left in the folder is not part of the result that stands.
       if (this.solving) await discardChanges(c.sandbox).catch(() => false);

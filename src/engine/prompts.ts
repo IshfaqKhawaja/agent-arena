@@ -725,6 +725,28 @@ ${shape}
 ${taskBlock(ctx)}${a.result ? `\n# Your result so far, in your own words\n\n${clip(a.result.trim(), 3000)}\n` : ''}`;
 }
 
+/** A finished agent hears what the others said to it while they still work, and answers them. */
+export function hearPrompt(ctx: PromptContext, self: string, heard: string, result: string, solving: boolean): string {
+  return `You are ${who(ctx, self)}. Your ${solving ? 'solution' : 'answer'} for the task below is finished, and the others are still working on theirs. Since you finished, they said this to you:
+
+# What they said
+
+${heard.trim()}
+
+# What to do
+
+- Read it as a colleague would. Where it needs an answer (a question, a claim you can confirm or correct, a plan that affects yours), answer them now with the arena \`say\` tool: short and concrete. Your reply in this turn is not shown to them; only \`say\` is. Nothing to answer: say nothing.
+- This turn is read-only: change no files. You may read and run read-only commands to check what they said.
+- Then decide whether your finished ${solving ? 'solution' : 'answer'} has to change because of it: something they found that it gets wrong, misses, or could do clearly better. If it does, you get a turn to rework it right after this one.
+- End with a JSON block: \`true\` if your result has to change, \`false\` if it stands.
+
+\`\`\`json
+{"rework": <true or false>}
+\`\`\`
+
+${taskBlock(ctx)}${result ? `\n# Your result, in your own words\n\n${clip(result.trim(), 3000)}\n` : ''}`;
+}
+
 /** An agent whose result was finished takes in what reached it afterwards: the task again, and what is new. */
 export function reworkPrompt(task: string, notes: string, solving: boolean): string {
   return `${task}

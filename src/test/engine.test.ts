@@ -42,9 +42,10 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'rank' | 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'hear' | 'rank' | 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
+  if (prompt.includes('Since you finished, they said this to you')) return 'hear';
   if (prompt.includes('is finished. Judge them: rank every candidate')) return 'rank';
   if (prompt.includes('It is your turn to look at')) return 'watch';
   if (prompt.includes('looked at what you were doing and said this to you')) return 'peers';
@@ -3325,4 +3326,55 @@ test('talk while working: the agents get the line, and a message reaches a worki
   });
   assert.equal((await off.run()).status, 'done');
   assert.deepEqual(quiet, [undefined, undefined]);
+});
+
+test('talk while working: an agent that finished hears what is said to it, answers, and reworks if it must', async () => {
+  const ws = makeRepo();
+  const order: string[] = [];
+  let chatDir = '';
+  const arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, judge: null, liveTalk: true }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        order.push(`a ${phase}`);
+        if (phase === 'propose') {
+          fix(req.cwd, 'add', 'sub');
+          return ok('## Approach\nadd and sub');
+        }
+        if (phase === 'hear') {
+          assert.match(req.prompt, /b: mul is broken too, you missed it\./);
+          assert.equal(req.readOnly, true);
+          post(req.talk!.args[1], { from: 'a', to: 'b', text: 'Right, fixing mul now.' });
+          return ok(json({ rework: true }));
+        }
+        if (phase === 'rework') {
+          assert.match(req.prompt, /What the others said to you after you finished:\n\nb: mul is broken too/);
+          fix(req.cwd, 'mul');
+          return ok('## Approach\nall three');
+        }
+        return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+      },
+      b: async (phase, req) => {
+        order.push(`b ${phase}`);
+        if (phase !== 'propose') return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+        chatDir = req.talk!.args[1];
+        // Speaks once a has finished, and waits for the answer.
+        while (!order.includes('a propose') || !arena.state.candidates.some((c) => c.id === 'a' && c.status === 'ready')) await new Promise((r) => setTimeout(r, 50));
+        post(chatDir, { from: 'b', to: 'a', text: 'mul is broken too, you missed it.' });
+        for (let i = 0; i < 200 && !unheard(chatDir, 'b').length; i++) await new Promise((r) => setTimeout(r, 50));
+        fix(req.cwd, 'mul');
+        return ok('## Approach\nmul');
+      },
+    }),
+  });
+  Arena.hearAfterMs = 100;
+  try {
+    const state = await arena.run();
+    assert.equal(state.status, 'done', state.error);
+    assert.deepEqual(order.filter((o) => o.startsWith('a ')).slice(0, 3), ['a propose', 'a hear', 'a rework']);
+    assert.deepEqual(readChat(chatDir).map((m) => `${m.from}>${m.to}: ${m.text}`), ['b>a: mul is broken too, you missed it.', 'a>b: Right, fixing mul now.'], 'a answered b');
+    assert.equal(state.candidates.find((c) => c.id === 'a')?.test?.passed, 3, 'the reworked result is the one that counts');
+  } finally {
+    Arena.hearAfterMs = 8000;
+  }
 });

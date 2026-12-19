@@ -72,6 +72,10 @@ misleading test, ask when it is stuck, disagree with a reason. Nobody waits for 
 - A message to a Claude agent reaches it inside its step at once, between two of its actions, and
   it answers with `say` and goes on. Codex hears it the next time it calls `listen`, or in the
   answer to its own next `say`.
+- An agent that has finished while another still works is not out of the conversation: what is
+  said to it then reaches it in a short turn of its own session, a few seconds after the last
+  message. It answers with `say`, and if what it heard means its result has to change, it reworks
+  it, as for a message from you.
 - Each still builds its own result in its own folder; talking is how the results get better, and
   the reviews and the vote at the end work as before.
 - A message costs a few lines of the agent's context, not a turn.
