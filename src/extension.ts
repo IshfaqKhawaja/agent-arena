@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
   Arena, CONFIG_FILE, DEFAULT_CONFIG, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, pruneCopies, sandboxExists,
-  branchSlug, defaultLimitsFile, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
+  branchSlug, carryOnCopies, unfinished, unfinishedTail, defaultLimitsFile, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
   type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
   JOBS, JOB_LABEL, TIERS, type Job, type Tier,
   type Attachment, type LiveOptions,
@@ -72,11 +72,6 @@ function carried(run: RunState): Attachment[] {
  * What came before in the conversation, for the agents of a follow-up run: every earlier message
  * of the user and what became of it, oldest first. `chain` ends with the run being followed up.
  */
-/** A run that ended before it had a result, whatever the reason: a follow-up carries on from where it was. */
-function unfinished(run: RunState): boolean {
-  return (run.status === 'stopped' || run.status === 'failed') && !run.verdict && !run.reply && run.kind !== 'talk';
-}
-
 function earlier(chain: RunState[]): string {
   const lines = ['# Earlier in this conversation', ''];
   chain.forEach((run, i) => {
@@ -107,9 +102,16 @@ function earlier(chain: RunState[]): string {
     }
     if (!v || !winner) {
       lines.push(`That ended as "${run.status}" without a result.`, '');
-      if (last && unfinished(run)) {
+      const tail = unfinishedTail(chain);
+      if (tail.includes(run)) {
         const name = (id: string): string => (id === 'user' ? 'The user' : run.agents.find((a) => a.id === id)?.label ?? id);
-        lines.push('It was stopped before the agents finished. Each of you carries on in the same folder and session: what you had done is still there. Do not start over; pick up where you were.', '');
+        if (last) {
+          // A folder can be gone (deleted by hand, or by an older version's cleanup): then that agent starts from the project.
+          const copies = carryOnCopies(chain);
+          const gone = run.agents.filter((a) => a.role === 'contestant' && copies[a.id] && !fs.existsSync(copies[a.id])).map((a) => a.label);
+          lines.push('It was stopped before the agents finished. Each of you carries on in the same session, and in the same folder: what you had done is still there. Do not start over; pick up where you were.', '');
+          if (gone.length) lines.push(`Except: the folder of ${gone.join(' and ')} from then is gone, so ${gone.length === 1 ? 'that agent starts' : 'they start'} from the project as it is, without the changes made then. Its session still remembers them: rebuild them, or take them from wherever they were saved.`, '');
+        }
         const said = run.chat ?? [];
         if (said.length) {
           lines.push('What the agents said to each other while they worked (some of it may never have reached the one it was for):', '');
@@ -979,7 +981,7 @@ class Controller {
       }
       // Stopped before its result (Stop, a reload, a crash): the agents carry on with what they had done.
       const carryOn = !!parent && unfinished(parent) && m.talk !== true;
-      if (carryOn) carry.copies = { ...(parent.copies ?? {}) };
+      if (carryOn) carry.copies = carryOnCopies(chain);
       arena = new Arena({
         workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true, limitsFile: defaultLimitsFile(),
         parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry, carryOn,

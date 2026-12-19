@@ -9,6 +9,8 @@
   let watchOpen = null;
   /** The card of what the agents said while working: null follows the run, true or false once you toggled it. */
   let liveChatOpen = null;
+  /** The run you pressed Stop on, until it has stopped. */
+  let stopping = null;
   /** The discussion card: null follows the run (open while it is going), true or false once you toggled it. */
   let talkOpen = null;
   /** Discuss under a finished run: null follows the run (on under a discussion), true or false once you pressed it. */
@@ -1376,7 +1378,7 @@
         el('span', { class: 'muted small', id: 'elapsed', text: duration(end - state.startedAt) }),
         newTabButton(),
         settingsButton('How this run was set up, and its details: scores, results, reviews, models, notes'),
-        live ? el('button', { class: 'danger', text: 'Stop', onclick: () => vscode.postMessage({ type: 'stop' }) }) : null),
+        live ? el('button', { class: 'danger', text: stopping === state.id ? 'Stopping…' : 'Stop', disabled: stopping === state.id, title: stopping === state.id ? 'The agents are being stopped; their work so far is kept' : 'Stop the run. A follow-up carries on from where it was.', onclick: () => { stopping = state.id; render(); vscode.postMessage({ type: 'stop' }); } }) : null),
       settingsOpen ? el('section', { class: 'card settings rundetails' }, settingsHead('Settings and details of this run'), setupOf(state), details) : null,
       (host.thread || []).map(exchangeView),
       el('div', { class: 'bubble you' }, el('span', { class: 'label', text: 'You' }), prose(state.prompt.trim()),

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { readState } from './arena';
 import { removeSandboxes } from './sandbox';
+import { unfinished } from './store';
 import type { RunState } from './types';
 
 /**
@@ -43,7 +44,12 @@ export async function pruneCopies(runsDir: string, keep = 3): Promise<string[]> 
     // A discussion carries on in the copies of an earlier run: those stay with it.
     for (const dir of Object.values(r.copies ?? {})) kept.add(path.resolve(path.dirname(dir)));
   };
-  [...latest.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, keep).forEach(keepRun);
+  for (const r of [...latest.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, keep)) {
+    keepRun(r);
+    // Stopped before its result: a follow-up carries on in the copies of the runs before it that were
+    // stopped too, each agent where it last worked. Those stay until a run of it finishes.
+    for (let at: RunState | undefined = r; at && unfinished(at); at = at.parent ? byId.get(at.parent) : undefined) keepRun(at);
+  }
   for (const r of runs) if (r.status === 'running') keepRun(r);
   const removed: string[] = [];
   const busy = busyRoots();

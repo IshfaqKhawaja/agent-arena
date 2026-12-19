@@ -6,12 +6,12 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import {
   Arena, agentFor, applyToWorkspace, autoRoster, fileAt, forgetCodexProjects, isShared, removeSandboxes, resolveConfig, resultBranch, shareable,
-  type Agent, type AgentConfig, type ArenaEvent, type Provider, type TurnRequest, type TurnResult,
+  type Agent, type AgentConfig, type ArenaEvent, type Provider, type RunState, type TurnRequest, type TurnResult,
 } from '../engine';
 import { createSandbox, discardChanges, folderOf, hasChanges, markBase, runIn, snapshot } from '../engine/sandbox';
 import { createAgent } from '../engine/agents';
 import { extractJson } from '../engine/json';
-import { allRunRoots, moveRuns, projectRuns } from '../engine/store';
+import { allRunRoots, carryOnCopies, moveRuns, projectRuns } from '../engine/store';
 import { limitReached, modelLimit, modelRefused } from '../engine/routing';
 import { knownLimits, rememberLimit, resetOf } from '../engine/limits';
 import { busyRoots, pruneCopies } from '../engine/prune';
@@ -3400,6 +3400,8 @@ test('a follow-up after a stopped run carries on in the same folders and session
   })).run();
   assert.equal(first.status, 'stopped');
   assert.ok(Object.values(first.sessions ?? {}).includes('a-stopped-session'), 'a stopped turn keeps its session');
+  // b's folder is gone by then (deleted by hand, or by an older cleanup): b starts fresh, in its session.
+  fs.rmSync(first.copies!.b, { recursive: true, force: true });
 
   const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
   const state = await new Arena({
@@ -3416,12 +3418,44 @@ test('a follow-up after a stopped run carries on in the same folders and session
         return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
       },
       b: (phase, req) => {
-        if (phase === 'propose') assert.equal(req.cwd, first.copies!.b);
+        if (phase === 'propose') assert.notEqual(req.cwd, first.copies!.b);
         return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
       },
     }, seen),
   }).run();
   assert.equal(state.status, 'done', state.error);
   assert.equal(seen.find((s) => s.id === 'a' && s.phase === 'propose')?.resume, 'a-stopped-session', 'and in its session');
+  assert.equal(seen.find((s) => s.id === 'b' && s.phase === 'propose')?.resume, 'b-session', 'a new folder keeps the session');
   assert.equal(state.candidates.find((c) => c.id === 'a')?.test?.passed, 3, 'its result holds the earlier work and the new');
+});
+
+test('after stopped runs, each agent carries on where it last worked, and those folders are kept', async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-carry-'));
+  const sandboxes = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-carry-sb-'));
+  const make = (id: string, parent: string | undefined, status: RunState['status'], worked: string[], at: number): RunState => {
+    const runDir = path.join(runs, id);
+    fs.mkdirSync(path.join(runDir, 'transcripts'), { recursive: true });
+    for (const w of worked) fs.writeFileSync(path.join(runDir, 'transcripts', `${w}.jsonl`), '');
+    const root = path.join(sandboxes, id);
+    for (const a of ['a', 'b', 'judge']) fs.mkdirSync(path.join(root, a), { recursive: true });
+    const s = {
+      id, parent, status, runDir, sandboxRoot: root, startedAt: at, prompt: 'x', agents: [], candidates: [], phases: [], log: [], clarifications: [],
+      copies: { a: path.join(root, 'a'), b: path.join(root, 'b'), judge: path.join(root, 'judge') },
+    } as unknown as RunState;
+    fs.writeFileSync(path.join(runDir, 'state.json'), JSON.stringify(s));
+    return s;
+  };
+  const done = make('r1', undefined, 'done', ['a', 'b'], 1);
+  (done as { verdict?: unknown }).verdict = { winner: 'a' };
+  fs.writeFileSync(path.join(runs, 'r1', 'state.json'), JSON.stringify(done));
+  // Stopped while both worked, then a follow-up stopped while only the judge had read it.
+  const long = make('r2', 'r1', 'stopped', ['a', 'b', 'judge'], 2);
+  const short = make('r3', 'r2', 'stopped', ['judge'], 3);
+  assert.deepEqual(carryOnCopies([done, long, short]), { a: long.copies!.a, b: long.copies!.b, judge: short.copies!.judge });
+  assert.deepEqual(carryOnCopies([done]), {}, 'after a finished run nothing is carried on');
+
+  await pruneCopies(runs, 3);
+  assert.ok(fs.existsSync(long.sandboxRoot), 'the stopped run the work is in stays');
+  assert.ok(fs.existsSync(short.sandboxRoot));
+  assert.ok(!fs.existsSync(done.sandboxRoot), 'a finished run behind them goes');
 });

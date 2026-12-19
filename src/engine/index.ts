@@ -4,7 +4,7 @@ export { CONFIG_FILE, DEFAULT_CONFIG, SAMPLE_CONFIG, agentLabel, loadConfig, res
 export { applyToWorkspace, branchSlug, defaultSandboxRoot, fileAt, forgetCodexProjects, isShared, removeSandboxes, resultBranch, sandboxExists, shareable } from './sandbox';
 export { caseIds, compareCandidates, lostCases, peerPick, rank, scoreboardText } from './score';
 export { killAll } from './proc';
-export { allRunRoots, moveRuns, projectHome, projectRuns } from './store';
+export { allRunRoots, carryOnCopies, moveRuns, projectHome, projectRuns, unfinished, unfinishedTail } from './store';
 export { busyRoots, pruneCopies } from './prune';
 export { defaultLimitsFile, knownLimits, rememberLimit, resetOf, type KnownLimit } from './limits';
 export { DEFAULT_ROUTING, JOBS, JOB_LABEL, TIERS, chooseFor, fallbackFor, describeChoice, isAuto, tiersFor } from './routing';

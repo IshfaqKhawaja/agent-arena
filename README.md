@@ -251,7 +251,8 @@ What is different from a copy:
   notes name it, so you can copy what you want to keep. In a copy, a large file of the project is
   cloned where the disk can (it then takes no space) and linked to the original elsewhere.
 - **Old copies are removed.** Copies of the project are kept so that a follow-up can carry on in
-  them, for the three most recent conversations of a project. Older ones are deleted when a run
+  them, for the three most recent conversations of a project, along with those of runs that were
+  stopped before their result, which a follow-up carries on in. Older ones are deleted when a run
   ends, unless a process still works in one. The runs themselves (results, transcripts, notes)
   stay.
 

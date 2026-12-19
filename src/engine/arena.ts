@@ -1553,6 +1553,12 @@ export class Arena extends EventEmitter {
               await markBase(dir);
             }
             this.sandboxes.set(id, dir);
+            // Carrying on, but its folder from then is gone: it still carries on in its session.
+            if (had && this.carryOn) {
+              for (const [k, session] of [...this.sessions]) {
+                if (k.startsWith(`${id}\n${had}\n`)) this.sessions.set(`${id}\n${dir}\n${k.slice(`${id}\n${had}\n`.length)}`, session);
+              }
+            }
             this.setAgent(id, 'idle', '');
           } catch (e) {
             this.setAgent(id, 'failed', `could not prepare a copy: ${(e as Error).message}`);

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { RunState } from './types';
 
 /**
  * Where a project's runs are kept: one folder per project, named after the project's path, as
@@ -83,4 +84,35 @@ export function moveRuns(from: string, to: string): number {
     }
   }
   return moved;
+}
+
+/** A run that ended before it had a result (Stop, a reload, a crash, an error). */
+export function unfinished(run: RunState): boolean {
+  return (run.status === 'stopped' || run.status === 'failed') && !run.verdict && !run.reply && run.kind !== 'talk';
+}
+
+/**
+ * The unfinished runs a follow-up carries on from: the last runs of the conversation, oldest first,
+ * back to the last one that finished. Empty when the last run finished.
+ */
+export function unfinishedTail(chain: RunState[]): RunState[] {
+  let i = chain.length;
+  while (i > 0 && unfinished(chain[i - 1])) i--;
+  return chain.slice(i);
+}
+
+/**
+ * The folder each agent carries on in after unfinished runs: the one of the latest run in which it
+ * actually worked. A run stopped before an agent began (only the judge had read the message) did not
+ * touch its folder, so its earlier work is still where it was.
+ */
+export function carryOnCopies(chain: RunState[]): Record<string, string> {
+  const copies: Record<string, string> = {};
+  for (const run of unfinishedTail(chain)) {
+    for (const [id, dir] of Object.entries(run.copies ?? {})) {
+      const worked = fs.existsSync(path.join(run.runDir, 'transcripts', `${id}.jsonl`));
+      if (worked || !copies[id]) copies[id] = dir;
+    }
+  }
+  return copies;
 }
