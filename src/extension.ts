@@ -2,8 +2,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
-  Arena, CONFIG_FILE, DEFAULT_CONFIG, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, sandboxExists,
-  branchSlug, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
+  Arena, CONFIG_FILE, DEFAULT_CONFIG, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, pruneCopies, sandboxExists,
+  branchSlug, defaultLimitsFile, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
   type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
   JOBS, JOB_LABEL, TIERS, type Job, type Tier,
   type Attachment, type LiveOptions,
@@ -31,6 +31,8 @@ interface StartMessage {
   watch?: 'off' | 'peers';
   /** An agent may start subagents of its own. */
   subagents?: boolean;
+  /** The agents can talk to each other while they work. */
+  liveTalk?: boolean;
   /** How long a slow agent is still waited for once a result passes every test; 0 is always. */
   grace?: number;
   /** At the end each agent ranks every finished result. */
@@ -387,6 +389,8 @@ class Controller {
     const root = projectRuns(ws);
     if (!moved.has(root)) {
       moved.add(root);
+      // Copies left by earlier versions, which kept every run's: only the latest are kept now.
+      setTimeout(() => void pruneCopies(root).catch(() => []), 5000);
       const old = this.context.storageUri?.fsPath;
       // Before the publisher was named, the extension's storage was under `local.agent-arena`.
       for (const from of old ? [old, path.join(path.dirname(old), 'local.agent-arena')] : []) {
@@ -607,7 +611,7 @@ class Controller {
         };
       }),
       followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
-      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, peerVote: config.peerVote, subagents: config.subagents, lead: config.lead },
+      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, peerVote: config.peerVote, subagents: config.subagents, liveTalk: config.liveTalk, lead: config.lead },
       jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
       state: this.shown ?? null,
       // The earlier exchanges of the conversation the run on screen belongs to.
@@ -941,6 +945,7 @@ class Controller {
     else if (typeof m.discussion === 'number' && Number.isFinite(m.discussion)) config.discussion = Math.max(0, Math.min(100, Math.round(m.discussion)));
     if (m.watch === 'off' || m.watch === 'peers') config.watch = m.watch;
     if (typeof m.subagents === 'boolean') config.subagents = m.subagents;
+    if (typeof m.liveTalk === 'boolean') config.liveTalk = m.liveTalk;
     if (typeof m.grace === 'number' && Number.isFinite(m.grace)) config.grace = Math.max(0, Math.min(100, m.grace));
     if (typeof m.peerVote === 'boolean') config.peerVote = m.peerVote;
     if (m.apply === 'auto' || m.apply === 'approve' || m.apply === 'manual') config.apply = m.apply;
@@ -958,7 +963,7 @@ class Controller {
         Object.assign(carry.sessionTotals, run.sessionTotals ?? {});
       }
       arena = new Arena({
-        workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true,
+        workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true, limitsFile: defaultLimitsFile(),
         parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry,
         // A follow-up keeps what the run before it was given, so "the image" still means something.
         attachments: [...(parent ? carried(parent) : []), ...attachmentsOf(m.attachments)]
@@ -985,6 +990,8 @@ class Controller {
     this.setStatus();
     this.tree.refresh();
     void arena.run().then((state) => {
+      // Only the latest copies are kept: older ones would fill the disk.
+      void pruneCopies(this.runsRoot()).catch(() => []);
       this.flush();
       this.setStatus();
       // Its tab was closed while it went on: nothing is left to show it in.
@@ -1212,7 +1219,7 @@ class Controller {
     }
     const c = live?.options() ?? this.config().config ?? DEFAULT_CONFIG;
     const pick = <K extends keyof LiveOptions>(k: K): LiveOptions[K] => (live ? c[k] : (how[k as keyof StartMessage] as LiveOptions[K]) ?? c[k]);
-    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch') };
+    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), liveTalk: pick('liveTalk'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch') };
   }
 
   /** Settings changed from under a run: the run takes them if it is going, and a follow-up from it starts with them. */
@@ -1225,7 +1232,7 @@ class Controller {
     if (raw.watch === 'off' || raw.watch === 'peers') o.watch = raw.watch;
     if (typeof raw.grace === 'number' && raw.grace >= 0 && raw.grace <= 100) o.grace = raw.grace;
     if (raw.apply === 'auto' || raw.apply === 'approve' || raw.apply === 'manual') o.apply = raw.apply;
-    for (const k of ['peerVote', 'subagents', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
+    for (const k of ['peerVote', 'subagents', 'liveTalk', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
     this.hub.running().find((a) => a.state.id === id)?.setOptions(o);
     const file = path.join(run.runDir, 'start.json');
     try {

@@ -13,6 +13,7 @@ const NESTED = [
 
 const WRITE_TOOLS = 'Bash,Read,Edit,Write,NotebookEdit,Glob,Grep,WebFetch,WebSearch';
 const READ_TOOLS = 'Bash,Read,Glob,Grep,WebFetch,WebSearch';
+const TALK_TOOLS = ',mcp__arena__say,mcp__arena__listen';
 /** The tools Claude Code starts helpers of its own with. `Agent` is listed under `Task` by some versions. */
 const SUBAGENT_TOOLS = ['Agent', 'Task', 'Workflow'];
 
@@ -90,10 +91,15 @@ export class ClaudeAgent implements Agent {
     // Read-only is said in the prompt and the engine restores the copy after the turn (Bash could
     // always write); with restricted access the tools are only not allowed, which keeps the cache.
     const deny = this.config.subagents === true ? [] : SUBAGENT_TOOLS;
-    if (this.full && !autoRefused) args.push('--permission-mode', 'auto');
-    else if (req.readOnly) args.push('--allowedTools', READ_TOOLS);
-    else args.push('--permission-mode', 'acceptEdits', '--allowedTools', WRITE_TOOLS);
+    if (this.full && !autoRefused) args.push('--permission-mode', 'auto', ...(req.talk ? ['--allowedTools', TALK_TOOLS.slice(1)] : []));
+    else if (req.readOnly) args.push('--allowedTools', READ_TOOLS + (req.talk ? TALK_TOOLS : ''));
+    else args.push('--permission-mode', 'acceptEdits', '--allowedTools', WRITE_TOOLS + (req.talk ? TALK_TOOLS : ''));
     if (deny.length) args.push('--disallowedTools', deny.join(','));
+    // The line to the other agents. Added on every turn of the run, so the tools the session has do
+    // not change from one turn to the next (that would throw away its prompt cache).
+    if (req.talk) {
+      args.push('--mcp-config', JSON.stringify({ mcpServers: { arena: { type: 'stdio', command: req.talk.command, args: req.talk.args, env: req.talk.env } } }));
+    }
     // Without this the stream carries thinking blocks with no text in them.
     if (!(this.config.args ?? []).includes('--settings')) args.push('--settings', '{"showThinkingSummaries":true}');
     args.push(...(this.config.args ?? []));
@@ -175,6 +181,7 @@ export class ClaudeAgent implements Agent {
       },
       timeoutMs: req.timeoutMs,
       signal: req.signal,
+      keepJobs: true,
       onStdout: onLine,
     });
 

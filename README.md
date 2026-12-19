@@ -22,9 +22,12 @@ their CLI).
 | Tool | Found as | Models offered | Status |
 |---|---|---|---|
 | Claude Code | `claude`, or the `anthropic.claude-code` extension | default, Fable, Opus, Sonnet, Haiku; effort low to max | tested |
-| Codex | `codex`, or the `openai.chatgpt` extension | your account's model list (`codex debug models`); effort per model | tested |
+| Codex | `codex`, or the `openai.chatgpt` extension, whichever is newer | your account's model list (`codex debug models`), including models Codex hides from its own picker; effort per model | tested |
 | Gemini CLI, Cursor Agent, OpenCode, GitHub Copilot CLI, Aider | `gemini`, `cursor-agent`, `opencode`, `copilot`, `aider` | default, or any model id you type | set up from each tool's documentation, not yet run against the real tool |
 | Anything else with a command line | described in `.arena.json` | as you configure it | yours to test |
+
+When both are there, the newer Codex is used: an old `codex` on `PATH` offers only old models, and
+the one the VS Code extension carries has your account's newest. The panel says which it took.
 
 A team can be any mix: three different tools, or the same tool three times with different models or
 effort levels. Any of them can be the judge. Extensions that have no command line (Copilot Chat,
@@ -59,7 +62,23 @@ first), or by itself if you set that. Applying commits nothing.
 ### The agents talking to each other
 
 The models hold a real conversation, whichever tools they are: Claude reads what Codex said and
-answers it, Codex reads that answer and replies. There are two places it happens.
+answers it, Codex reads that answer and replies. It happens while they work and after the reviews.
+
+**While they work, as colleagues in one room do** (on by default with two or more agents). Every
+agent has two more tools, `say` and `listen`, and is asked to use them: say how it reads the task
+and what it plans, split the work or agree to try different approaches, warn about a trap or a
+misleading test, ask when it is stuck, disagree with a reason. Nobody waits for a turn.
+
+- A message to a Claude agent reaches it inside its step at once, between two of its actions, and
+  it answers with `say` and goes on. Codex hears it the next time it calls `listen`, or in the
+  answer to its own next `say`.
+- Each still builds its own result in its own folder; talking is how the results get better, and
+  the reviews and the vote at the end work as before.
+- A message costs a few lines of the agent's context, not a turn.
+- **What the agents said while they worked** shows the conversation as it happens, and each
+  message is also in the lane of the agent that said it.
+
+Off: **⚙ Options → Talk while working**, `"liveTalk": false`, `--no-talk`.
 
 **After the reviews, in every run with two or more agents.**
 
@@ -186,8 +205,9 @@ private layer that holds only the files that agent changed, added or deleted.
   works for the agents and for the test command; `sandbox.link` is not needed.
 - **Your files are never written.** What an agent changes exists only in its layer until you apply
   a result. The other agents do not see it, and neither does your editor.
-- **Nothing is left running.** Each turn has a process space of its own. A job an agent starts and
-  walks away from, detached or in the background, ends when the turn ends, and Stop ends all of it.
+- **Long jobs keep running.** A training run or a server an agent starts detached (`setsid nohup
+  … &`) goes on after the agent's turn ends, as it would in your own terminal, and keeps writing
+  into that agent's view. The agent is told how to start one and reports its process id and log.
 - **A result is exactly what the agent touched,** compared with what the project had: changed, new
   and deleted files, tracked by git or not. Files git ignores are left out, as with copies.
 
@@ -219,6 +239,17 @@ What is different from a copy:
   same in a copy.
 - **No root inside a view.** `sudo` and other programs that switch user do not work there.
 - There is no folder to open for an agent: **Changes** shows everything it did.
+
+### Disk
+
+- **Large files are not copied or stored.** A file over 50 MB that an agent writes (a checkpoint, a
+  dataset, a log) stays where it is, and is left out of the result and the run's record; the run's
+  notes name it, so you can copy what you want to keep. In a copy, a large file of the project is
+  cloned where the disk can (it then takes no space) and linked to the original elsewhere.
+- **Old copies are removed.** Copies of the project are kept so that a follow-up can carry on in
+  them, for the three most recent conversations of a project. Older ones are deleted when a run
+  ends, unless a process still works in one. The runs themselves (results, transcripts, notes)
+  stay.
 
 ### Copies and the result branch
 
@@ -284,7 +315,10 @@ not copied; the agents read it where it is.
 
 Click an agent's chip to pick its tool, its model, and how hard it thinks.
 
-- **Auto** (the default for Claude Code and Codex): the seat changes model with the step. Each step
+- **Default** (what an agent starts with): no model is passed, so the agent runs as it does when
+  you run it yourself, with the model and effort set in the tool. The choice names that model
+  ("your Claude setting, opus").
+- **Auto** (what the judge starts with): the seat changes model with the step. Each step
   asks for a strength and the seat answers with its own model of that strength.
 
   | Step | Strength |
@@ -304,13 +338,14 @@ Click an agent's chip to pick its tool, its model, and how hard it thinks.
 - **A named model** (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, the Codex models of your account):
   the seat keeps it for the whole run, with the thinking effort you pick. Claude Code takes a family
   name and runs that family's newest model.
-- **Default**: no model is passed, so the tool uses whatever it is set to on this machine. Where
-  that setting is known not to work for your account (a Codex default that a ChatGPT login cannot
-  use), the choice is greyed out and a working model is used.
+- Where the tool's own setting is known not to work for your account (a Codex default that a
+  ChatGPT login cannot use), **Default** is greyed out and a working model is used.
 - **Another model**: type the exact name of one that is not in the list.
 
 If the account refuses a model in the middle of a run, the agent switches to a model of the same
-tool that works, says so, and the step goes on. A refused model never fails an agent on its own.
+tool that works, says so, and the step goes on. When Fable's limit is reached, Opus stands in at the
+same effort. A limit is remembered until it resets (in `~/.agent-arena/limits.json`), so later runs
+start on the stand-in and say so once, instead of failing their first turn on it. A refused model never fails an agent on its own.
 
 A seat on Auto starts a new session when the model changes, so a step never depends on what another
 model remembered: every step is given everything it needs.
@@ -447,15 +482,20 @@ side bar reopen any of them.
 
 | Setting | Claude Code | Codex |
 |---|---|---|
-| Everything they normally have (default) | Auto permission mode: all tools, your MCP servers, skills and web, each action checked by Claude Code's own safety classifier | Its own sandbox with writes limited to its copy, network on, your MCP servers |
-| Files and shell in their copy only | Edits auto-accepted in the copy, shell allowed, no MCP tools | Same sandbox, network off |
+| Everything they normally have (default) | Auto permission mode: all tools, your MCP servers, skills, browser and web, each action checked by Claude Code's own safety classifier | Full access, as with `--yolo`: the whole machine (GPUs, data, caches, network), your MCP servers, no approval prompts |
+| Files and shell in their copy only | Edits auto-accepted in the copy, shell allowed, no MCP tools | Its sandbox with writes limited to its copy, network off |
 
-**One agent per seat.** An agent may not start subagents of its own unless you allow it: Claude
-Code's Agent and Workflow tools are denied, and Codex's multi-agent mode is switched off. A helper
-runs beside the agent on the seat's own model, so five of them on the strong model are six
-sessions at once, and that has used up a plan's 5-hour limit in ten minutes before the agent wrote
-its answer. To allow it: **Settings → Let an agent start subagents of its own**, `"subagents": true`
-in the config file (for every seat, or on one agent), or `--subagents`.
+By default an agent works as it does when you run it yourself: the same tools, MCP servers, model,
+GPUs and terminal, subagents included, and no time limit on a turn. What differs is only that its
+changes to the project go to its own layer or copy until you apply a result.
+
+**Subagents** are allowed by default. A helper runs beside the agent on the seat's own model, so
+five of them on the strong model are six sessions at once, and that has used up a plan's 5-hour
+limit in ten minutes. For one agent per seat: **⚙ Options → Subagents → No**, `"subagents": false`
+in the config file (for every seat, or on one agent), or `--no-subagents`.
+
+**No time limit.** A turn runs until the agent finishes; Stop ends it. `limits.agentTimeoutSec`
+sets a limit in seconds (0, the default, is none).
 
 In review, vote and judge turns the agents may not edit files, and anything they change anyway is
 discarded. Every prompt tells them not to reach other people or shared systems (messages, tickets,
@@ -478,7 +518,8 @@ writes a sample.
   "watchEverySec": 180,
   "grace": 0,
   "peerVote": true,
-  "subagents": false,
+  "subagents": true,
+  "liveTalk": true,
   "lead": "auto",
   "writeup": true,
   "branch": true,
@@ -486,7 +527,7 @@ writes a sample.
   "routing": { "review": "cheap" },
   "test": { "command": "pytest --junitxml=report.xml", "junit": "report.xml", "timeoutSec": 1800 },
   "sandbox": { "mode": "auto", "base": "working", "link": ["node_modules", ".venv"], "setup": "" },
-  "limits": { "agentTimeoutSec": 3600, "retries": 1, "diffChars": 40000 },
+  "limits": { "agentTimeoutSec": 0, "retries": 1, "diffChars": 40000 },
   "agents": [
     { "id": "mine", "type": "custom", "label": "My agent", "command": "my-agent",
       "args": ["--prompt-file", "{promptFile}"], "promptVia": "file" }
@@ -502,7 +543,7 @@ Agents written here appear in the panel's **Add agent** list next to the detecte
 | `model`, `effort` | Passed to the CLI. Empty: its own default. `"model": "auto"` changes model with the step. |
 | `tiers` | For `auto`: the seat's own `strong`, `balanced` and `cheap` models, each `{ "model": ..., "effort": ... }`. Claude Code and Codex have built-in ones; a `custom` agent on `auto` must give them, and takes them as `{model}` and `{effort}` in `args`. |
 | `access` | `full` (default) or `restricted`, as in the table above. |
-| `subagents` | `true`: this seat may start subagents of its own. Default: the run's `subagents`, which is `false`. |
+| `subagents` | `true`: this seat may start subagents of its own. Default: the run's `subagents`, which is `true`. |
 | `command` | The executable. Required for `custom`. |
 | `args` | `claude`/`codex`: extra arguments, appended. `custom`: the whole argument list. |
 | `env` | Extra environment variables. `null` removes one, e.g. `{"ANTHROPIC_API_KEY": null}`. |
@@ -526,7 +567,9 @@ work, every `watchEverySec` seconds, and say so when one is going off course. `g
 slow agent is still waited for once another's result passes every test, as a multiple of the time
 that result took (at least a minute): `1` gives it as long again, `0` (the default) always waits.
 An agent still on its first result when that time is up is stopped, and the run goes on without
-it. It needs a test command. `writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
+it. It needs a test command. `liveTalk` (default `true`) gives the agents `say` and `listen` to talk to
+each other while they work. `subagents` (default `true`) lets an agent start subagents of its own.
+`writeup: false` leaves out the commit message and PR text; `branch: false` leaves out the
 branch the result is saved on.
 
 ### Tests
@@ -573,8 +616,8 @@ Also `--workspace`, `--rounds n`, `--ask never|start|always`, `--config file`, `
 agents discuss the prompt and the judge sums it up; nothing is built), `--watch` (the agents look
 at each other while they work; `--watch-every sec` sets how often), `--grace n` (once a result
 passes every test, the others get n times as long as it took, then the run goes on without them),
-`--no-peer-vote` (the agents do not rank the results at the end), `--subagents` (an agent may
-start subagents of its own), `--no-writeup`,
+`--no-peer-vote` (the agents do not rank the results at the end), `--no-subagents` (each seat is
+one agent), `--no-talk` (no talk while they work), `--no-writeup`,
 `--no-branch` and
 `--attach file.png,notes/` (files and folders for the agents to read). A seat written
 `claude:auto` (the default) changes model with the step; `claude:opus:high` keeps one.
@@ -599,7 +642,7 @@ project: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt an
   **wait for a slow agent** (`grace`) to stop waiting once a result passes every test, at the price
   of fewer results to compare.
 - **When a plan's limit is reached.** A limit of one model ("You've hit your Fable limit") sets that
-  model aside for the rest of the run: every seat that uses it, the judge included, moves to the
+  model aside until it resets, in this run and the next ones (Opus stands in for Fable): every seat that uses it, the judge included, moves to the
   seat's next model in the same step (a seat on Auto takes its next strength), and the run's notes say
   so once. A seat with a fixed model and nothing to move to stops; the rest carry on. A limit of the
   whole account (5-hour, weekly) ends the step that met it, and nothing more is asked of the seats on
@@ -643,9 +686,8 @@ project: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt an
   Auto picks within each seat's own tool.
 - **Extensions without a command line** (Copilot Chat, Cline, ...). They would need an agent loop
   written on VS Code's language-model API.
-- **Agents consulting each other while they work.** With **look at each other** on, an agent is
-  told when another sees it going off course. An agent cannot yet ask another one something in the
-  middle of its own step, and the judge does not look in by itself.
+- **Codex hearing a message mid-step.** A message to Codex waits until it calls `listen` or `say`;
+  Claude gets it at once. The judge does not join the talk while the agents work.
 - **Interrupting an agent mid-step.** A message waits for the step in progress to end; it does not
   cut it short.
 - **Windows** is untested.

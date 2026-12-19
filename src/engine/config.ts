@@ -17,7 +17,8 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   watchEverySec: 180,
   grace: 0,
   peerVote: true,
-  subagents: false,
+  liveTalk: true,
+  subagents: true,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
   writeup: true,
@@ -25,7 +26,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   apply: 'approve',
   test: { command: '', timeoutSec: 1800, passScore: 0.5, parallel: false },
   sandbox: { mode: 'auto', base: 'working', link: ['node_modules', '.venv', 'venv'], setupTimeoutSec: 900 },
-  limits: { agentTimeoutSec: 3600, retries: 1, diffChars: 40000 },
+  limits: { agentTimeoutSec: 0, retries: 1, diffChars: 40000 },
 };
 
 /** What `Agent Arena: Create Config` writes. Every key is optional in a real file. */
@@ -43,10 +44,12 @@ export const SAMPLE_CONFIG = {
   watchEverySec: 180,
   '// grace': 'Once one result passes every test, how long the others still get, as a multiple of the time that result took (at least a minute). Whoever has not finished by then is stopped and the run goes on without it. 0: wait for every agent.',
   grace: 0,
+  '// liveTalk': 'While they work at the same time, the agents can talk to each other directly (say and listen tools), as colleagues in one room would: to split the work, ask, warn, agree. A message reaches a Claude agent inside its step at once.',
   '// peerVote': 'At the end each agent ranks every finished result, its own included. Without a judge their ranking picks the winner; with one, the judge must say why if it picks another.',
   peerVote: true,
-  '// subagents': 'false: each seat is one agent. true: an agent may start subagents of its own, each on the seat\'s model; several at once can use up a plan\'s limit in minutes.',
-  subagents: false,
+  liveTalk: true,
+  '// subagents': 'true (default): an agent may start subagents of its own, as it can when you run it yourself; several at once can use up a plan\'s limit in minutes. false: each seat is one agent.',
+  subagents: true,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
   lead: 'auto',
   '// routing': 'For seats whose model is "auto": how strong a model each step gets (strong, balanced, cheap).',
@@ -59,7 +62,7 @@ export const SAMPLE_CONFIG = {
   test: { command: '', timeoutSec: 1800, report: '', junit: '', passScore: 0.5, parallel: false },
   '// sandbox': 'mode: auto (the agents share the project folder, each with its own layer of changes, where the system can do that; else a copy each), shared, or copy.',
   sandbox: { mode: 'auto', base: 'working', link: ['node_modules', '.venv', 'venv'], setup: '', setupTimeoutSec: 900 },
-  limits: { agentTimeoutSec: 3600, retries: 1, diffChars: 40000 },
+  limits: { agentTimeoutSec: 0, retries: 1, diffChars: 40000 },
 };
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
@@ -171,11 +174,12 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   for (const [name, v] of [
     ['test.timeoutSec', test.timeoutSec],
     ['sandbox.setupTimeoutSec', sandbox.setupTimeoutSec],
-    ['limits.agentTimeoutSec', limits.agentTimeoutSec],
     ['limits.diffChars', limits.diffChars],
   ] as const) {
     if (typeof v !== 'number' || !(v > 0)) throw new Error(`"${name}" must be a positive number`);
   }
+  // 0: an agent's turn has no time limit, as when you run the agent yourself.
+  if (typeof limits.agentTimeoutSec !== 'number' || !(limits.agentTimeoutSec >= 0)) throw new Error('"limits.agentTimeoutSec" must be 0 (no limit) or a number of seconds');
   if (typeof limits.retries !== 'number' || limits.retries < 0) throw new Error('"limits.retries" must be 0 or more');
 
   const talkLimit = r.talkLimit ?? d.talkLimit;
@@ -188,11 +192,13 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   if (typeof watchEverySec !== 'number' || !(watchEverySec > 0) || watchEverySec > 86400) throw new Error('"watchEverySec" must be a number of seconds above 0');
   const peerVote = r.peerVote ?? d.peerVote;
   if (typeof peerVote !== 'boolean') throw new Error('"peerVote" must be true or false');
+  const liveTalk = r.liveTalk ?? d.liveTalk;
+  if (typeof liveTalk !== 'boolean') throw new Error('"liveTalk" must be true or false');
   const grace = r.grace ?? d.grace;
   if (typeof grace !== 'number' || !(grace >= 0) || grace > 100) throw new Error('"grace" must be 0 (wait for every agent) or a number up to 100: how many times as long as the first passing result took');
   const subagents = r.subagents ?? d.subagents;
   if (typeof subagents !== 'boolean') throw new Error('"subagents" must be true or false');
-  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, watch, watchEverySec, grace, peerVote, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
+  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, watch, watchEverySec, grace, peerVote, liveTalk, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }
 
 /** Read `<workspace>/.arena.json`; a missing file means defaults. */

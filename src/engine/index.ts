@@ -5,5 +5,7 @@ export { applyToWorkspace, branchSlug, defaultSandboxRoot, fileAt, forgetCodexPr
 export { caseIds, compareCandidates, lostCases, peerPick, rank, scoreboardText } from './score';
 export { killAll } from './proc';
 export { allRunRoots, moveRuns, projectHome, projectRuns } from './store';
+export { busyRoots, pruneCopies } from './prune';
+export { defaultLimitsFile, knownLimits, rememberLimit, resetOf, type KnownLimit } from './limits';
 export { DEFAULT_ROUTING, JOBS, JOB_LABEL, TIERS, chooseFor, fallbackFor, describeChoice, isAuto, tiersFor } from './routing';
 export { agentFor, autoRoster, detect, scanExtensionFolders, type Detection, type InstalledExtension, type ModelOption, type Provider, type RosterEntry, type UnsupportedExtension } from './detect';

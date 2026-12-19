@@ -34,6 +34,7 @@ export class CustomAgent implements Agent {
     if (via === 'arg' && !(this.config.args ?? []).some((a) => a.includes('{prompt}'))) args.push(req.prompt);
 
     const r = await runIn(req.cwd, this.config.command ?? '', args, {
+      keepJobs: true,
       env: {
         ...agentEnv(this.config),
         ARENA_PROMPT_FILE: promptFile,

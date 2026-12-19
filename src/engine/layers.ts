@@ -98,7 +98,7 @@ export async function wipe(target: string): Promise<void> {
  * `work`: the project with all of the agent's layers, writing to the open one.
  * `base`: the project alone, with a throwaway layer on top so that nothing can reach it.
  */
-function view(dir: string, s: Shared, kind: 'work' | 'base', harness = false): { args: string[]; done: () => Promise<void> } {
+function view(dir: string, s: Shared, kind: 'work' | 'base', harness = false, keepJobs = false): { args: string[]; done: () => Promise<void> } {
   const args = ['--dev-bind', '/', '/', '--overlay-src', s.workspace];
   let top: string;
   let done = async (): Promise<void> => undefined;
@@ -119,14 +119,17 @@ function view(dir: string, s: Shared, kind: 'work' | 'base', harness = false): {
   const objects = path.join(s.workspace, '.git', 'objects');
   if (harness && fs.existsSync(objects)) args.push('--ro-bind', objects, objects);
   // A process space of its own: whatever the command leaves running, detached or not, ends with it.
-  // So a stopped run leaves nothing behind, and no job of one turn runs on into the next.
-  args.push('--unshare-pid', '--proc', '/proc', '--chdir', s.workspace, '--die-with-parent', '--');
+  // So a test or the harness's own git leaves nothing behind. An agent's turn is different: a job it
+  // starts to keep running (training, a long benchmark, a server) must outlive the turn, as it does
+  // when you run the agent yourself, and it keeps seeing the agent's view of the project.
+  if (!keepJobs) args.push('--unshare-pid', '--proc', '/proc');
+  args.push('--chdir', s.workspace, '--die-with-parent', '--');
   return { args, done };
 }
 
 /** Run a command in the agent's view of the project. The command sees the project's own path. */
 export async function runInView(dir: string, s: Shared, cmd: string, args: string[], opts: RunOpts = {}): Promise<RunResult> {
-  const v = view(dir, s, 'work');
+  const v = view(dir, s, 'work', false, opts.keepJobs === true);
   const inner = opts.shell ? ['/bin/sh', '-c', cmd] : [cmd, ...args];
   const r = await run('bwrap', [...v.args, ...inner], { ...opts, shell: false, cwd: dir });
   // Without a shell, a command that does not exist must read as "could not be started", as it does outside a view.
@@ -354,10 +357,39 @@ function readAbsent(dir: string): Set<string> {
   }
 }
 
+/** A file larger than this is left out of what is recorded: it stays where it was written, and is named instead. */
+export const BIG_FILE = 50 * 1024 * 1024;
+
+/** A large file an agent wrote: not in its result, but still on disk at `at`. */
+export interface BigFile {
+  rel: string;
+  size: number;
+  at: string;
+}
+
 export interface Recorded {
   commit: string;
   patch: string;
   numstat: string;
+  big: BigFile[];
+}
+
+/** Where a path of the view is on disk: the newest layer that has it, else the project. */
+function onDisk(dir: string, s: Shared, top: number, rel: string): string {
+  for (let n = top; n >= 1; n--) {
+    const p = path.join(upOf(dir, n), rel);
+    if (fs.existsSync(p)) return p;
+  }
+  return path.join(s.workspace, rel);
+}
+
+function sizeOf(p: string): number {
+  try {
+    const st = fs.lstatSync(p);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -450,6 +482,16 @@ export async function recordShared(dir: string, s: Shared, label: string, asBase
   for (const p of paths) (isGone(p) ? gone : live).push(p);
   const liveIgnored = await ignoredOf(dir, s, 'work', live, baseIndex);
   live = live.filter((p) => !liveIgnored.has(p));
+  // Large files (checkpoints, datasets) would be stored again in the record and in every patch:
+  // they stay where they were written, and are named.
+  const big: BigFile[] = [];
+  live = live.filter((p) => {
+    const at = onDisk(dir, s, top, p);
+    const size = sizeOf(at);
+    if (size <= BIG_FILE) return true;
+    big.push({ rel: p, size, at });
+    return false;
+  });
   // A deleted file the project does not track counts only if the project's rules do not ignore it.
   const goneUntracked = gone.filter((p) => !inBase.has(p) && !absent.has(p) && fs.existsSync(path.join(ws, p)));
   const goneIgnored = await ignoredOf(dir, s, 'base', goneUntracked, baseIndex);
@@ -464,6 +506,7 @@ export async function recordShared(dir: string, s: Shared, label: string, asBase
     } catch {
       st = undefined;
     }
+    if (st && st.isFile() && st.size > BIG_FILE) continue;
     if (st && (st.isFile() || st.isSymbolicLink()) && Math.max(st.mtimeMs, st.ctimeMs) <= s.createdAt) toBase.push(p);
     else absent.add(p);
   }
@@ -513,7 +556,7 @@ export async function recordShared(dir: string, s: Shared, label: string, asBase
     s.sealed = top;
     saveMeta(dir, s);
   }
-  return { commit, patch, numstat };
+  return { commit, patch, numstat, big };
 }
 
 /** Whether the open layer holds anything that would be recorded. */

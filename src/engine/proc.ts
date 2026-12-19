@@ -17,6 +17,12 @@ export interface RunOpts {
    * it writes more to the running process and must end it.
    */
   stdin?: (io: { write: (text: string) => boolean; end: () => void }) => void;
+  /**
+   * An agent's turn: what it starts to keep running (a training job, a server) may outlive the turn.
+   * Such a job can hold on to the turn's output, so the turn ends a moment after its own process
+   * does, without waiting for every holder of that output to let go.
+   */
+  keepJobs?: boolean;
 }
 
 export interface RunResult {
@@ -154,6 +160,17 @@ export function run(cmd: string, args: string[], opts: RunOpts = {}): Promise<Ru
     };
     child.on('error', (e) => finish(null, e.message));
     child.on('close', (code) => finish(code));
+    if (opts.keepJobs) {
+      child.on('exit', (code) => {
+        const late = setTimeout(() => {
+          if (settled) return;
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code);
+        }, 3000);
+        late.unref();
+      });
+    }
 
     child.stdin?.on('error', () => {
       /* the process closed its input early; its exit code tells the story */

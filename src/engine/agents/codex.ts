@@ -41,13 +41,26 @@ export class CodexAgent implements Agent {
     fs.rmSync(lastFile, { force: true });
 
     // `exec resume` has no -s / -C: the sandbox goes in as a config override, the folder as cwd.
-    const sandbox = req.readOnly ? 'read-only' : 'workspace-write';
+    // Full access: Codex with everything it can use when you run it yourself without limits: the GPU,
+    // the network, its MCP servers, files outside the project. Its own sandbox would take the GPU away
+    // (nvidia-smi cannot reach the driver in it) and stop writes to caches and data folders. The
+    // project itself is still protected: Codex works in its own view or copy of it, and after a
+    // read-only turn the engine puts back whatever was changed. Restricted: Codex's own sandbox,
+    // writes only in the copy, no network.
+    const full = this.config.access !== 'restricted';
+    const sandbox = full ? 'danger-full-access' : req.readOnly ? 'read-only' : 'workspace-write';
     const args = ['exec'];
     if (req.resume) args.push('resume', req.resume);
-    args.push('--json', '--skip-git-repo-check', '-c', `sandbox_mode="${sandbox}"`, '-o', lastFile);
-    // Full access: Codex as it normally runs (its MCP servers, web, package installs), writes still
-    // confined to its copy. Restricted: no network.
-    if (!req.readOnly && this.config.access !== 'restricted') args.push('-c', 'sandbox_workspace_write.network_access=true');
+    args.push('--json', '--skip-git-repo-check', '-c', `sandbox_mode="${sandbox}"`, '-c', 'approval_policy="never"', '-o', lastFile);
+    // The line to the other agents, as an MCP server of this session only.
+    if (req.talk) {
+      const str = (v: string): string => JSON.stringify(v);
+      args.push('-c', `mcp_servers.arena.command=${str(req.talk.command)}`);
+      args.push('-c', `mcp_servers.arena.args=[${req.talk.args.map(str).join(', ')}]`);
+      const env = Object.entries(req.talk.env);
+      if (env.length) args.push('-c', `mcp_servers.arena.env={ ${env.map(([k, v]) => `${k} = ${str(v)}`).join(', ')} }`);
+      args.push('-c', 'mcp_servers.arena.default_tools_approval_mode="approve"');
+    }
     // One agent per seat unless the run allows more.
     if (this.config.subagents !== true) args.push('-c', 'features.multi_agent=false');
     const model = req.model ?? this.config.model;
@@ -126,6 +139,7 @@ export class CodexAgent implements Agent {
       input: req.prompt,
       timeoutMs: req.timeoutMs,
       signal: req.signal,
+      keepJobs: true,
       onStdout: onLine,
     });
 

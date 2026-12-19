@@ -1,3 +1,4 @@
+import type { ChatMessage } from './talkserver';
 /** Shared types of the arena engine. Nothing in src/engine imports `vscode`. */
 
 export type Mode = 'solve' | 'discuss';
@@ -158,6 +159,12 @@ export interface ArenaConfig {
    */
   peerVote: boolean;
   /**
+   * While they work at the same time, the agents can talk to each other directly, as colleagues
+   * in one room would: each has `say` and `listen` tools, and a message reaches an agent whose turn
+   * can take one at once. true (default).
+   */
+  liveTalk: boolean;
+  /**
    * How long the arena waits for a slow agent once another's result passes every test, as a
    * multiple of the time that result took (at least a minute). An agent still on its first result
    * when that time is up is stopped, and the run goes on without it. 0 (default): wait for every
@@ -306,6 +313,11 @@ export interface TurnRequest {
    * once the turn's reply is in, it is not. An adapter that cannot do this never calls it.
    */
   live?: (put: (text: string) => boolean) => void;
+  /**
+   * The agents' line to each other (`talkserver`): an MCP server the adapter adds to the session,
+   * started as `command args`, with `env` added. Left out: the agent has no one to talk to.
+   */
+  talk?: { command: string; args: string[]; env: Record<string, string> };
 }
 
 export interface TurnResult {
@@ -388,7 +400,7 @@ export interface Candidate {
 }
 
 /** The settings that can be changed while a run goes on: each counts from the next point the run reads it. */
-export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'subagents' | 'apply' | 'writeup' | 'branch'>>;
+export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'liveTalk' | 'subagents' | 'apply' | 'writeup' | 'branch'>>;
 
 export interface Review {
   agentId: string;
@@ -567,6 +579,8 @@ export interface RunState {
   votes: Vote[];
   /** At the end, each agent's ranking of every finished result. */
   rankings?: Ranking[];
+  /** What the agents said to each other directly while they worked (`liveTalk`). */
+  chat?: ChatMessage[];
   peerPick?: PeerPick;
   /** `talk`: the user asked the agents to discuss something. No results, no verdict: a conversation and what came of it. */
   kind?: 'talk';

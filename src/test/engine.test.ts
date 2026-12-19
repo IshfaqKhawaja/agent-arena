@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -13,6 +13,9 @@ import { createAgent } from '../engine/agents';
 import { extractJson } from '../engine/json';
 import { allRunRoots, moveRuns, projectRuns } from '../engine/store';
 import { limitReached, modelLimit, modelRefused } from '../engine/routing';
+import { knownLimits, rememberLimit, resetOf } from '../engine/limits';
+import { busyRoots, pruneCopies } from '../engine/prune';
+import { post, readChat, unheard } from '../engine/talkserver';
 import { casesFromJson, casesFromJunit } from '../engine/tests';
 
 const CALC = `exports.add = (a, b) => a - b;\nexports.sub = (a, b) => a + b;\nexports.mul = (a, b) => a + b;\n`;
@@ -337,7 +340,9 @@ test('config errors name the problem', () => {
   assert.throws(() => resolveConfig({ ask: 'sometimes' }), /"ask" must be/);
   assert.throws(() => resolveConfig({ agents: [{ id: 'a', type: 'claude', access: 'all' }] }), /"access" must be/);
   assert.throws(() => resolveConfig({ subagents: 'some' }), /"subagents" must be true or false/);
-  assert.equal(resolveConfig(undefined).subagents, false);
+  assert.equal(resolveConfig(undefined).subagents, true, 'an agent may start subagents, as it can when you run it yourself');
+  assert.equal(resolveConfig(undefined).limits.agentTimeoutSec, 0, 'a turn has no time limit by default');
+  assert.equal(resolveConfig(undefined).liveTalk, true);
   assert.throws(() => resolveConfig({ watch: 'judge' }), /"watch" must be "off" or "peers"/);
   assert.throws(() => resolveConfig({ watch: 'peers', watchEverySec: 0 }), /"watchEverySec" must be/);
   assert.deepEqual([resolveConfig(undefined).watch, resolveConfig(undefined).watchEverySec, resolveConfig(undefined).routing.watch], ['peers', 180, 'cheap']);
@@ -1097,7 +1102,9 @@ test('auto needs a model for each strength, and the step table is checked', () =
   const claudeTool: Provider = { id: 'claude', label: 'Claude Code', type: 'claude', command: 'claude', version: '1', source: 'PATH', models: [{ id: '', label: 'Default' }], defaultModel: '', efforts: [], verified: true, tiers: claude.tiers };
   const seat = agentFor(claudeTool, { provider: 'claude', model: 'auto', effort: 'max' }, new Set());
   assert.deepEqual([seat.id, seat.label, seat.model, seat.effort, seat.tiers?.cheap?.model], ['claude-auto', 'Claude · Auto', 'auto', undefined, 'haiku']);
-  assert.equal(autoRoster({ providers: [claudeTool], unsupported: [] }).agents[0].model, 'auto');
+  const roster = autoRoster({ providers: [claudeTool], unsupported: [] });
+  assert.equal(roster.agents[0].model, '', 'an agent runs as you run it yourself: on the model set in the tool');
+  assert.equal(roster.judge?.model, 'auto', 'the judge picks a model for each of its steps');
   const plain = agentFor({ ...claudeTool, id: 'other', tiers: undefined }, { provider: 'other', model: 'auto', effort: '' }, new Set());
   assert.equal(plain.model, undefined, 'auto on a tool with nothing to choose from is its default model');
 });
@@ -2239,7 +2246,7 @@ test('a new task that asks the agents to talk something over becomes a discussio
       judge: (phase, req) => {
         phases.push('judge ' + phase);
         if (phase === 'intake') {
-          assert.match(req.prompt, /set `"only_talk": true`/);
+          assert.match(req.prompt, /add `"only_talk": true` to the JSON block/);
           return ok('They are asked to talk.\n\n```json\n{"only_talk": true, "questions": [{"question": "Dropped, since questions are off?", "why": "x"}]}\n```');
         }
         return ok('They agree.\n\n```json\n{"agreed": ["drop sub"], "open": [], "recommend": "Drop it.", "act": ""}\n```');
@@ -2963,8 +2970,8 @@ test('a limit of one model moves every seat that uses it to another model; nothi
     }),
   }).run();
   assert.equal(state.status, 'done', state.error);
-  assert.deepEqual(used.filter((u) => u.startsWith('a propose')), ['a propose fable', 'a propose sonnet'], 'one failed call, then the next model in the same step');
-  assert.ok(used.some((u) => u === 'judge judge sonnet'), used.join(', '));
+  assert.deepEqual(used.filter((u) => u.startsWith('a propose')), ['a propose fable', 'a propose opus'], 'one failed call, then Opus, standing in for Fable, in the same step');
+  assert.ok(used.some((u) => u === 'judge judge opus'), used.join(', '));
   // A seat with a fixed model runs on its own model: no step names another one for it.
   assert.ok(used.filter((u) => u.startsWith('c ')).every((u) => u.endsWith(' undefined')) && used.includes('c review undefined') && used.includes('c vote undefined'), `the Opus seat is not stopped: ${used.join(', ')}`);
   assert.deepEqual(state.log.filter((l) => /limit|plan allows/.test(l.text)).map((l) => l.text), [
@@ -3048,7 +3055,7 @@ test('settings changed while a run goes on count from the next point the run rea
   }, seen);
   const arena = new Arena({
     workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
-    config: resolveConfig({ ...watching, watch: 'off', discussion: 0, writeup: false, branch: true }),
+    config: resolveConfig({ ...watching, watch: 'off', discussion: 0, writeup: false, branch: true, subagents: false }),
     agentFactory: (c) => {
       const agent = inner(c);
       configs.push(agent.config);
@@ -3140,4 +3147,182 @@ test('the agents judge each other: each ranks every result, its own included; th
   assert.ok(!seenOff.some((x) => x.phase === 'rank'));
   assert.equal(off.verdict?.decidedBy, 'scoreboard');
   await removeSandboxes(off.sandboxRoot);
+});
+
+test('a limit of one model is remembered: the next run starts on the stand-in, and says so once', async () => {
+  const LIMIT = 'You\'ve hit your Fable limit · resets Dec 21, 2:30pm (Asia/Kolkata). Switch to another model to continue.';
+  const now = Date.UTC(2026, 11, 19, 10, 0);
+  assert.equal(resetOf(LIMIT, now), Date.UTC(2026, 11, 21, 9, 0), '2:30pm in Kolkata is 09:00 UTC');
+  assert.equal(resetOf('resets 7pm (Europe/Berlin)', now), Date.UTC(2026, 11, 19, 18, 0));
+  assert.equal(resetOf('You\'ve hit your weekly limit', now), undefined);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-limits-')), 'limits.json');
+  const kept = rememberLimit(file, { account: 'claude:', name: 'fable', said: LIMIT }, now);
+  assert.equal(kept.until, Date.UTC(2026, 11, 21, 9, 0));
+  assert.equal(knownLimits(file, 'claude:', now).length, 1);
+  assert.equal(knownLimits(file, 'codex:', now).length, 0, 'another account is not limited');
+  assert.equal(knownLimits(file, 'claude:', Date.UTC(2026, 11, 21, 9, 1)).length, 0, 'gone once it resets');
+
+  // A limit that holds now: the run starts on Opus, never on Fable.
+  rememberLimit(file, { account: 'claude:', name: 'fable', said: 'You\'ve hit your Fable limit', until: Date.now() + 3600_000 });
+  const used: string[] = [];
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', limitsFile: file,
+    config: resolveConfig({ ...base, agents: [{ id: 'a', type: 'claude', model: 'auto' }, { id: 'b', type: 'custom', command: 'x' }] }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        used.push(`${phase} ${req.model}`);
+        if (phase === 'propose') fix(req.cwd, 'add', 'sub', 'mul');
+        return ok(phase === 'propose' ? 'report a' : json({ best: 'a', approve: true }));
+      },
+      b: (phase, req) => {
+        if (phase === 'propose') fix(req.cwd, 'add');
+        return ok(phase === 'propose' ? 'report b' : json({ best: 'a', approve: true }));
+      },
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.ok(!used.some((u) => u.endsWith(' fable')), used.join(', '));
+  assert.ok(used.includes('propose opus'), used.join(', '));
+  assert.equal(state.log.filter((l) => /Fable is at its limit on this account until/.test(l.text)).length, 1);
+  await removeSandboxes(state.sandboxRoot);
+});
+
+test('large files are kept out of a copy\'s record and its patch, named instead, and survive a restore', async () => {
+  const ws = makeRepo();
+  fs.mkdirSync(path.join(ws, 'data'));
+  // Sparse: large to look at, nothing on disk.
+  fs.closeSync(fs.openSync(path.join(ws, 'data', 'set.bin'), 'w'));
+  fs.truncateSync(path.join(ws, 'data', 'set.bin'), 60 * 1024 * 1024);
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-big-')), 'a');
+  await createSandbox({ workspace: ws, dir, base: 'working', link: [] });
+  const inCopy = fs.lstatSync(path.join(dir, 'data', 'set.bin'));
+  assert.ok(inCopy.isSymbolicLink() || inCopy.size === 60 * 1024 * 1024, 'cloned, or linked to the project\'s file');
+  const stored = sh(dir, 'git', 'count-objects', '-v');
+  assert.ok(Number(/size-pack: (\d+)/.exec(stored)?.[1] ?? 0) + Number(/size: (\d+)/.exec(stored)?.[1] ?? 0) < 5000, `the large file is not stored again: ${stored}`);
+
+  fs.writeFileSync(path.join(dir, 'calc.js'), CALC.replace('a - b', 'a + b'));
+  fs.closeSync(fs.openSync(path.join(dir, 'model.ckpt'), 'w'));
+  fs.truncateSync(path.join(dir, 'model.ckpt'), 70 * 1024 * 1024);
+  const snap = await snapshot(dir, 'round 0');
+  assert.deepEqual(snap.changedFiles, ['calc.js']);
+  assert.deepEqual(snap.big.map((b) => b.rel), ['model.ckpt']);
+  assert.ok(snap.patch.length < 10_000, 'the checkpoint is not in the patch');
+  assert.equal(await hasChanges(dir), false, 'a large file left out does not read as a change');
+  fs.writeFileSync(path.join(dir, 'scratch.txt'), 'x');
+  await discardChanges(dir);
+  assert.ok(fs.existsSync(path.join(dir, 'model.ckpt')), 'a restore keeps the large file');
+  assert.ok(!fs.existsSync(path.join(dir, 'scratch.txt')));
+  await removeSandboxes(path.dirname(dir));
+});
+
+test('only the latest copies are kept: older runs lose their copies, never their record, and a copy in use stays', async () => {
+  const runs = runsDir();
+  const sandboxes = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-prune-'));
+  const make = (id: string, startedAt: number, extra: Record<string, unknown> = {}): string => {
+    const root = path.join(sandboxes, id);
+    fs.mkdirSync(path.join(root, 'a'), { recursive: true });
+    fs.mkdirSync(path.join(runs, id), { recursive: true });
+    fs.writeFileSync(path.join(runs, id, 'state.json'), JSON.stringify({ id, startedAt, status: 'done', sandboxRoot: root, ...extra }));
+    return root;
+  };
+  const old1 = make('r1', 1);
+  const old2 = make('r2', 2);
+  const followed = make('r3', 3);
+  const followUp = make('r4', 4, { parent: 'r3' });
+  const recent = [make('r5', 5), make('r6', 6)];
+  const talk = make('r7', 7, { copies: { a: path.join(old1, 'a') } });
+  const removed = await pruneCopies(runs, 3);
+  // Kept: the three newest conversations (r7, r6, r5) and the copy r7 carries on in. The r3 → r4
+  // conversation is the fourth newest: both its runs lose their copies.
+  assert.deepEqual(removed.sort(), [old2, followed, followUp].sort());
+  for (const keep of [old1, ...recent, talk]) assert.ok(fs.existsSync(keep), keep);
+  assert.ok(fs.existsSync(path.join(runs, 'r2', 'state.json')), 'the run itself is kept');
+  // Busy: a process works in it.
+  if (process.platform === 'linux') assert.equal(busyRoots()(process.cwd()), true);
+});
+
+test('the talk server: one agent says something, the other hears it once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-chat-'));
+  const team = JSON.stringify([{ id: 'claude', label: 'Claude' }, { id: 'codex', label: 'Codex' }]);
+  const server = path.join(__dirname, '..', 'engine', 'talkserver.js');
+  // One MCP session over stdio, as an agent's tool starts it: a request a line, an answer a line.
+  const session = (me: string, calls: { method: string; params?: unknown }[]): Promise<{ result?: { tools?: { name: string }[]; content?: { text: string }[] } }[]> =>
+    new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, [server, dir, me, team]);
+      let out = '';
+      p.stdout.on('data', (c) => (out += c));
+      p.on('error', reject);
+      p.on('close', () => resolve(out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))));
+      p.stdin.write(calls.map((c, i) => JSON.stringify({ jsonrpc: '2.0', id: i + 1, ...c })).join('\n') + '\n');
+      setTimeout(() => p.stdin.end(), 700);
+    });
+  const said = await session('claude', [
+    { method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { method: 'tools/list' },
+    { method: 'tools/call', params: { name: 'say', arguments: { to: 'Codex', message: 'I take the parser; you take the writer?' } } },
+    { method: 'tools/call', params: { name: 'say', arguments: { to: 'nobody', message: 'x' } } },
+  ]);
+  assert.deepEqual(said[1].result?.tools?.map((t) => t.name), ['say', 'listen']);
+  assert.match(said[2].result?.content?.[0].text ?? '', /^Said to Codex\./);
+  assert.match(said[3].result?.content?.[0].text ?? '', /Nobody called "nobody"/);
+  assert.deepEqual(readChat(dir).map((m) => [m.from, m.to, m.text]), [['claude', 'codex', 'I take the parser; you take the writer?']]);
+
+  const heard = await session('codex', [
+    { method: 'tools/call', params: { name: 'listen', arguments: {} } },
+    { method: 'tools/call', params: { name: 'listen', arguments: {} } },
+  ]);
+  assert.equal(heard[0].result?.content?.[0].text, 'Claude: I take the parser; you take the writer?');
+  assert.match(heard[1].result?.content?.[0].text ?? '', /^Nothing new/, 'nothing is heard twice');
+  assert.equal(unheard(dir, 'claude').length, 0, 'nobody hears what it said itself');
+});
+
+test('talk while working: the agents get the line, and a message reaches a working agent at once', async () => {
+  const ws = makeRepo();
+  const heard: string[] = [];
+  let chatDir = '';
+  let gotIt: () => void = () => {};
+  const arrived = new Promise<void>((r) => (gotIt = r));
+  const talks: Record<string, string | undefined> = {};
+  const arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, judge: null, liveTalk: true }),
+    agentFactory: factory({
+      a: async (phase, req) => {
+        if (phase !== 'propose') return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+        talks.a = req.talk?.args[2];
+        assert.match(req.prompt, /# Talk to the others while you work/);
+        chatDir = req.talk!.args[1];
+        post(chatDir, { from: 'a', to: 'b', text: 'The bug is in all three operators.' });
+        await Promise.race([arrived, new Promise((r) => setTimeout(r, 5000))]);
+        fix(req.cwd, 'add', 'sub', 'mul');
+        return ok('## Approach\nfixed all');
+      },
+      b: async (phase, req) => {
+        if (phase !== 'propose') return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+        talks.b = req.talk?.args[2];
+        req.live?.((text) => { heard.push(text); gotIt(); return true; });
+        await Promise.race([arrived, new Promise((r) => setTimeout(r, 5000))]);
+        fix(req.cwd, 'add', 'sub', 'mul');
+        return ok('## Approach\nfixed all');
+      },
+    }),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(talks, { a: 'a', b: 'b' }, 'each agent speaks as itself');
+  assert.equal(heard.length, 1);
+  assert.match(heard[0], /\[a says to you, while you both work\]\n\nThe bug is in all three operators\./);
+  assert.deepEqual(state.chat?.map((m) => [m.from, m.to]), [['a', 'b']]);
+  assert.equal(unheard(chatDir, 'b').length, 0, 'what reached the turn is not heard again by listening');
+
+  // Off: no line, and the prompt says the others work independently.
+  const quiet: (string | undefined)[] = [];
+  const off = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...base, judge: null, liveTalk: false }),
+    agentFactory: factory({
+      a: (phase, req) => { if (phase === 'propose') { quiet.push(req.talk?.command); assert.match(req.prompt, /work independently/); fix(req.cwd, 'add', 'sub', 'mul'); } return ok(json({ best: 'a', approve: true, blocking: [], comments: '' })); },
+      b: (phase, req) => { if (phase === 'propose') { quiet.push(req.talk?.command); fix(req.cwd, 'add', 'sub', 'mul'); } return ok(json({ best: 'a', approve: true, blocking: [], comments: '' })); },
+    }),
+  });
+  assert.equal((await off.run()).status, 'done');
+  assert.deepEqual(quiet, [undefined, undefined]);
 });

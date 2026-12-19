@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import { createAgent } from './agents';
 import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
+import { knownLimits, rememberLimit, type KnownLimit } from './limits';
+import { markSeen, readChat, type Mate } from './talkserver';
 import { tail } from './proc';
 import {
   answerPrompt, handPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
@@ -21,7 +23,7 @@ import type {
   Attached,
   Attachment,
   Agent, AgentConfig, LiveOptions, Ranking, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
-  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnRequest, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
 export interface ArenaOptions {
@@ -33,6 +35,11 @@ export interface ArenaOptions {
   runId?: string;
   /** Replaces the real agent CLIs (tests). */
   agentFactory?: AgentFactory;
+  /**
+   * Where limits of one model are remembered between runs (`defaultLimitsFile()`), so a run does not
+   * start on a model an earlier run found at its limit. Left out: nothing is remembered.
+   */
+  limitsFile?: string;
   /** What came before in the same conversation; given to every agent along with the prompt. */
   context?: string;
   /** Id of the run this one follows up on. */
@@ -178,6 +185,12 @@ export class Arena extends EventEmitter {
   private readonly ownSubagents = new Set<string>();
   /** Per account: the models that reached a limit of their own in this run (lower-case names). */
   private readonly limited = new Map<string, string[]>();
+  private readonly limitsFile: string | undefined;
+  /** Where the agents' line to each other keeps what was said (`talkserver`). */
+  private readonly chatDir: string;
+  /** Messages of that line already taken into the run. */
+  private readonly chatSeen = new Set<string>();
+  private chatTimer: NodeJS.Timeout | undefined;
   /** Proposals tested while the others still worked, and not changed since: the test step does not run them again. */
   private readonly early = new Set<Candidate>();
   /** How many questions were settled before the reviews: what is settled after them may bear on the merge. */
@@ -247,6 +260,7 @@ export class Arena extends EventEmitter {
     this.attachments = opts.attachments ?? [];
     this.talking = opts.talk === true;
     this.to = opts.to;
+    this.limitsFile = opts.limitsFile;
     this.carry = { copies: opts.carry?.copies ?? {}, sessions: opts.carry?.sessions ?? {} };
     for (const [key, session] of Object.entries(this.carry.sessions)) this.sessions.set(key, session);
     for (const [session, t] of Object.entries(opts.carry?.sessionTotals ?? {})) this.totals.set(session, t);
@@ -305,7 +319,9 @@ export class Arena extends EventEmitter {
       labels: Object.fromEntries(all.map((a) => [a.id, agentLabel(a)])),
       clarifications: this.state.clarifications,
       talk: this.state.talk!,
+      liveTalk: this.config.liveTalk && this.contestants.length > 1,
     };
+    this.chatDir = path.join(this.state.runDir, 'chat');
     for (const dir of ['transcripts', 'patches', 'tests', 'turns', 'scratch']) {
       fs.mkdirSync(path.join(this.state.runDir, dir), { recursive: true });
     }
@@ -826,7 +842,7 @@ export class Arena extends EventEmitter {
   /** The settings that can change while the run goes on, as they stand now. */
   options(): LiveOptions {
     const c = this.config;
-    return { ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch };
+    return { ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, liveTalk: c.liveTalk, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch };
   }
 
   setOptions(o: LiveOptions): string[] {
@@ -851,6 +867,11 @@ export class Arena extends EventEmitter {
     if (typeof o.peerVote === 'boolean' && o.peerVote !== c.peerVote) {
       c.peerVote = o.peerVote;
       said.push(o.peerVote ? 'the agents rank every result at the end' : 'the agents do not rank the results');
+    }
+    if (typeof o.liveTalk === 'boolean' && o.liveTalk !== c.liveTalk) {
+      c.liveTalk = o.liveTalk;
+      this.ctx.liveTalk = o.liveTalk && this.contestants.length > 1;
+      said.push(o.liveTalk ? 'the agents can talk to each other while they work' : 'the agents do not talk to each other while they work');
     }
     if (typeof o.subagents === 'boolean' && o.subagents !== c.subagents) {
       c.subagents = o.subagents;
@@ -982,6 +1003,7 @@ export class Arena extends EventEmitter {
           onNotice: (text) => {
             if (!this.state.log.some((l) => l.text === text)) this.log('info', text);
           },
+          talk: look ? undefined : this.talkFor(agentId),
           // A step of the run can be handed a message while it goes on; an answer beside the run is one already.
           live: beside
             ? undefined
@@ -1227,7 +1249,7 @@ export class Arena extends EventEmitter {
     });
     const result = await this.turnNow(looker, 'watch', `looking at what ${name} is doing`, prompt, dir, true, true, {
       signal,
-      timeoutMs: Math.min(this.config.limits.agentTimeoutSec, LOOK_TIMEOUT_SEC) * 1000,
+      timeoutMs: Math.min(this.config.limits.agentTimeoutSec || LOOK_TIMEOUT_SEC, LOOK_TIMEOUT_SEC) * 1000,
     });
     if (signal.aborted) return;
     if (!result.ok) {
@@ -1286,7 +1308,7 @@ export class Arena extends EventEmitter {
 
   /** An account has used up what its plan allows: said once, and nothing more is asked of its seats in this run. */
   /** A limit that is one model's: that model is set aside for every seat on the account, and each moves to another. */
-  private modelOut(of: AgentConfig, name: string, said: string): void {
+  private modelOut(of: AgentConfig, name: string, said: string, known?: KnownLimit): void {
     const account = accountOf(of);
     const names = this.limited.get(account) ?? [];
     if (names.includes(name)) return;
@@ -1299,7 +1321,72 @@ export class Arena extends EventEmitter {
       for (const c of Object.values(a.config.tiers ?? {})) if (c && limitNames(name, c) && !refused.some((r) => r.model === c.model)) refused.push(c);
     }
     const model = name.charAt(0).toUpperCase() + name.slice(1);
-    this.log('warn', `${model} has reached its limit on this account (${said.trim()}). Seats that use it switch to another model for the rest of the run; nothing else changes.`);
+    const when = (t: number): string => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    if (known) {
+      this.log('info', `${model} is at its limit on this account until ${when(known.until)}, as an earlier run found. Seats that would use it use another model until then.`);
+      return;
+    }
+    const kept = this.limitsFile ? rememberLimit(this.limitsFile, { account, name, said: said.trim() }) : undefined;
+    this.log('warn', `${model} has reached its limit on this account (${said.trim()}). Seats that use it switch to another model${kept ? `, in later runs too, until ${when(kept.until)}` : ' for the rest of the run'}; nothing else changes.`);
+  }
+
+  /**
+   * The agents' line to each other for a contestant's turn: the `talkserver`, with the agents that
+   * work beside it. Every turn of the run gets it, so the tools of a session stay the same.
+   */
+  private talkFor(agentId: string): TurnRequest['talk'] {
+    if (!this.config.liveTalk || this.contestants.length < 2 || !this.contestants.some((a) => a.id === agentId)) return undefined;
+    const team: Mate[] = this.contestants.map((a) => ({ id: a.id, label: this.ctx.labels[a.id] ?? a.id }));
+    return {
+      // Inside VS Code this is its own runtime, which runs as plain Node with this set.
+      command: process.execPath,
+      args: [path.join(__dirname, 'talkserver.js'), this.chatDir, agentId, JSON.stringify(team)],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    };
+  }
+
+  /** Follow what the agents say to each other, for as long as the run goes on. */
+  private followChat(): void {
+    if (this.contestants.length < 2) return;
+    fs.mkdirSync(this.chatDir, { recursive: true });
+    this.chatTimer = setInterval(() => this.readChat(), 400);
+    this.chatTimer.unref();
+  }
+
+  /**
+   * New messages on the agents' line: into the run, into the lane of whoever said it, and into the
+   * running turn of whoever it is for, at once, when that turn can take a message. An agent whose
+   * turn cannot (or that is between turns) hears it when it next listens.
+   */
+  private readChat(): void {
+    const fresh = readChat(this.chatDir).filter((m) => !this.chatSeen.has(m.id));
+    if (!fresh.length) return;
+    const name = (id: string): string => (id === 'all' ? 'everyone' : (this.ctx.labels[id] ?? id));
+    for (const m of fresh) {
+      this.chatSeen.add(m.id);
+      (this.state.chat ??= []).push(m);
+      this.stream(m.from, 'info', `To ${name(m.to)}: ${m.text}`);
+      const to = m.to === 'all' ? this.contestants.map((a) => a.id).filter((id) => id !== m.from) : [m.to];
+      for (const id of to) {
+        const put = this.live.get(id);
+        if (!put) continue;
+        const text = `[${name(m.from)} says${m.to === 'all' ? ' to everyone' : ' to you'}, while you both work]\n\n${m.text}\n\n(If it needs an answer, answer with the arena \`say\` tool, then go on with your work.)`;
+        if (put(text)) markSeen(this.chatDir, id, [m.id]);
+      }
+    }
+    this.changed();
+  }
+
+  /** Limits of one model that an earlier run met and that have not reset yet: those models are set aside from the start. */
+  private knownLimits(): void {
+    if (!this.limitsFile) return;
+    const done = new Set<string>();
+    for (const a of this.agents.values()) {
+      const account = accountOf(a.config);
+      if (done.has(account)) continue;
+      done.add(account);
+      for (const l of knownLimits(this.limitsFile, account)) this.modelOut(a.config, l.name, l.said, l);
+    }
   }
 
   /** What stops this model being used on this seat's account, if a limit of its own was reached. */
@@ -1381,6 +1468,8 @@ export class Arena extends EventEmitter {
   }
 
   async run(): Promise<RunState> {
+    this.knownLimits();
+    this.followChat();
     this.changed();
     let status: RunState['status'] = 'done';
     try {
@@ -1395,6 +1484,8 @@ export class Arena extends EventEmitter {
     }
     // The steps are over. No new message is taken; the ones already sent get their answer first.
     this.closing = true;
+    if (this.chatTimer) clearInterval(this.chatTimer);
+    this.readChat();
     while (this.answering.size) await Promise.allSettled([...this.answering]);
     this.state.status = status;
     this.state.endedAt = Date.now();
@@ -1668,6 +1759,11 @@ export class Arena extends EventEmitter {
       c.insertions = snap.insertions;
       c.deletions = snap.deletions;
       this.stream(c.author, 'info', `${c.id} recorded: ${c.changedFiles.length} file${c.changedFiles.length === 1 ? '' : 's'} changed, +${c.insertions} -${c.deletions}`);
+      if (snap.big.length) {
+        const gb = (n: number): string => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.round(n / 1024 ** 2)} MB`);
+        const list = snap.big.slice(0, 8).map((b) => `${b.rel} (${gb(b.size)}) at ${b.at}`).join('; ');
+        this.log('info', `${this.ctx.labels[c.author] ?? c.author} wrote ${snap.big.length} large file${snap.big.length === 1 ? '' : 's'} that ${snap.big.length === 1 ? 'is' : 'are'} not part of its result, so ${snap.big.length === 1 ? 'it is' : 'they are'} not stored again: ${list}${snap.big.length > 8 ? `, and ${snap.big.length - 8} more` : ''}. Copy what you want to keep before deleting the run.`);
+      }
     } else if (await discardChanges(c.sandbox)) {
       this.stream(c.author, 'info', 'Files changed during a read-only turn were restored.');
     }

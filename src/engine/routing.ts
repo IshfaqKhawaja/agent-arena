@@ -105,12 +105,24 @@ export function fallbackFor(a: AgentConfig, job: Job, routing: Record<Job, Tier>
   return found && a.effort ? { tier: found.tier, choice: { ...found.choice, effort: a.effort } } : found;
 }
 
+/**
+ * The model that stands in for one the account refuses, before a weaker strength is taken: a seat
+ * whose strong model is Fable gets Opus while Fable is at its limit, not Sonnet.
+ */
+const STAND_INS: Record<string, ModelChoice> = {
+  fable: { model: 'opus', label: CLAUDE_NAMES.opus },
+};
+
 function nearest(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: ModelChoice[]): { tier: Tier; choice: ModelChoice } | undefined {
   const want = TIERS.indexOf(routing[job] ?? DEFAULT_ROUTING[job]);
   const order = [...TIERS.slice(want), ...TIERS.slice(0, want).reverse()];
+  const free = (c: ModelChoice): boolean => !refused.some((r) => r.model === c.model);
   for (const tier of order) {
     const choice = a.tiers![tier];
-    if (choice && !refused.some((r) => r.model === choice.model)) return { tier, choice };
+    if (!choice) continue;
+    if (free(choice)) return { tier, choice };
+    const stand = STAND_INS[choice.model];
+    if (a.type === 'claude' && stand && free(stand)) return { tier, choice: { ...stand, effort: choice.effort } };
   }
   return undefined;
 }

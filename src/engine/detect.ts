@@ -148,6 +148,19 @@ const CLAUDE_MODELS: ModelOption[] = [
 ];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+/** Claude's models, Default naming the model set in Claude Code's own settings. */
+function claudeModels(): ModelOption[] {
+  let set: string | undefined;
+  try {
+    const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+    const m = (JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) as { model?: unknown }).model;
+    if (typeof m === 'string' && m) set = CLAUDE_NAMES[m] ?? m;
+  } catch {
+    set = undefined;
+  }
+  return CLAUDE_MODELS.map((m) => (m.id === '' && set ? { ...m, note: `your Claude Code setting, ${set}` } : m));
+}
+
 /** VS Code started from the desktop often lacks the shell's PATH, so the usual install folders are searched too. */
 function searchDirs(): string[] {
   const home = os.homedir();
@@ -214,30 +227,61 @@ async function codexModels(command: string): Promise<{ models: ModelOption[]; de
   const models: ModelOption[] = [{ id: '', label: 'Default', note: 'your Codex setting' }];
   let defaultModel = '';
   let note: string | undefined;
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  // The catalog as this Codex sees it for this account. An older Codex has no `debug models`: the
+  // catalog it last fetched is in its cache.
+  let list: Record<string, unknown>[] = [];
   const r = await run(command, ['debug', 'models'], { timeoutMs: 20000, maxBuffer: 16 * 1024 * 1024 });
-  if (r.code !== 0) return { models, defaultModel };
+  const read = (text: string): Record<string, unknown>[] => {
+    const data = JSON.parse(text) as { models?: unknown[] } | unknown[];
+    return (Array.isArray(data) ? data : (data.models ?? [])) as Record<string, unknown>[];
+  };
   try {
-    const data = JSON.parse(r.stdout) as { models?: unknown[] } | unknown[];
-    const list = (Array.isArray(data) ? data : (data.models ?? [])) as Record<string, unknown>[];
+    if (r.code === 0) list = read(r.stdout);
+  } catch {
+    list = [];
+  }
+  if (!list.length) {
+    try {
+      list = read(fs.readFileSync(path.join(home, 'models_cache.json'), 'utf8'));
+    } catch {
+      list = [];
+    }
+  }
+  try {
     const slugs = new Set<string>();
-    for (const m of list) {
+    const listed: ModelOption[] = [];
+    const more: ModelOption[] = [];
+    const sorted = [...list].sort((a, b) => (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    for (const m of sorted) {
       const slug = typeof m.slug === 'string' ? m.slug : undefined;
       if (!slug) continue;
       slugs.add(slug);
-      if (m.visibility !== 'list') continue;
+      // Codex's own helpers (the reviewer that approves commands): not a model to work with.
+      if (/^codex-auto-/.test(slug)) continue;
       const levels = Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : [];
       const efforts = levels
         .map((l) => (typeof l === 'string' ? l : (l as { effort?: string }).effort))
         .filter((e): e is string => typeof e === 'string');
-      models.push({ id: slug, label: typeof m.display_name === 'string' ? m.display_name : slug, efforts });
+      const label = typeof m.display_name === 'string' ? m.display_name : slug;
+      if (m.visibility === 'list') listed.push({ id: slug, label, efforts });
+      // Codex leaves these out of its own picker (older or preview models), yet runs them when named.
+      else if (m.supported_in_api !== false) more.push({ id: slug, label, efforts, note: 'not in Codex\'s own list' });
     }
+    models.push(...listed, ...more);
     // A default the account cannot use fails every non-interactive run: preselect one that is offered.
-    const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const configured = /^model\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'))?.[1];
-    if (configured && !slugs.has(configured) && models.length > 1) {
+    let configured: string | undefined;
+    try {
+      configured = /^model\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(home, 'config.toml'), 'utf8'))?.[1];
+    } catch {
+      configured = undefined;
+    }
+    if (configured && slugs.size && !slugs.has(configured) && models.length > 1) {
       models[0] = { id: '', label: 'Default', note: `your Codex setting, ${configured}, does not work with this account`, unusable: true };
       defaultModel = models[1].id;
       note = `The default model in the Codex config (${configured}) is not in this account's model list, so ${models[1].label} is preselected.`;
+    } else if (configured) {
+      models[0] = { id: '', label: 'Default', note: `your Codex setting, ${configured}` };
     }
   } catch {
     /* an unreadable catalog leaves the default only */
@@ -256,22 +300,32 @@ export async function detect(extensions: InstalledExtension[] = scanExtensionFol
       const dir = k.extension && extensionDir(extensions, k.extension.id);
       const bundled = dir && k.extension?.find(dir);
       if (bundled) candidates.push({ command: bundled, source: `VS Code extension ${k.extension!.id}` });
+      // The newest copy wins: an old command on the PATH next to a current one bundled with the
+      // editor's extension would offer only the models of its day.
+      const working: { command: string; source: string; version: string }[] = [];
       for (const c of candidates) {
         const version = await versionOf(c.command);
-        if (!version) continue;
+        if (version) working.push({ ...c, version });
+      }
+      const newer = (a: string, b: string): number => b.localeCompare(a, undefined, { numeric: true });
+      working.sort((a, b) => newer(a.version, b.version));
+      for (const c of working.slice(0, 1)) {
+        const version = c.version;
+        const passed = working.find((w) => w.source === 'PATH' && w.command !== c.command && newer(w.version, version) > 0);
         const base: Provider = {
           id: k.id, label: k.label, type: k.type, command: c.command, version, source: c.source,
           models: [{ id: '', label: 'Default' }], defaultModel: '', efforts: [], verified: k.verified,
-          note: k.note, template: k.template, modelFlag: k.modelFlag,
+          note: passed ? [k.note, `Using the copy bundled with the VS Code extension (${version}): the ${path.basename(passed.command)} on your PATH is older (${passed.version}).`].filter(Boolean).join(' ') : k.note,
+          template: k.template, modelFlag: k.modelFlag,
         };
-        if (k.type === 'claude') return { ...base, models: CLAUDE_MODELS, efforts: CLAUDE_EFFORTS, tiers: tiersFor('claude') };
+        if (k.type === 'claude') return { ...base, models: claudeModels(), efforts: CLAUDE_EFFORTS, tiers: tiersFor('claude') };
         if (k.type === 'codex') {
           const m = await codexModels(c.command);
           const efforts = [...new Set(m.models.flatMap((x) => x.efforts ?? []))];
           // Auto varies the effort of the model a plain Codex seat would use.
           const own = m.models.find((x) => x.id === m.defaultModel)?.efforts ?? efforts;
           const name = m.models.find((x) => x.id === m.defaultModel && x.id)?.label;
-          return { ...base, models: m.models, defaultModel: m.defaultModel, efforts, note: m.note, tiers: tiersFor('codex', m.defaultModel, own, name) };
+          return { ...base, models: m.models, defaultModel: m.defaultModel, efforts, note: [base.note, m.note].filter(Boolean).join(' ') || undefined, tiers: tiersFor('codex', m.defaultModel, own, name) };
         }
         return base;
       }
@@ -335,6 +389,9 @@ export function agentFor(p: Provider, entry: RosterEntry, taken: Set<string>, ro
 export function autoRoster(d: Detection): { agents: RosterEntry[]; judge: RosterEntry | null } {
   const usable = d.providers.filter((p) => p.verified);
   const pick = usable.length ? usable : d.providers;
-  const agents = pick.map((p) => ({ provider: p.id, model: p.tiers ? 'auto' : p.defaultModel, effort: '' }));
-  return { agents, judge: agents[0] ? { ...agents[0] } : null };
+  // Each agent as you run it yourself: the model and effort set in the tool. The judge, which is
+  // Agent Arena's own, picks a model for each of its steps.
+  const agents = pick.map((p) => ({ provider: p.id, model: p.defaultModel, effort: '' }));
+  const first = pick[0];
+  return { agents, judge: first ? { provider: first.id, model: first.tiers ? 'auto' : first.defaultModel, effort: '' } : null };
 }

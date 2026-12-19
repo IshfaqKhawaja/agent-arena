@@ -522,3 +522,14 @@ input.askown:focus { outline: none; border-color: var(--accent); }
 /* The conversation with the team scrolls inside its own window, newest message at the bottom. */
 .chatbox .chat { max-height: 36vh; overflow-y: auto; padding-right: 4px; scrollbar-gutter: stable; }
 .card.talk .talkthread { max-height: 46vh; overflow-y: auto; padding-right: 4px; scrollbar-gutter: stable; }
+
+/* 0.15: the result is the newest message — last in the page, right above the message box, and the one that stands out. */
+.result:empty { display: none; }
+.result { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.result > .card.verdict { border: 1px solid var(--good); border-left-width: 4px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 14%, transparent), 0 6px 20px rgba(0,0,0,.18); background: color-mix(in srgb, var(--good) 5%, var(--vscode-editor-background, transparent)); }
+.result > .card.verdict h2 { font-size: 1.35em; }
+.result > .card.verdict .answer { font-size: 1.04em; }
+.result > .card.verdict.pick { border-color: var(--vscode-focusBorder, #0078d4); box-shadow: 0 0 0 3px color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 14%, transparent), 0 6px 20px rgba(0,0,0,.18); background: transparent; }
+.result > .bubble.them { border: 1px solid var(--vscode-focusBorder, #0078d4); border-left-width: 4px; padding: 14px 18px; font-size: 1.04em; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+.result > .card.bad { border-left-width: 4px; }
+.card.talk.live .talkthread { max-height: 40vh; }

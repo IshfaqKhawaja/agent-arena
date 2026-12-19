@@ -2,8 +2,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  BASE_TAG, GIT_ID, ORIGIN_TAG, createShared, gitDirOf, layersWork, recordShared, runInView, sharedAt, sharedDiscard, sharedGit,
+  BASE_TAG, BIG_FILE, GIT_ID, ORIGIN_TAG, createShared, gitDirOf, layersWork, recordShared, runInView, sharedAt, sharedDiscard, sharedGit,
   sharedHasChanges, sharedPath, sharedTouched, sharedPlace, wipe,
+  type BigFile,
 } from './layers';
 import { run, tail, type RunOpts, type RunResult } from './proc';
 
@@ -74,7 +75,7 @@ export function placeIn(dir: string, rel: string, data: string): string {
   return p;
 }
 
-async function gitOk(dir: string, args: string[], what: string, opts: { maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+async function gitOk(dir: string, args: string[], what: string, opts: { maxBuffer?: number; env?: NodeJS.ProcessEnv; input?: string } = {}): Promise<string> {
   const r = await git(dir, args, opts);
   if (r.error || r.code !== 0) throw new Error(`${what} failed: ${tail(r.stderr || r.error || r.stdout, 600).trim()}`);
   return r.stdout;
@@ -124,8 +125,72 @@ async function copyEntry(src: string, dst: string, madeDirs: Set<string>): Promi
       filter: (s) => path.basename(s) !== '.git',
     });
   } else if (st.isFile()) {
+    if (st.size > BIG_FILE) {
+      // A large file (a dataset, a checkpoint) is not copied for every agent. Where the file system
+      // can clone it, the clone costs no space and is the agent's own; elsewhere the copy holds a
+      // link to the project's file, which the agents are told to read and never write.
+      try {
+        await fs.promises.copyFile(src, dst, fs.constants.COPYFILE_FICLONE_FORCE);
+      } catch {
+        await fs.promises.symlink(src, dst);
+      }
+      return;
+    }
     await fs.promises.copyFile(src, dst, fs.constants.COPYFILE_FICLONE);
   }
+}
+
+/** A folder that is not a git repository, copied file by file so that large files are cloned or linked. */
+async function copyTree(src: string, dst: string, skip: (name: string) => boolean): Promise<void> {
+  const files: string[] = [];
+  const walk = (rel: string): void => {
+    let names: fs.Dirent[];
+    try {
+      names = fs.readdirSync(path.join(src, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of names) {
+      if (skip(d.name)) continue;
+      const r = rel ? path.join(rel, d.name) : d.name;
+      if (d.isDirectory()) walk(r);
+      else files.push(r);
+    }
+  };
+  walk('');
+  const made = new Set<string>();
+  await fs.promises.mkdir(dst, { recursive: true });
+  await pool(files, 32, (rel) => copyEntry(path.join(src, rel), path.join(dst, rel), made));
+}
+
+/**
+ * Record everything in a copy except large files: those would be stored again in its repository
+ * and in every patch. Returns the large files left out.
+ */
+async function addAll(dir: string, what: string): Promise<BigFile[]> {
+  const room = { maxBuffer: 256 * 1024 * 1024 };
+  const list = async (flag: string): Promise<string[]> => (await gitOk(dir, ['ls-files', flag, '--exclude-standard', '-z'], what, room)).split('\0').filter(Boolean);
+  const large = (rel: string): BigFile | undefined => {
+    try {
+      const st = fs.lstatSync(path.join(dir, rel));
+      return st.isFile() && st.size > BIG_FILE ? { rel, size: st.size, at: path.join(dir, rel) } : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const untracked = (await list('-o')).map(large).filter((b): b is BigFile => !!b);
+  const tracked = [...new Set(await list('-m'))].map(large).filter((b): b is BigFile => !!b);
+  // A new large file is ignored from now on: restoring the copy then keeps it, and the copy does not read as changed.
+  if (untracked.length) {
+    const file = path.join(dir, '.git', 'info', 'exclude');
+    const had = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    const lines = untracked.filter((b) => !b.rel.includes('\n')).map((b) => '/' + b.rel.replace(/([*?[\\])/g, '\\$1')).filter((l) => !had.split('\n').includes(l));
+    if (lines.length) fs.appendFileSync(file, (had && !had.endsWith('\n') ? '\n' : '') + lines.join('\n') + '\n');
+  }
+  // A large file the project tracks keeps its recorded version.
+  const spec = ['.', ...tracked.map((b) => `:(exclude,literal)${b.rel}`)];
+  await gitOk(dir, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], what, { input: spec.join('\0') + '\0' });
+  return [...untracked, ...tracked];
 }
 
 async function copyWorkingTree(workspace: string, dir: string): Promise<void> {
@@ -146,11 +211,7 @@ async function copyRef(workspace: string, dir: string, ref: string): Promise<voi
 }
 
 async function copyPlainFolder(workspace: string, dir: string): Promise<void> {
-  await fs.promises.cp(workspace, dir, {
-    recursive: true,
-    verbatimSymlinks: true,
-    filter: (s) => !SKIP_WITHOUT_GIT.has(path.basename(s)),
-  });
+  await copyTree(workspace, dir, (name) => SKIP_WITHOUT_GIT.has(name));
 }
 
 interface History {
@@ -304,7 +365,7 @@ export async function createSandbox(o: SandboxOptions): Promise<void> {
   if (!onHistory) await gitOk(dir, ['init', '-q'], 'git init');
   await fs.promises.mkdir(path.join(dir, '.git', 'info'), { recursive: true });
   await fs.promises.writeFile(path.join(dir, '.git', 'info', 'exclude'), excluded.join('\n') + '\n');
-  await gitOk(dir, ['add', '-A'], 'Recording the base');
+  await addAll(dir, 'Recording the base');
   await gitOk(dir, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'arena base'], 'Recording the base');
   await gitOk(dir, ['tag', '-f', BASE_TAG], 'Tagging the base');
 }
@@ -316,7 +377,7 @@ export async function markBase(dir: string): Promise<void> {
     await recordShared(dir, s, 'arena base (after setup)', true);
     return;
   }
-  await gitOk(dir, ['add', '-A'], 'Recording the base');
+  await addAll(dir, 'Recording the base');
   await gitOk(dir, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'arena base (after setup)'], 'Recording the base');
   await gitOk(dir, ['tag', '-f', BASE_TAG], 'Tagging the base');
 }
@@ -328,9 +389,11 @@ export interface Snapshot {
   changedFiles: string[];
   insertions: number;
   deletions: number;
+  /** Large files the agent wrote: left out of the patch, still on disk. */
+  big: BigFile[];
 }
 
-function counted(commit: string, patch: string, numstat: string): Snapshot {
+function counted(commit: string, patch: string, numstat: string, big: BigFile[]): Snapshot {
   const changedFiles: string[] = [];
   let insertions = 0;
   let deletions = 0;
@@ -341,7 +404,7 @@ function counted(commit: string, patch: string, numstat: string): Snapshot {
     insertions += m[1] === '-' ? 0 : Number(m[1]);
     deletions += m[2] === '-' ? 0 : Number(m[2]);
   }
-  return { commit, patch, changedFiles, insertions, deletions };
+  return { commit, patch, changedFiles, insertions, deletions, big };
 }
 
 /** Commit whatever the agent left in its sandbox and return it as one patch against the base. */
@@ -349,15 +412,15 @@ export async function snapshot(dir: string, label: string): Promise<Snapshot> {
   const s = sharedAt(dir);
   if (s) {
     const r = await recordShared(dir, s, label);
-    return counted(r.commit, r.patch, r.numstat);
+    return counted(r.commit, r.patch, r.numstat, r.big);
   }
-  await gitOk(dir, ['add', '-A'], 'Recording changes');
+  const big = await addAll(dir, 'Recording changes');
   await gitOk(dir, ['commit', '-q', '--allow-empty', '--no-verify', '-m', label], 'Recording changes');
-  const big = { maxBuffer: 256 * 1024 * 1024 };
-  const patch = await gitOk(dir, ['diff', '--binary', '--no-color', BASE_TAG, 'HEAD'], 'Reading the diff', big);
-  const numstat = await gitOk(dir, ['diff', '--numstat', '-z', '--no-renames', BASE_TAG, 'HEAD'], 'Reading the diff', big);
+  const room = { maxBuffer: 256 * 1024 * 1024 };
+  const patch = await gitOk(dir, ['diff', '--binary', '--no-color', BASE_TAG, 'HEAD'], 'Reading the diff', room);
+  const numstat = await gitOk(dir, ['diff', '--numstat', '-z', '--no-renames', BASE_TAG, 'HEAD'], 'Reading the diff', room);
   const commit = (await gitOk(dir, ['rev-parse', 'HEAD'], 'Reading the commit')).trim();
-  return counted(commit, patch, numstat);
+  return counted(commit, patch, numstat, big);
 }
 
 /** Whether anything in the sandbox differs from its last snapshot. */

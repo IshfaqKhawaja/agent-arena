@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import * as readline from 'node:readline/promises';
 import {
   Arena, CONFIG_FILE, JOBS, SAMPLE_CONFIG, TIERS, agentFor, applyToWorkspace, autoRoster, describeChoice, detect, loadConfig, newRunId, readState,
-  removeSandboxes, scoreboardText, type ArenaEvent, type Detection, type Job, type RosterEntry, type RunState, type Tier, allRunRoots, projectRuns,
+  defaultLimitsFile, pruneCopies, removeSandboxes, scoreboardText, type ArenaEvent, type Detection, type Job, type RosterEntry, type RunState, type Tier, allRunRoots, projectRuns,
 } from './engine';
 
 const HELP = `Agent Arena: several agents, one prompt, one common solution.
@@ -21,7 +21,8 @@ Options for run:
   --agents <list>       who takes part: tool[:model[:effort]], comma separated; the same tool may
                         appear several times (claude:opus,claude:sonnet,codex:gpt-5.6-luna:high).
                         The model "auto" lets the seat change model with the step (claude:auto).
-                        Default: the agents in the config, else one per tool found, on auto
+                        Default: the agents in the config, else one per tool found, each on the
+                        model and effort set in the tool itself
   --judge <spec>        tool[:model[:effort]] of the judge (default: the first agent's tool)
   --ask never|start|always   when the judge may put questions to you (default: always, in a terminal)
   --mode solve|discuss  solve: change code and score it. discuss: answer a question
@@ -39,8 +40,11 @@ Options for run:
                         stopped and the run goes on without it (default 0: wait for everyone)
   --no-peer-vote        the agents do not rank every result at the end (by default each one
                         does, its own included; without a judge their ranking picks the winner)
-  --subagents           let an agent start subagents of its own (off by default: each helper runs
-                        on the seat's model, and several at once use up a plan's limit fast)
+  --no-subagents        each seat is one agent: no subagents of its own (by default an agent may
+                        start them, as when you run it yourself; several at once use up a plan's
+                        limit fast)
+  --no-talk             the agents do not talk to each other while they work (by default they
+                        can, with say and listen tools)
   --talk                the agents discuss the prompt among themselves and the judge sums it up;
                         nothing is built (needs two agents)
   --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
@@ -79,7 +83,7 @@ function entry(spec: string, d: Detection): RosterEntry {
   const [provider, model = '', effort = ''] = spec.trim().split(':');
   const p = d.providers.find((x) => x.id === provider);
   if (!p) throw new Error(`"${provider}" was not found on this machine. Found: ${d.providers.map((x) => x.id).join(', ') || 'nothing'}`);
-  return { provider, model: model || (p.tiers ? 'auto' : p.defaultModel), effort };
+  return { provider, model: model || p.defaultModel, effort };
 }
 
 function printDetection(d: Detection): void {
@@ -177,6 +181,8 @@ async function main(): Promise<number> {
     config.discussion = v === 'unlimited' ? 'unlimited' : Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
   }
   if (flags.has('subagents')) config.subagents = true;
+  if (flags.has('no-subagents')) config.subagents = false;
+  if (flags.has('no-talk')) config.liveTalk = false;
   if (flags.has('watch')) config.watch = 'peers';
   if (flags.has('no-watch')) config.watch = 'off';
   if (flags.has('watch-every')) {
@@ -213,7 +219,7 @@ async function main(): Promise<number> {
   });
   const talk = flags.has('talk');
   if (talk && config.agents.filter((a) => a.enabled !== false).length < 2) throw new Error('--talk needs at least two agents');
-  const arena = new Arena({ workspace, runDir, config, prompt, runId, interactive, attachments, talk });
+  const arena = new Arena({ workspace, runDir, config, prompt, runId, interactive, attachments, talk, limitsFile: defaultLimitsFile() });
   const quiet = flags.has('quiet');
   const seen = new Set<string>();
   let asking = 0;
@@ -273,6 +279,8 @@ async function main(): Promise<number> {
   if (interactive) console.log('Type a line and press Enter at any time to tell the agents something (start it with @agent-id for one agent).\n');
   const state: RunState = await arena.run();
   notes?.close();
+  // Only the latest copies are kept: older ones would fill the disk.
+  await pruneCopies(path.dirname(runDir)).catch(() => []);
   console.log('\n' + '='.repeat(60));
   console.log(`Status: ${state.status}${state.error ? ' - ' + state.error : ''}`);
   if (state.candidates.some((c) => c.test)) console.log('\n' + scoreboardText(state.candidates) + '\n');

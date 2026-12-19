@@ -17,6 +17,8 @@ export interface PromptContext {
   talk: TalkMessage[];
   /** The agents work in the project folder itself, each through a private view, instead of in copies. */
   shared?: boolean;
+  /** The agents can talk to each other while they work (the arena `say` and `listen` tools). */
+  liveTalk?: boolean;
 }
 
 /** What the current directory is, for an agent that is about to work in it. */
@@ -28,6 +30,10 @@ function whereLine(ctx: PromptContext): string {
 
 const OUTWARD =
   'You have your usual tools; use them to investigate and to build. Do nothing that reaches other people or shared systems: no messages, tickets, pull requests, pushes, deployments, feature flags or production data.';
+
+/** Long jobs and large outputs, for every turn that builds something. */
+const JOBS =
+  'A job that runs longer than a few minutes (training, a long benchmark, a server): start it detached so that it keeps running after your turn ends, as in `setsid nohup <command> > <log file> 2>&1 < /dev/null &`, and say in your report what it is, its process id and its log file. A turn has a time limit; a job started this way does not, and you can check on it from its log later. Files over 50 MB (checkpoints, datasets, exports) are not carried into the result: put them in a folder outside the project and name it in your report.';
 
 function who(ctx: PromptContext, id: string): string {
   return ctx.labels[id] ?? id;
@@ -82,8 +88,31 @@ function scoreBlock(ctx: PromptContext, candidates: Candidate[]): string {
   return `# Scoreboard\n\n${scoreboardText(candidates)}\n`;
 }
 
+/**
+ * The agents work at the same time and can talk to each other while they do, as colleagues in
+ * one room: the arena `say` and `listen` tools. Empty when they cannot.
+ */
+function liveTalkBlock(ctx: PromptContext, others: string[]): string {
+  if (!ctx.liveTalk || !others.length) return '';
+  const names = others.map((o) => `${who(ctx, o)} (\`${o}\`)`).join(', ');
+  return `
+# Talk to the others while you work
+
+${names} ${others.length === 1 ? 'is' : 'are'} working on the same task right now, each on their own. You are not alone in this: talk to each other the way good colleagues in one room do, directly and whenever it helps, without waiting for a turn.
+
+- \`say\` (arena tool) tells someone something now: \`to\` is ${others.map((o) => `\`${o}\``).join(', ')} or \`all\`. \`listen\` hears what was said to you; with \`wait_seconds\` it waits for an answer.
+- Early on, say how you read the task and what you plan, and listen to how they read it. Where you disagree, say why; you may agree to try different approaches on purpose, or to split the work.
+- Say it when you find something they would want to know: the real cause of a problem, a trap you fell into, a test that misleads, a fact about the project. Ask when you are stuck or unsure, rather than guessing.
+- When someone tells you something, answer if it needs an answer, and take it into account. You may disagree; say so with your reason.
+- Listen now and then, between steps of your work: before a big decision, and before you finish. Messages may also come to you in the middle of your work; read them, answer briefly if needed, and go on.
+- Keep each message short and concrete. Do not chat for its own sake, and do not wait idle for answers: keep working.
+- Your result is still your own: build it in your own folder. Talking is how you make it better.
+`;
+}
+
 export function proposePrompt(ctx: PromptContext, self: string, others: string[]): string {
   const rivals = others.length ? others.map((o) => who(ctx, o)).join(', ') : 'none this run';
+  const live = liveTalkBlock(ctx, others);
   if (ctx.mode === 'discuss') {
     return `You are ${who(ctx, self)}, one of several AI agents given the same question. Other agents: ${rivals}.
 
@@ -91,9 +120,9 @@ ${taskBlock(ctx)}
 # How this works
 
 - ${whereLine(ctx)} Read whatever you need. Do not change files: this is a research question, and your written answer is the result.
-- The others answer independently and you cannot see their work yet. Afterwards each of you reads the others' answers, and together you settle on one common answer.
+- ${live ? 'The others work on it too, each on their own, and you can talk to them while you work (below). Afterwards each of you reads the others\' answers, and together you settle on one common answer.' : 'The others answer independently and you cannot see their work yet. Afterwards each of you reads the others\' answers, and together you settle on one common answer.'}
 - Ground every claim in something you checked (a file and line, a command and its output). Say plainly what you could not verify.
-
+${live}
 # Finish with
 
 Your answer, then a short list titled "Not verified" with anything you are unsure of.`;
@@ -103,12 +132,13 @@ Your answer, then a short list titled "Not verified" with anything you are unsur
 ${taskBlock(ctx)}
 # How this works
 
-- ${whereLine(ctx)} Investigate, then implement your solution by editing files here. Change nothing outside this directory, and do not commit, push or publish: the harness records your changes itself.
-${ctx.shared ? '' : `- The original project is at ${ctx.workspace}. Treat it as read-only (it is where installed dependencies and local data live).\n`}- ${OUTWARD}
-${testLine(ctx)}- The others work independently and you cannot see their work yet. Afterwards each of you reads the others' solutions and the scoreboard, and together you settle on one common solution.
+- ${whereLine(ctx)} Investigate, then implement your solution by editing files here: your changes to the project go in this directory, and you do not commit, push or publish (the harness records your changes itself). Outside the project, use the machine as you normally would: its GPUs, data, caches and other folders.
+${ctx.shared ? '' : `- The original project is at ${ctx.workspace}. Treat it as read-only (it is where installed dependencies and local data live). Files over 50 MB in your directory may be links to the project's own files: read them, but never write to, move or delete them; write new files instead.\n`}- ${OUTWARD}
+- ${JOBS}
+${testLine(ctx)}- ${live ? 'The others work on it too, each in their own folder, and you can talk to them while you work (below).' : 'The others work independently and you cannot see their work yet.'} Afterwards each of you reads the others' solutions and the scoreboard, and together you settle on one common solution.
 - Solve the general problem. A change that special-cases individual test cases will be rejected in review.
 - Leave no scratch files behind: everything left in this directory counts as part of your solution.
-
+${live}
 # Finish with a short report
 
 ## Approach
@@ -304,8 +334,9 @@ ${m.lost.length ? `\nCases that some earlier candidate passes and the previous a
           ? 'Your copy of the project (the current directory) is the project before anyone\'s changes. Build the common solution in it: start from the candidate that makes the best base (`git apply <its patch file>`), then bring in what is worth taking from the others.'
           : `Your copy of the project (the current directory) holds ${m.current ? `candidate \`${m.current.id}\`` : 'your work so far'}. Edit it into the common solution. To bring in another candidate's changes, read its patch file; apply or re-implement the parts worth taking.`}
 - Keep what works in each candidate, and prefer the general fix: do not stack special cases so that every test passes. After you finish, the harness re-runs the tests on every case.
-- Change nothing outside this directory, do not commit, and leave no scratch files behind.
-- ${OUTWARD}`
+- Your changes to the project go in this directory. Do not commit, and leave no scratch files behind.
+- ${OUTWARD}
+- ${JOBS}`
       : `- Write the one answer all of you could sign: keep what each answer got right, drop what the reviews showed to be wrong, and state openly where you still disagree.
 - Do not change files.`;
   return `You are ${who(ctx, self)}. You are writing the common ${thing} for all agents (round ${m.round}). ${m.whyLead}
@@ -498,10 +529,12 @@ const QUESTION_SHAPE =
 /** Before the agents start: does the user need to be asked anything? */
 export function intakePrompt(ctx: PromptContext, agents: string[], mayTalk = false): string {
   const talk = mayTalk
-    ? `\n- First read what kind of request this is. If the user asks the agents to talk something over with each other (to discuss, debate, compare views, agree on an approach or a plan together), set \`"only_talk": true\`: then nobody builds anything on their own; the agents talk it through in turns, checking the project as they go, and you sum up what came of it. Set it only when a conversation between the agents is what was asked for, not for a task that merely needs thought. For a discussion, ask only what the agents cannot talk about without knowing.`
+    ? `\n- First read what kind of request this is. If the user asks the agents to talk something over with each other (to discuss, debate, compare views, agree on an approach or a plan together), add \`"only_talk": true\` to the JSON block (leave the field out otherwise): then nobody builds anything on their own; the agents talk it through in turns, checking the project as they go, and you sum up what came of it. Set it only when a conversation between the agents is what was asked for, not for a task that merely needs thought. For a discussion, ask only what the agents cannot talk about without knowing.`
     : '';
-  // Not "discussion": that reads as the talk after the reviews, which happens either way.
-  const shape = mayTalk ? '"only_talk": <true or false>, ' : '';
+  // Not "discussion": that reads as the talk after the reviews, which happens either way. And only
+  // when it is true: a judge's reply that says `"only_talk": false` reads to the user as "the agents
+  // will not talk", when they talk it over after the reviews whatever this says.
+  const shape = '';
   return `You are the judge of a run in which ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => who(ctx, a)).join(', ')}) will work on the task below, each on its own${ctx.mode === 'solve' ? ', and you will later name the solution to adopt' : ', and you will later name the answer to adopt'}. Before they start, decide whether the user must be asked anything. You control what the user is asked.
 
 ${taskBlock(ctx)}

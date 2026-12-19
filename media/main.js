@@ -7,6 +7,8 @@
   let host = { providers: [], unsupported: [], roster: null, config: null, workspace: '', state: null, busy: false, history: [], followUp: null, jobs: [] };
   /** The card with what the agents said about each other's work in progress: null follows the run, true or false once you toggled it. */
   let watchOpen = null;
+  /** The card of what the agents said while working: null follows the run, true or false once you toggled it. */
+  let liveChatOpen = null;
   /** The discussion card: null follows the run (open while it is going), true or false once you toggled it. */
   let talkOpen = null;
   /** Discuss under a finished run: null follows the run (on under a discussion), true or false once you pressed it. */
@@ -15,7 +17,7 @@
   let wrapAsked = '';
   let transcripts = {};
   /** What the user is composing. `agents`/`judge` are null until the host's roster arrives. */
-  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, grace: null, peerVote: null, subagents: null, lead: null, attachments: [] }, saved.draft || {});
+  let draft = Object.assign({ prompt: '', agents: null, judge: undefined, mode: null, rounds: null, test: null, ask: null, access: 'full', routing: {}, writeup: null, branch: null, apply: null, talkLength: null, watch: null, grace: null, peerVote: null, subagents: null, liveTalk: null, lead: null, attachments: [] }, saved.draft || {});
   let notice = null;
   /** A task sent to the extension and not yet started there: its text stays in the box until it is. */
   let sending = null;
@@ -194,12 +196,12 @@
         el('div', { class: 'picks-row' }, host.providers.map((x) => el('button', {
           class: 'seg' + (x.id === p.id ? ' on' : ''), 'aria-pressed': String(x.id === p.id), text: toolName(x),
           title: `${x.label}${x.version ? ' ' + x.version : ''}${x.verified ? '' : ' (not tested with the real tool yet)'}`,
-          onclick: () => set({ provider: x.id, model: x.tiers ? 'auto' : x.defaultModel, effort: '', custom: false }),
+          onclick: () => set({ provider: x.id, model: x.tiers && isJudge ? 'auto' : x.defaultModel, effort: '', custom: false }),
         }))),
       ] : null,
       el('div', { class: 'menu-label', text: 'Model' }),
-      p.tiers ? pick(auto && !typed, 'Auto', 'Picks the right model for each step. Recommended.', () => set({ model: 'auto', effort: '', custom: false })) : null,
-      p.models.map((m) => pick(!auto && !typed && m.id === entry.model, m.id ? m.label : 'Default', m.note || (m.id ? '' : 'whatever the tool is set to'), () => set({ model: m.id, effort: '', custom: false }), !!m.unusable)),
+      p.tiers ? pick(auto && !typed, 'Auto', isJudge ? 'Picks a model for each step. Recommended.' : 'Picks a model for each step: strong for hard ones, cheaper for simple ones.', () => set({ model: 'auto', effort: '', custom: false })) : null,
+      p.models.map((m) => pick(!auto && !typed && m.id === entry.model, m.id ? m.label : 'Default', m.note || (m.id ? '' : 'as you run it yourself: the model and effort set in the tool'), () => set({ model: m.id, effort: '', custom: false }), !!m.unusable)),
       p.type !== 'custom' || p.source !== '.arena.json' ? pick(typed, 'Another model', 'Type its exact name', () => set({ custom: true, model: '', effort: '' })) : null,
       typed ? el('input', {
         type: 'text', value: entry.model, 'aria-label': 'Exact model name', placeholder: p.type === 'claude' ? 'for example claude-opus-5-5' : 'as the tool expects it',
@@ -286,7 +288,8 @@
     const discussion = draft.talkLength === null || draft.talkLength === undefined ? (cfg.discussion === undefined ? 'unlimited' : cfg.discussion) : draft.talkLength;
     // The short choice offers three messages each, or the number a config file or an earlier run set.
     const few = discussion !== 'unlimited' && Number(discussion) > 1 ? Number(discussion) : 3;
-    const subagents = draft.subagents === null || draft.subagents === undefined ? cfg.subagents === true : draft.subagents;
+    const subagents = draft.subagents === null || draft.subagents === undefined ? cfg.subagents !== false : draft.subagents;
+    const liveTalk = draft.liveTalk === null || draft.liveTalk === undefined ? cfg.liveTalk !== false : draft.liveTalk;
     const watch = draft.agents.length < 2 ? 'off' : draft.watch || cfg.watch || 'off';
     const everySec = cfg.watchEverySec || 180;
     const grace = draft.grace === null || draft.grace === undefined ? Number(cfg.grace) || 0 : Number(draft.grace);
@@ -302,7 +305,7 @@
       if (!draft.prompt.trim()) return flash('error', 'Write what you want done first.');
       if (!draft.agents.length) return flash('error', 'Add at least one agent.');
       const clean = (e) => ({ provider: e.provider, model: e.model || '', effort: e.model === 'auto' ? '' : e.effort || '' });
-      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, grace, peerVote, subagents, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
+      vscode.postMessage({ type: 'start', prompt: draft.prompt, agents: draft.agents.map(clean), judge: draft.judge ? clean(draft.judge) : null, mode, rounds: Number(rounds), test: mode === 'solve' ? test : '', ask: draft.judge ? ask : 'never', access: draft.access, routing, writeup, branch, discussion: discussion === 'unlimited' ? 'unlimited' : Number(discussion), watch, grace, peerVote, subagents, liveTalk, apply: mode === 'solve' ? apply : 'approve', lead: draft.judge || lead !== 'judge' ? lead : 'auto', followUp: host.followUp ? host.followUp.id : undefined, attachments: draft.attachments || [] });
       // The box keeps the task until the run has started: a refusal or a host that does not answer loses nothing.
       sending = { at: Date.now() };
       render();
@@ -324,7 +327,7 @@
 
     const attached = draft.attachments || [];
 
-    const fresh = (p) => ({ provider: p.id, model: p.tiers ? 'auto' : p.defaultModel, effort: '' });
+    const fresh = (p) => ({ provider: p.id, model: p.defaultModel, effort: '' });
     const team = el('div', { class: 'row team' },
       draft.agents.map((e, i) => seatChip('seat:' + i, e, COLORS[i % COLORS.length], false, draft.agents.length > 1 ? () => { draft.agents.splice(i, 1); menu = null; persist(); render(); } : null)),
       el('div', { class: 'menuwrap' },
@@ -365,7 +368,7 @@
       noTools ? el('p', { class: 'error', text: 'No agent tool was found on this machine. Install Claude Code or Codex, then press "Look again".' }) : null,
       untested.length ? el('p', { class: 'muted small', text: `${untested.join(', ')}: set up from the tool's documentation and not yet tested with the real tool.` }) : null,
 
-      optionsCard({ ask, discussion, watch, grace, peerVote, subagents, apply, writeup, branch },
+      optionsCard({ ask, discussion, watch, grace, peerVote, subagents, liveTalk, apply, writeup, branch },
         { judge: !!draft.judge, agents: draft.agents.length, solve: mode === 'solve', test: !!String(test || '').trim() },
         (key, v) => { draft[key === 'discussion' ? 'talkLength' : key] = v; persist(); render(); },
         'Options', 'You can change these at any time, also while the agents work.'),
@@ -433,6 +436,8 @@
     const few = o.discussion !== 'unlimited' && Number(o.discussion) > 1 ? Number(o.discussion) : 3;
     const talk = o.discussion === 'unlimited' ? 'unlimited' : String(Number(o.discussion) > 1 ? few : Number(o.discussion));
     const groups = [
+      ['liveTalk', 'Talk while working', o.liveTalk === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], !many && 'Needs two agents.',
+        'The agents can talk to each other while they work, as colleagues in one room do: say what they found, ask, split the work, disagree. Messages reach a working agent at once. It costs little: a message is a few lines, not a turn.'],
       ['ask', 'Ask me questions', o.ask, [['always', 'When unclear'], ['start', 'Only at the start'], ['never', 'Never']], !ctx.judge && 'Needs a judge: the judge decides what is worth asking.',
         'The judge reads the task, and later the agents\' questions, and asks you only what the work depends on.'],
       ['discussion', 'Talk it over', talk, [['unlimited', 'As long as needed'], [String(few), `Up to ${few} each`], ['1', 'One each'], ['0', 'No']], !many && 'Needs two agents.',
@@ -443,14 +448,14 @@
         'Once one result passes every test, the others get that much more time than it took; whoever has not finished is left out. Faster, but in the benchmark it lost a task the full arena solved.'] : null,
       ['peerVote', 'Agents judge each other\'s results', o.peerVote === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], !many ? 'Needs two agents.' : ctx.solve && o.apply === 'manual' && 'Off when you pick the result yourself.',
         'At the end each agent ranks every result, its own included. Without a judge their ranking picks the winner; with one, the judge sees it and must say why if it picks another. One more turn per agent.'],
-      ['subagents', 'Subagents', o.subagents ? 'yes' : 'no', [['no', 'No'], ['yes', 'Yes']], false,
+      ['subagents', 'Subagents', o.subagents ? 'yes' : 'no', [['yes', 'Yes'], ['no', 'No']], false,
         'Yes: an agent may hand parts of its work to helpers on its own model. Several at once can use up a plan\'s limit in minutes.'],
       ctx.solve ? ['apply', 'When a result is picked', o.apply, [['approve', 'Ask me'], ['auto', 'Apply it'], ['manual', 'I pick']], false,
         'Ask me: you press Apply. Apply it: it goes into your project when the run ends; Undo takes it out. I pick: the judge does not pick, you choose.'] : null,
       ctx.solve ? ['writeup', 'Commit message and PR text', o.writeup === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'Text only. Nothing is pushed.'] : null,
       ctx.solve ? ['branch', 'Save the result on a new branch', o.branch === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], false, 'In a git project, when the run ends. Your files and current branch stay as they are.'] : null,
     ].filter(Boolean);
-    const value = (key, v) => (key === 'discussion' ? (v === 'unlimited' ? v : Number(v)) : key === 'grace' ? Number(v) : ['peerVote', 'subagents', 'writeup', 'branch'].includes(key) ? v === 'yes' : v);
+    const value = (key, v) => (key === 'discussion' ? (v === 'unlimited' ? v : Number(v)) : key === 'grace' ? Number(v) : ['peerVote', 'subagents', 'liveTalk', 'writeup', 'branch'].includes(key) ? v === 'yes' : v);
     return el('section', { class: 'card options' + (close ? ' docked' : '') },
       el('div', { class: 'row optionshead' }, el('h3', { text: title }), note ? el('span', { class: 'muted small', text: note }) : null,
         close ? el('span', { class: 'spacer' }) : null,
@@ -1202,6 +1207,27 @@
     return d;
   }
 
+  /**
+   * With "talk while working" on: what the agents said to each other while they worked, as they
+   * said it. Open while they work, folded once the results are in.
+   */
+  function liveChatCard(state) {
+    const said = state.chat || [];
+    const live = state.status === 'running';
+    const going = live && state.phases.some((p) => p.name === 'propose' && p.status === 'running');
+    if (!said.length) return going && host.runOptions && host.runOptions.liveTalk !== false && state.agents.filter((a) => a.role === 'contestant').length > 1 ? el('div', { class: 'muted small routed', text: 'The agents can talk to each other while they work. Nothing said yet.' }) : null;
+    const title = going ? 'The agents are talking while they work' : 'What the agents said while they worked';
+    const d = el('details', { class: 'card talk live' },
+      el('summary', {}, el('span', { text: title }), el('span', { class: 'muted small', text: `  ${said.length} message${said.length === 1 ? '' : 's'}${going ? ' so far' : ''}` })),
+      el('div', { class: 'talkthread', 'data-keep': 'livechat' }, said.map((m) => el('div', { class: 'talkmsg ' + (m.from === 'user' ? 'you' : colorOf(m.from)) },
+        el('div', { class: 'row' }, m.from === 'user' ? null : dot(m.from), el('strong', { text: m.from === 'user' ? 'You' : labelOf(m.from) }),
+          el('span', { class: 'muted small', text: (m.to === 'all' ? 'to everyone' : 'to ' + labelOf(m.to)) + ' · ' + clock(m.t) })),
+        prose(m.text)))));
+    d.open = liveChatOpen === null ? going : liveChatOpen;
+    d.addEventListener('toggle', () => { if (d.open !== (liveChatOpen === null ? going : liveChatOpen)) liveChatOpen = d.open; });
+    return d;
+  }
+
   /** What came of a discussion you started: the judge's summary, and what to do with it. */
   function outcomeCard(state) {
     if (state.kind !== 'talk' || state.status === 'running') return null;
@@ -1356,16 +1382,15 @@
       el('div', { class: 'bubble you' }, el('span', { class: 'label', text: 'You' }), prose(state.prompt.trim()),
         (state.attachments || []).length ? el('div', { class: 'row attached' }, state.attachments.map((a) => el('span', { class: 'attchip', title: a.where || 'in the task', text: '📎 ' + a.name }))) : null),
       live ? el('div', { class: 'now' }, el('div', { class: 'nowline', text: nowLine(state) }), stepper(state)) : null,
-      replyCard(state),
-      pickCard(state),
-      verdictCard(state),
+      liveChatCard(state),
       watchCard(state),
       talkCard(state),
-      outcomeCard(state),
       state.route && state.route.handle === 'one' && state.route.agent ? el('div', { class: 'muted small routed', text: state.route.by === 'user' ? `You gave this to ${labelOf(state.route.agent)} alone.` : `The judge gave this to ${labelOf(state.route.agent)} alone${state.route.why ? ': ' + state.route.why : '.'}` }) : null,
       agentsSection(state),
       // The conversation is shown in full, under the agents and right above where you write.
       chat(state),
+      // The result is the newest thing in the conversation: last, right above the message box.
+      el('div', { class: 'result' }, replyCard(state), pickCard(state), verdictCard(state), outcomeCard(state)),
       // Docked: the judge's questions and the message box are in view wherever the page is scrolled.
       // While the judge asks, its questions take the message box's place, as a dialog.
       el('div', { class: 'dock' }, state.pending ? questionCard(state) : [
