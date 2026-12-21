@@ -6,6 +6,7 @@ import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { knownLimits, rememberLimit, type KnownLimit } from './limits';
 import { markSeen, readChat, unheard, type ChatMessage, type Mate } from './talkserver';
+import { calledSkills, installedSkills, withSkills, type Skill } from './skills';
 import { tail } from './proc';
 import {
   answerPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
@@ -222,6 +223,8 @@ export class Arena extends EventEmitter {
   /** This run is a discussion the user asked for (from the start, or because the judge read the follow-up that way). */
   private talking: boolean;
   private readonly carryOn: boolean;
+  /** Skills the user called for in the task (`/caveman`, `$caveman`): every agent gets them, each in its own way. */
+  private readonly skills: Skill[];
   /** Turns whose agent is running now. A stopped run waits a little for them, to keep their sessions. */
   private readonly inflight = new Set<Promise<TurnResult>>();
   private readonly carry: { copies: Record<string, string>; sessions: Record<string, string> };
@@ -270,6 +273,7 @@ export class Arena extends EventEmitter {
     this.attachments = opts.attachments ?? [];
     this.talking = opts.talk === true;
     this.carryOn = opts.carryOn === true && !this.talking;
+    this.skills = calledSkills(`${opts.prompt}\n${opts.context ?? ''}`, installedSkills(opts.workspace));
     this.to = opts.to;
     this.limitsFile = opts.limitsFile;
     this.carry = { copies: opts.carry?.copies ?? {}, sessions: opts.carry?.sessions ?? {} };
@@ -944,6 +948,7 @@ export class Arena extends EventEmitter {
     // A seat on auto takes the model this kind of step calls for; any other seat keeps its own.
     const refused = this.refused.get(agentId) ?? [];
     this.refused.set(agentId, refused);
+    prompt = withSkills(prompt, this.skills);
     const own: ModelChoice = { model: agent.config.model === 'auto' ? '' : agent.config.model ?? '', effort: agent.config.effort };
     let pick = chooseFor(agent.config, job, this.config.routing, refused) ?? (this.fellBack.has(agentId) ? fallbackFor(agent.config, job, this.config.routing, refused) : undefined);
     const using = (): string => (pick ? describeChoice(pick.choice) : describeChoice(own));

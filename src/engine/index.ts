@@ -9,3 +9,4 @@ export { busyRoots, pruneCopies } from './prune';
 export { defaultLimitsFile, knownLimits, rememberLimit, resetOf, type KnownLimit } from './limits';
 export { DEFAULT_ROUTING, JOBS, JOB_LABEL, TIERS, chooseFor, fallbackFor, describeChoice, isAuto, tiersFor } from './routing';
 export { agentFor, autoRoster, detect, scanExtensionFolders, type Detection, type InstalledExtension, type ModelOption, type Provider, type RosterEntry, type UnsupportedExtension } from './detect';
+export { calledSkills, installedSkills, withSkills, type Skill } from './skills';

@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as os from 'node:os';
 import * as vscode from 'vscode';
 import {
   Arena, CONFIG_FILE, DEFAULT_CONFIG, SAMPLE_CONFIG, agentFor, agentLabel, applyToWorkspace, autoRoster, detect, fileAt, isShared, killAll, loadConfig, moveRuns, projectRuns, pruneCopies, sandboxExists,
-  branchSlug, carryOnCopies, unfinished, unfinishedTail, defaultLimitsFile, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
+  branchSlug, carryOnCopies, installedSkills, unfinished, unfinishedTail, defaultLimitsFile, newRunId, readState, readTranscript, removeSandboxes, resultBranch, type AgentConfig, type ArenaConfig, type ArenaEvent, type Candidate,
   type Detection, type Provider, type RosterEntry, type RunState, type StreamItem,
   JOBS, JOB_LABEL, TIERS, type Job, type Tier,
   type Attachment, type LiveOptions,
@@ -610,9 +611,16 @@ class Controller {
       };
     }
     roster ??= autoRoster(d);
+    // The skills on this machine, for the "/" menu of the message boxes: every agent gets the ones picked.
+    const seen = new Set<string>();
+    const skills = [...installedSkills(this.workspace() ?? os.homedir()).values()]
+      .filter((k) => !seen.has(k.file) && seen.add(k.file))
+      .map((k) => ({ name: k.name, description: k.description }))
+      .sort((a, b) => a.name.localeCompare(b.name));
     this.post({
       type: 'init',
       workspace: this.workspace() ?? '',
+      skills,
       configError: error,
       providers,
       unsupported: d.unsupported,

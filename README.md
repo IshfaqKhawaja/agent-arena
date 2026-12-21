@@ -304,6 +304,18 @@ you send next. **Settings** holds what is fixed once a task starts: whether the 
 code, a command that checks every result, what they may use, and under **Advanced** how results
 are combined and how strong a model each step gets.
 
+### Skills, the same for every agent
+
+Type `/` (or `$`) in a message box to pick from the skills on this machine: those of Claude Code,
+of Codex and its plugins, and the shared ones in `~/.agents/skills`, for you and for the project.
+Or write `/caveman` or `$caveman` in the task yourself.
+
+Each tool calls skills its own way (Codex takes `$caveman` anywhere, Claude Code runs `/caveman`
+only at the start of a prompt), and a skill is often installed in one tool and not the other. So
+every agent gets the same thing: the skill's own file, to read and follow, in every step of the
+run. A skill only one tool has works for all of them, and they all work by the same instructions.
+Only names of installed skills are taken this way, so `/tmp/x` and `$HOME` stay as they are.
+
 ### Attaching files
 
 **📎 Attach** in the box adds to the task: files (code, documents, images), a folder, the file open

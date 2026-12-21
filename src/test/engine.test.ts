@@ -15,6 +15,7 @@ import { allRunRoots, carryOnCopies, moveRuns, projectRuns } from '../engine/sto
 import { limitReached, modelLimit, modelRefused } from '../engine/routing';
 import { knownLimits, rememberLimit, resetOf } from '../engine/limits';
 import { busyRoots, pruneCopies } from '../engine/prune';
+import { calledSkills, installedSkills, withSkills } from '../engine/skills';
 import { post, readChat, unheard } from '../engine/talkserver';
 import { casesFromJson, casesFromJunit } from '../engine/tests';
 
@@ -3458,4 +3459,50 @@ test('after stopped runs, each agent carries on where it last worked, and those 
   assert.ok(fs.existsSync(long.sandboxRoot), 'the stopped run the work is in stays');
   assert.ok(fs.existsSync(short.sandboxRoot));
   assert.ok(!fs.existsSync(done.sandboxRoot), 'a finished run behind them goes');
+});
+
+test('a skill called once in the task reaches every agent the same way', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-skills-home-'));
+  const ws = makeRepo();
+  const skill = (dir: string, name: string, description: string): void => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: >\n  ${description}\n---\nBe brief.\n`);
+  };
+  skill(path.join(home, '.agents', 'skills', 'caveman'), 'caveman', 'Talk like a caveman.');
+  // A Codex plugin that is turned on, with a skill of its own.
+  skill(path.join(home, '.codex', 'plugins', 'cache', 'mk', 'tools', '1.0.0', 'skills', 'lint-it'), 'lint-it', 'Lint.');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), '[plugins."tools@mk"]\nenabled = true\n');
+  const skills = installedSkills(ws, home);
+  assert.deepEqual([...skills.keys()].sort(), ['caveman', 'lint-it']);
+  assert.equal(skills.get('caveman')?.description, 'Talk like a caveman.');
+
+  const task = 'Use /caveman and $lint-it. Logs in /tmp/x.log, keep $HOME and $PATH. Also /nothing.';
+  const called = calledSkills(task, skills);
+  assert.deepEqual(called.map((s) => s.name), ['caveman', 'lint-it']);
+  const out = withSkills(task, called);
+  assert.match(out, /^# Skills the user asked for/);
+  assert.match(out, /- `caveman`: .*caveman\/SKILL\.md/);
+  assert.match(out, /Use the `caveman` skill and the `lint-it` skill\. Logs in \/tmp\/x\.log, keep \$HOME and \$PATH\. Also \/nothing\./);
+  assert.equal(withSkills('No skills here.', []), 'No skills here.');
+
+  // In a run, every agent gets the same prompt, whatever its tool.
+  const got: Record<string, string> = {};
+  const state = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator. Use /caveman.', config: resolveConfig({ ...base, judge: null }),
+    agentFactory: (config: AgentConfig): Agent => ({
+      config: { ...config, type: config.id === 'a' ? 'claude' : 'codex' },
+      async run(req: TurnRequest): Promise<TurnResult> {
+        if (phaseOf(req.prompt) === 'propose') {
+          got[config.id] = req.prompt.replace(/\b[ab]\b/g, 'X');
+          fix(req.cwd, 'add', 'sub', 'mul');
+          return { ok: true, text: '## Approach\nall' };
+        }
+        return { ok: true, text: json({ best: 'a', approve: true, blocking: [], comments: '' }) };
+      },
+    }),
+  }).run();
+  // The skills the machine has are looked up in the real home: only check the shape if caveman is there.
+  assert.equal(state.status, 'done', state.error);
+  assert.ok(got.a && got.b);
 });

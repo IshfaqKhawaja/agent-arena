@@ -320,9 +320,10 @@
 
     const promptBox = el('textarea', {
       class: 'prompt', rows: 3, value: draft.prompt, 'aria-label': 'Task',
-      placeholder: 'Describe what you want done, or ask a question…',
-      oninput: (e) => { draft.prompt = e.target.value; persist(); e.target.style.height = 'auto'; e.target.style.height = Math.min(420, e.target.scrollHeight + 2) + 'px'; },
-      onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); start(); } },
+      placeholder: 'Describe what you want done, or ask a question…   (/ for skills)',
+      oninput: (e) => { draft.prompt = e.target.value; persist(); e.target.style.height = 'auto'; e.target.style.height = Math.min(420, e.target.scrollHeight + 2) + 'px'; showSkills(e.target, (v) => { draft.prompt = v; persist(); }); },
+      onkeydown: (e) => { if (skillKey(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); start(); } },
+      onblur: () => setTimeout(closeSkills, 150),
       // A picture on the clipboard is attached; pasted text goes into the box as usual.
       onpaste: (e) => { const files = [...((e.clipboardData && e.clipboardData.files) || [])]; if (files.length) { e.preventDefault(); sendFiles(files); } },
     });
@@ -993,6 +994,66 @@
    * Talk to the agents while they work. After the run, the same box asks a follow-up, or, with
    * Discuss on, has the agents talk about it with each other.
    */
+  /**
+   * The "/" menu of a message box: typing / or $ at the start of a word lists the skills on this
+   * machine. The one picked goes in as /name, and every agent gets it the same way.
+   * Returns true when it took the key (the box must not act on it then).
+   */
+  let skillPop = null;
+  function skillToken(box) {
+    const before = box.value.slice(0, box.selectionStart);
+    const m = /(^|\s)([/$])([\w:-]*)$/.exec(before);
+    return m ? { at: before.length - m[3].length - 1, q: m[3].toLowerCase() } : null;
+  }
+  function closeSkills() {
+    if (skillPop) skillPop.el.remove();
+    skillPop = null;
+  }
+  function showSkills(box, onPick) {
+    const t = skillToken(box);
+    const all = host.skills || [];
+    const list = t ? all.filter((k) => k.name.toLowerCase().includes(t.q)).sort((a, b) => (b.name.toLowerCase().startsWith(t.q)) - (a.name.toLowerCase().startsWith(t.q)) || a.name.length - b.name.length || a.name.localeCompare(b.name)).slice(0, 8) : [];
+    if (!t || !list.length) return closeSkills();
+    const sel = skillPop && skillPop.box === box ? Math.min(skillPop.sel, list.length - 1) : 0;
+    closeSkills();
+    const pick = (k) => {
+      const end = box.selectionStart;
+      box.value = box.value.slice(0, t.at) + '/' + k.name + ' ' + box.value.slice(end);
+      const caret = t.at + k.name.length + 2;
+      box.setSelectionRange(caret, caret);
+      closeSkills();
+      onPick(box.value);
+      box.focus();
+    };
+    const pop = el('div', { class: 'skillpop', role: 'listbox', 'aria-label': 'Skills' },
+      el('div', { class: 'skillhead muted small', text: 'Skills · every agent gets the one you pick, the same way' }),
+      list.map((k, i) => el('div', { class: 'skillopt' + (i === sel ? ' hl' : ''), role: 'option', 'aria-selected': String(i === sel),
+        onmousedown: (e) => { e.preventDefault(); pick(k); } },
+        el('span', { class: 'skillname', text: '/' + k.name }), el('span', { class: 'muted small', text: k.description || '' }))));
+    box.parentNode.insertBefore(pop, box);
+    skillPop = { el: pop, box, list, sel, pick };
+  }
+  function skillKey(e) {
+    if (!skillPop || skillPop.box !== e.target) return false;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      skillPop.sel = (skillPop.sel + (e.key === 'ArrowDown' ? 1 : -1) + skillPop.list.length) % skillPop.list.length;
+      [...skillPop.el.querySelectorAll('.skillopt')].forEach((o, i) => o.classList.toggle('hl', i === skillPop.sel));
+      return true;
+    }
+    if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+      e.preventDefault();
+      skillPop.pick(skillPop.list[skillPop.sel]);
+      return true;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSkills();
+      return true;
+    }
+    return false;
+  }
+
   function sayBox(state) {
     const live = state.status === 'running';
     const talking = live && state.phases.some((p) => p.name === 'discuss' && p.status === 'running');
@@ -1072,9 +1133,10 @@
         asTalk ? null : el('button', { class: 'link', text: 'Change agents or models', title: 'Pick other agents, models or settings for this follow-up on the start screen. The conversation carries on.', onclick: elsewhere }));
     const box = el('textarea', {
       class: 'msg', rows: 1, value: sayText, 'aria-label': live ? 'Message to the agents' : 'Follow-up',
-      placeholder: (live ? (talking ? 'Say something in their conversation…' : 'Message the agents…') : asTalk ? (state.kind === 'talk' ? 'Say something to them…' : 'What should they discuss?') : 'Ask a follow-up…') + '   (Enter to send, Shift+Enter for a new line)',
-      oninput: (e) => { sayText = e.target.value; grow(e.target); },
-      onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } },
+      placeholder: (live ? (talking ? 'Say something in their conversation…' : 'Message the agents…') : asTalk ? (state.kind === 'talk' ? 'Say something to them…' : 'What should they discuss?') : 'Ask a follow-up…') + '   (Enter to send, / for skills)',
+      oninput: (e) => { sayText = e.target.value; grow(e.target); showSkills(e.target, (v) => { sayText = v; grow(e.target); }); },
+      onkeydown: (e) => { if (skillKey(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } },
+      onblur: () => setTimeout(closeSkills, 150),
       onpaste: (e) => { const files = [...((e.clipboardData && e.clipboardData.files) || [])]; if (files.length) { e.preventDefault(); sendFiles(files); } },
     });
     requestAnimationFrame(() => grow(box));

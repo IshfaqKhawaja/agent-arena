@@ -533,3 +533,11 @@ input.askown:focus { outline: none; border-color: var(--accent); }
 .result > .bubble.them { border: 1px solid var(--vscode-focusBorder, #0078d4); border-left-width: 4px; padding: 14px 18px; font-size: 1.04em; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
 .result > .card.bad { border-left-width: 4px; }
 .card.talk.live .talkthread { max-height: 40vh; }
+
+/* 0.15.4: the "/" skills menu, inside the message box, above what you type (as in Claude Code). */
+.skillpop { display: flex; flex-direction: column; padding: 4px; margin: 4px 4px 0; border-bottom: 1px solid var(--vscode-input-border, var(--line)); max-height: 260px; overflow-y: auto; }
+.skillhead { padding: 2px 8px 4px; }
+.skillopt { display: flex; gap: 10px; align-items: baseline; padding: 4px 8px; border-radius: 4px; cursor: pointer; min-width: 0; }
+.skillopt .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.skillopt.hl, .skillopt:hover { background: var(--vscode-list-activeSelectionBackground, rgba(127,127,127,.2)); color: var(--vscode-list-activeSelectionForeground, inherit); box-shadow: inset 2px 0 0 var(--vscode-focusBorder, #0078d4); }
+.skillname { font-family: var(--vscode-editor-font-family, monospace); white-space: nowrap; flex: none; }
