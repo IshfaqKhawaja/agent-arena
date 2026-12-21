@@ -43,9 +43,10 @@ function makeRepo(): string {
   return dir;
 }
 
-type Phase = 'hear' | 'rank' | 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
+type Phase = 'consult' | 'hear' | 'rank' | 'watch' | 'peers' | 'steer' | 'followup' | 'answer' | 'rework' | 'route' | 'intake' | 'triage' | 'propose' | 'review' | 'discuss' | 'moderate' | 'summary' | 'plan' | 'merge' | 'vote' | 'judge' | 'note' | 'writeup';
 
 function phaseOf(prompt: string): Phase {
+  if (prompt.includes('you are called in to talk with them')) return 'consult';
   if (prompt.includes('Since you finished, they said this to you')) return 'hear';
   if (prompt.includes('is finished. Judge them: rank every candidate')) return 'rank';
   if (prompt.includes('It is your turn to look at')) return 'watch';
@@ -3505,4 +3506,97 @@ test('a skill called once in the task reaches every agent the same way', async (
   // The skills the machine has are looked up in the real home: only check the shape if caveman is there.
   assert.equal(state.status, 'done', state.error);
   assert.ok(got.a && got.b);
+});
+
+test('a follow-up given to one agent: it can call in a teammate left out of the run, who reads its work and answers it', async () => {
+  const ws = makeRepo();
+  const order: string[] = [];
+  let chatDir = '';
+  const arena = new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Now fix mul too, and check it with a.', parent: 'earlier-run', context: EARLIER, to: 'b', interactive: true,
+    config: resolveConfig({ ...base, judge: null, maxRounds: 0, liveTalk: true }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        order.push(`a ${phase}`);
+        assert.equal(phase, 'consult', 'a builds nothing in this run');
+        assert.equal(req.readOnly, true);
+        assert.ok(req.talk, 'a is on the line');
+        assert.match(req.prompt, /b: Is my mul fix right\?/);
+        assert.match(req.prompt, /`calc\.js` at `[^`]*calc\.js`/, 'a is shown where to read b\'s work');
+        post(req.talk!.args[1], { from: 'a', to: 'b', text: 'Yes, mul is right.' });
+        return ok('Told b it is right.');
+      },
+      b: async (phase, req) => {
+        order.push(`b ${phase}`);
+        if (phase !== 'propose') return ok(json({ best: 'b', approve: true, blocking: [], comments: '' }));
+        assert.match(req.prompt, /# Your teammates are on the line/);
+        assert.match(req.prompt, /a \(`a`\) is on the team/);
+        fix(req.cwd, 'add', 'sub', 'mul');
+        chatDir = req.talk!.args[1];
+        post(chatDir, { from: 'b', to: 'a', text: 'Is my mul fix right?' });
+        for (let i = 0; i < 200 && !unheard(chatDir, 'b').length; i++) await new Promise((r) => setTimeout(r, 50));
+        return ok('## Approach\nfixed, and a agrees');
+      },
+    }),
+  });
+  Arena.hearAfterMs = 100;
+  try {
+    const state = await arena.run();
+    assert.equal(state.status, 'done', state.error);
+    assert.deepEqual(order.filter((o) => o.startsWith('a ')), ['a consult']);
+    assert.deepEqual(readChat(chatDir).map((m) => `${m.from}>${m.to}: ${m.text}`), ['b>a: Is my mul fix right?', 'a>b: Yes, mul is right.']);
+    assert.deepEqual(state.candidates.map((c) => c.id), ['b'], 'the result is b\'s alone');
+  } finally {
+    Arena.hearAfterMs = 8000;
+  }
+});
+
+test('a follow-up given to one agent: the user asks the judge to have them discuss, and the judge calls the other in', async () => {
+  const order: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let chatDir = '';
+  const arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Now fix mul too.', parent: 'earlier-run', context: EARLIER, to: 'b', interactive: true,
+    config: resolveConfig({ ...base, maxRounds: 0, liveTalk: true }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        order.push(`a ${phase}`);
+        assert.equal(phase, 'consult');
+        assert.match(req.prompt, /judge: Look at b's mul fix and tell b what you think\./);
+        post(req.talk!.args[1], { from: 'a', to: 'b', text: 'Your mul is right; keep it.' });
+        return ok('Told b.');
+      },
+      b: async (phase, req) => {
+        order.push(`b ${phase}`);
+        if (phase !== 'propose') return ok(json({ best: 'b', approve: true, blocking: [], comments: '' }));
+        chatDir = req.talk!.args[1];
+        fix(req.cwd, 'add', 'sub', 'mul');
+        await gate;
+        return ok('## Approach\nfixed');
+      },
+      judge: (phase, req) => {
+        if (phase === 'steer') {
+          assert.match(req.prompt, /## a \(id `a`\): not working in this run[\s\S]*calls it in/, 'the judge knows a can be called in');
+          return ok(`I asked a to look at b's work.\n\n\`\`\`json\n${JSON.stringify({ tell: [{ to: 'a', kind: 'ask', message: "Look at b's mul fix and tell b what you think." }], followUp: false, stop: false })}\n\`\`\``);
+        }
+        return ok(json({ winner: 'b', confidence: 0.8, reasons: 'fine', risks: [], followups: [] }));
+      },
+    }),
+  });
+  Arena.hearAfterMs = 100;
+  try {
+    const done = arena.run();
+    while (!order.includes('b propose')) await new Promise((r) => setTimeout(r, 20));
+    arena.say('have them discuss it', 'judge');
+    for (let i = 0; i < 200 && !(chatDir && readChat(chatDir).some((m) => m.from === 'a')); i++) await new Promise((r) => setTimeout(r, 50));
+    release();
+    const state = await done;
+    assert.equal(state.status, 'done', state.error);
+    assert.deepEqual(order.filter((o) => o.startsWith('a ')), ['a consult']);
+    assert.deepEqual(readChat(chatDir).map((m) => `${m.from}>${m.to}`), ['judge>a', 'a>b']);
+    assert.ok(state.notes.some((n) => n.to === 'a' && n.via === 'judge' && n.replies?.[0]?.auto), 'the user sees that a was called in');
+  } finally {
+    Arena.hearAfterMs = 8000;
+  }
 });

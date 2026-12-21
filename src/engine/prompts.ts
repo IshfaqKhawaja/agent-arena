@@ -19,6 +19,8 @@ export interface PromptContext {
   shared?: boolean;
   /** The agents can talk to each other while they work (the arena `say` and `listen` tools). */
   liveTalk?: boolean;
+  /** Every agent of the team, also those this run was not given to: they can be called in to talk. */
+  team?: string[];
 }
 
 /** What the current directory is, for an agent that is about to work in it. */
@@ -110,9 +112,20 @@ ${names} ${others.length === 1 ? 'is' : 'are'} working on the same task right no
 `;
 }
 
+function aloneTalkBlock(ctx: PromptContext, self: string): string {
+  const mates = (ctx.team ?? []).filter((id) => id !== self);
+  if (!ctx.liveTalk || !mates.length) return '';
+  return `
+# Your teammates are on the line
+
+This step was given to you alone, but ${mates.map((m) => `${who(ctx, m)} (\`${m}\`)`).join(', ')} ${mates.length === 1 ? 'is' : 'are'} on the team. When a second view would help (a plan to check, a choice you are unsure of, a result that surprises you), or when the user asks for it, call them in with the arena \`say\` tool: what you say reaches them, they read your work so far, and they answer with \`say\`. \`listen\` hears the answer; with \`wait_seconds\` it waits for it. They give their view and build nothing: the result stays yours.
+`;
+}
+
 export function proposePrompt(ctx: PromptContext, self: string, others: string[]): string {
   const rivals = others.length ? others.map((o) => who(ctx, o)).join(', ') : 'none this run';
-  const live = liveTalkBlock(ctx, others);
+  // Alone on this step, but with teammates on the line: they can be called in to talk.
+  const live = others.length ? liveTalkBlock(ctx, others) : aloneTalkBlock(ctx, self);
   if (ctx.mode === 'discuss') {
     return `You are ${who(ctx, self)}, one of several AI agents given the same question. Other agents: ${rivals}.
 
@@ -567,6 +580,8 @@ export interface AgentPicture {
   moreFiles: number;
   /** For an agent in the middle of a step: whether a message reaches it inside the step, or only after it. */
   reads?: 'inside' | 'after';
+  /** Not working in this run (it was given to the others); a message calls it in to talk. */
+  leftOut?: boolean;
 }
 
 export interface SteerInputs {
@@ -594,6 +609,10 @@ export interface SteerInputs {
 export function steerPrompt(ctx: PromptContext, i: SteerInputs): string {
   const agent = (a: AgentPicture): string => {
     const lines = [`## ${who(ctx, a.id)} (id \`${a.id}\`): ${a.status}${a.activity ? `, ${a.activity}` : ''}`];
+    if (a.leftOut) {
+      lines.push('', 'This run was given to the others, so it is not working on it. Anything you put to it (kind `ask`) calls it in: it reads what the working agents have done, gives its view, and talks with them directly. It builds nothing; the result stays theirs.');
+      return lines.join('\n');
+    }
     if (a.reads === 'inside') lines.push('', 'A message reaches it inside the step it is on: it reads it as soon as the command it is running ends, answers, and goes on working.');
     else if (a.reads === 'after') lines.push('', 'A message reaches it only when the step it is on ends, however long that takes. It answers then.');
     if (a.recent.length) lines.push('', 'The last things it did, oldest first:', ...a.recent.map((r) => `- ${r}`));
@@ -610,7 +629,9 @@ export function steerPrompt(ctx: PromptContext, i: SteerInputs): string {
     : '';
   const thread = i.thread.length ? `\n# ${i.talking ? 'The conversation the agents are having' : 'What the agents said to each other'}\n\n${threadBlock(ctx, i.thread.slice(-30), 0)}\n` : '';
   const kinds = `- \`kind\`: \`"do"\` when the agent's work has to change (it takes this into the step it is on; one that has finished its own result takes it up again, as long as the others are still on theirs), \`"ask"\` when you only want an answer from it (its work goes on untouched). Each agent you write to answers the user itself, right under your reply. When it reads what you write is said with each agent above: tell the user when an answer will take a while because an agent is in the middle of a long step.`;
-  const exchange = 'The agents cannot write to each other, so an exchange between them runs through you, a round at a time: ask each for its view; then give each one what the other said and ask for its reply; and so on, until they agree or it is clear where they differ.';
+  const exchange = ctx.liveTalk
+    ? 'The agents can also talk to each other directly while they work, with their arena `say` and `listen` tools: to have them discuss, ask one to put its view to the other with `say`, or put the question to an agent that is not working in this run to call it in.'
+    : 'The agents cannot write to each other, so an exchange between them runs through you, a round at a time: ask each for its view; then give each one what the other said and ask for its reply; and so on, until they agree or it is clear where they differ.';
   const ends = `- \`stop\`: true only when the user asks for the whole run to be stopped.${i.talking ? ' `wrap`: true to bring the agents\' conversation to a close now.' : ''}`;
   const shape = i.last
     ? 'Reply with your answer to the user as plain text only: no JSON.'
@@ -745,6 +766,34 @@ ${heard.trim()}
 \`\`\`
 
 ${taskBlock(ctx)}${result ? `\n# Your result, in your own words\n\n${clip(result.trim(), 3000)}\n` : ''}`;
+}
+
+/** An agent that is not working in this run is called in to talk: it reads the others' work and gives its view. */
+export function consultPrompt(ctx: PromptContext, self: string, heard: string, workers: { id: string; files: { rel: string; at: string }[] }[], solving: boolean): string {
+  const work = workers.map((w) => {
+    const files = w.files.length
+      ? `Files it has written so far (the real project does not have them; read them here):\n${w.files.map((f) => `- \`${f.rel}\` at \`${f.at}\``).join('\n')}`
+      : 'It has written no files yet.';
+    return `## ${who(ctx, w.id)} (\`${w.id}\`)\n\n${files}`;
+  }).join('\n\n');
+  return `You are ${who(ctx, self)}. This step of the work below was given to ${workers.length ? workers.map((w) => who(ctx, w.id)).join(' and ') : 'the others'}, not to you. Now they (or the judge, for the user) want your view, and you are called in to talk with them:
+
+# What was said to you
+
+${heard.trim()}
+
+# What to do
+
+- First read what they have done so far (below) and whatever of the project you need. You may run read-only commands to check things.
+- Answer with the arena \`say\` tool: your view, concretely. Where you agree, where you see a problem and why, what you would do differently and what it would gain. Only \`say\` reaches them; your reply in this turn is not shown to anyone.
+- Then keep the conversation going while it is useful: \`listen\` with \`wait_seconds\` (up to 120) to hear the answer, and reply with \`say\`. Stop when you have agreed, or when it is clear where you differ; then end your turn with a few lines on where it stands. You are called in again when something new is said to you.
+- Change no files: you give your view, ${workers.length === 1 ? 'they build' : 'they build'} the ${solving ? 'solution' : 'answer'}.
+
+# Their work so far
+
+${work || '(nothing yet)'}
+
+${taskBlock(ctx)}`;
 }
 
 /** An agent whose result was finished takes in what reached it afterwards: the task again, and what is new. */

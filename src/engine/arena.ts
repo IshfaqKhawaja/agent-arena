@@ -5,11 +5,11 @@ import { createAgent } from './agents';
 import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { knownLimits, rememberLimit, type KnownLimit } from './limits';
-import { markSeen, readChat, unheard, type ChatMessage, type Mate } from './talkserver';
+import { markSeen, post, readChat, unheard, type ChatMessage, type Mate } from './talkserver';
 import { calledSkills, installedSkills, withSkills, type Skill } from './skills';
 import { tail } from './proc';
 import {
-  answerPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
+  answerPrompt, consultPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
@@ -223,6 +223,13 @@ export class Arena extends EventEmitter {
   /** This run is a discussion the user asked for (from the start, or because the judge read the follow-up that way). */
   private talking: boolean;
   private readonly carryOn: boolean;
+  /**
+   * Every agent of the team, also those a follow-up was not given to. They stay on the line: a message
+   * to one that is not working brings it in to talk (it gives its view; it builds nothing).
+   */
+  private readonly team: AgentConfig[];
+  /** Agents brought in to talk while they were not working: each one's loop of turns. */
+  private readonly called = new Map<string, Promise<void>>();
   /** Skills the user called for in the task (`/caveman`, `$caveman`): every agent gets them, each in its own way. */
   private readonly skills: Skill[];
   /** Turns whose agent is running now. A stopped run waits a little for them, to keep their sessions. */
@@ -268,6 +275,7 @@ export class Arena extends EventEmitter {
     super();
     this.config = opts.config;
     this.contestants = this.config.agents.filter((a) => a.enabled !== false);
+    this.team = [...this.contestants];
     this.judge = this.config.judge ?? null;
     this.interactive = opts.interactive === true;
     this.attachments = opts.attachments ?? [];
@@ -334,7 +342,8 @@ export class Arena extends EventEmitter {
       labels: Object.fromEntries(all.map((a) => [a.id, agentLabel(a)])),
       clarifications: this.state.clarifications,
       talk: this.state.talk!,
-      liveTalk: this.config.liveTalk && this.contestants.length > 1,
+      liveTalk: this.config.liveTalk && this.team.length > 1,
+      team: this.team.map((a) => a.id),
     };
     this.chatDir = path.join(this.state.runDir, 'chat');
     for (const dir of ['transcripts', 'patches', 'tests', 'turns', 'scratch']) {
@@ -449,6 +458,62 @@ export class Arena extends EventEmitter {
     return notes
       .map((n) => `- ${n.via ? 'Put by the judge, on the user\'s behalf: ' : ''}${(n.attachedText ? `${n.text}\n${n.attachedText}` : n.text).replace(/\n/g, '\n  ')}`)
       .join('\n');
+  }
+
+  /** Agents of the team this run was not given to (a follow-up for one of them), that can still be called in to talk. */
+  private leftOut(): string[] {
+    if (!this.config.liveTalk || this.team.length < 2) return [];
+    return this.team.map((a) => a.id).filter((id) => !this.contestants.some((c) => c.id === id) && this.agentState(id).status !== 'failed');
+  }
+
+  /**
+   * Bring an agent that is not working in this run in to talk: what is said to it reaches it in turns
+   * of its own, read-only, for as long as the run goes on. It reads what the working agents have done,
+   * gives its view with \`say\`, and talks with them; it builds nothing, so the run's result is theirs.
+   */
+  private callIn(id: string): void {
+    if (this.called.has(id) || this.closing || this.state.status !== 'running') return;
+    const loop = (async (): Promise<void> => {
+      const st = this.agentState(id);
+      st.skipped = false;
+      if (!this.sandboxes.has(id)) {
+        const dir = path.join(this.state.sandboxRoot, id);
+        this.setAgent(id, 'working', 'joining to talk: opening the project');
+        const shared = await (this.sharing ??= this.decideSharing());
+        await createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link, shared });
+        this.sandboxes.set(id, dir);
+      }
+      this.setAgent(id, 'idle', '');
+      this.stream(id, 'info', 'Called in to talk: this run was given to the others, and someone wants its view.');
+      let quiet = Date.now();
+      while (!this.closing && !this.aborter.signal.aborted && this.state.status === 'running') {
+        const heard = this.unheardBy(id);
+        if (!heard.length) {
+          // Nothing said to it for a long while: it leaves the line; a new message calls it in again.
+          if (Date.now() - quiet > 20 * 60_000) break;
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        const name = (m: string): string => (m === 'user' ? 'The user' : (this.ctx.labels[m] ?? m));
+        const said = heard.map((m) => `${name(m.from)}${m.to === 'all' ? ' (to everyone)' : ''}: ${m.text}`).join('\n\n');
+        const workers = await Promise.all(this.taking().map(async (w) => {
+          const dir = this.sandboxes.get(w);
+          return { id: w, files: dir ? (await peek(dir).catch(() => ({ files: [], more: 0 }))).files : [] };
+        }));
+        const turn = this.turn(id, 'propose', 'talking with the others', consultPrompt(this.ctx, id, said, workers, this.solving), this.sandboxes.get(id)!, true).then(() => undefined);
+        this.answering.add(turn);
+        try {
+          await turn;
+        } finally {
+          this.answering.delete(turn);
+        }
+        this.setAgent(id, 'idle', '');
+        quiet = Date.now();
+      }
+    })()
+      .catch((e: Error) => this.stream(id, 'error', `Could not join the conversation: ${e.message}`))
+      .finally(() => this.called.delete(id));
+    this.called.set(id, loop);
   }
 
   /** The agents working in this run. */
@@ -631,7 +696,7 @@ export class Arena extends EventEmitter {
       for (const t of Array.isArray(j.tell) && !this.closing ? j.tell : []) {
         if (!t || typeof t !== 'object') continue;
         const { to, message, kind } = t as Record<string, unknown>;
-        const target = to === 'all' ? 'all' : this.taking().find((id) => id === to);
+        const target = to === 'all' ? 'all' : this.taking().find((id) => id === to) ?? this.leftOut().find((id) => id === to);
         if (!target || typeof message !== 'string' || !message.trim()) continue;
         tell.push({ to: target, text: message.trim(), ask: kind === 'ask' });
       }
@@ -640,7 +705,10 @@ export class Arena extends EventEmitter {
       if (stop) (note.did ??= {}).stopped = true;
       // Its answer first, then what it puts to the agents: that is the order the user reads them in.
       settle(withoutJson(result.text).trim() || (typeof j.reply === 'string' ? j.reply.trim() : '') || (tell.length ? 'I have put it to the agents.' : '(The judge sent an empty answer.)'));
-      for (const t of tell) this.relay(note, t.to, t.text, t.ask);
+      for (const t of tell) {
+        if (this.leftOut().includes(t.to)) this.askIn(note, t.to, t.text);
+        else this.relay(note, t.to, t.text, t.ask);
+      }
       if (stop) this.stop();
       else if (tell.length && asBool(j.followUp) === true) this.backTo(note);
     } catch (e) {
@@ -669,6 +737,19 @@ export class Arena extends EventEmitter {
       .catch(() => undefined)
       .finally(() => this.answering.delete(p));
     this.answering.add(p);
+  }
+
+  /**
+   * What the judge puts to an agent that is not working in this run: it goes on the agents' line, which
+   * calls that agent in to talk. Its answer is said to the agents, where the user sees it.
+   */
+  private askIn(about: UserNote, to: string, text: string): void {
+    const judge = this.judge!.id;
+    post(this.chatDir, { from: judge, to, text: `${text}\n\n(For the user. Answer with \`say\`, to the agent it concerns or to \`all\`.)` });
+    const note: UserNote = { id: this.state.notes.length + 1, t: Date.now(), text, to, seenBy: [judge], via: judge, about: about.id, ask: true };
+    note.replies = [{ t: Date.now(), by: to, text: 'was called in to talk with the others; what they say is under "The agents are talking while they work".', auto: true }];
+    this.state.notes.push(note);
+    this.readChat();
   }
 
   /** What the judge puts to an agent after the user wrote to the judge. The agent answers the user itself. */
@@ -703,6 +784,9 @@ export class Arena extends EventEmitter {
     const done = [...new Set(this.state.phases.filter((p) => p.status === 'done').map((p) => STEP_WORDS[p.name]))];
     const step = `${running ? `The step now: ${STEP_WORDS[running.name]}${running.round > 1 ? ` (round ${running.round})` : ''}.` : 'Between two steps.'}${done.length ? ` Done so far: ${done.join('; ')}.` : ''}`;
     const agents: AgentPicture[] = [];
+    for (const id of this.leftOut().filter((x) => !this.called.has(x))) {
+      agents.push({ id, status: 'not working in this run', activity: '', recent: [], files: [], moreFiles: 0, leftOut: true });
+    }
     for (const a of this.state.agents) {
       if (a.role === 'judge' || a.skipped) continue;
       const dir = this.sandboxes.get(a.id);
@@ -885,7 +969,7 @@ export class Arena extends EventEmitter {
     }
     if (typeof o.liveTalk === 'boolean' && o.liveTalk !== c.liveTalk) {
       c.liveTalk = o.liveTalk;
-      this.ctx.liveTalk = o.liveTalk && this.contestants.length > 1;
+      this.ctx.liveTalk = o.liveTalk && this.team.length > 1;
       said.push(o.liveTalk ? 'the agents can talk to each other while they work' : 'the agents do not talk to each other while they work');
     }
     if (typeof o.subagents === 'boolean' && o.subagents !== c.subagents) {
@@ -1361,8 +1445,8 @@ export class Arena extends EventEmitter {
    * work beside it. Every turn of the run gets it, so the tools of a session stay the same.
    */
   private talkFor(agentId: string): TurnRequest['talk'] {
-    if (!this.config.liveTalk || this.contestants.length < 2 || !this.contestants.some((a) => a.id === agentId)) return undefined;
-    const team: Mate[] = this.contestants.map((a) => ({ id: a.id, label: this.ctx.labels[a.id] ?? a.id }));
+    if (!this.config.liveTalk || this.team.length < 2 || !this.team.some((a) => a.id === agentId)) return undefined;
+    const team: Mate[] = this.team.map((a) => ({ id: a.id, label: this.ctx.labels[a.id] ?? a.id }));
     return {
       // Inside VS Code this is its own runtime, which runs as plain Node with this set.
       command: process.execPath,
@@ -1373,7 +1457,7 @@ export class Arena extends EventEmitter {
 
   /** Follow what the agents say to each other, for as long as the run goes on. */
   private followChat(): void {
-    if (this.contestants.length < 2) return;
+    if (this.team.length < 2) return;
     fs.mkdirSync(this.chatDir, { recursive: true });
     this.chatTimer = setInterval(() => this.readChat(), 400);
     this.chatTimer.unref();
@@ -1392,8 +1476,13 @@ export class Arena extends EventEmitter {
       this.chatSeen.add(m.id);
       (this.state.chat ??= []).push(m);
       this.stream(m.from, 'info', `To ${name(m.to)}: ${m.text}`);
-      const to = m.to === 'all' ? this.contestants.map((a) => a.id).filter((id) => id !== m.from) : [m.to];
+      const to = m.to === 'all' ? this.team.map((a) => a.id).filter((id) => id !== m.from) : [m.to];
       for (const id of to) {
+        // Not working in this run: the message brings it in to talk.
+        if (this.leftOut().includes(id)) {
+          this.callIn(id);
+          continue;
+        }
         const put = this.live.get(id);
         if (!put) continue;
         const text = `[${name(m.from)} says${m.to === 'all' ? ' to everyone' : ' to you'}, while you both work]\n\n${m.text}\n\n(If it needs an answer, answer with the arena \`say\` tool, then go on with your work.)`;
