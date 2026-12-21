@@ -88,8 +88,8 @@ function checkAgent(raw: unknown, where: string): AgentConfig {
     throw new Error(`${where} (${id}): "args" must be a list of strings`);
   }
   if (raw.env !== undefined && !isObject(raw.env)) throw new Error(`${where} (${id}): "env" must be an object`);
-  if (raw.access !== undefined && raw.access !== 'full' && raw.access !== 'restricted') {
-    throw new Error(`${where} (${id}): "access" must be "full" or "restricted"`);
+  if (raw.access !== undefined && raw.access !== 'full' && raw.access !== 'unchecked' && raw.access !== 'restricted') {
+    throw new Error(`${where} (${id}): "access" must be "full", "unchecked" or "restricted"`);
   }
   if (raw.subagents !== undefined && typeof raw.subagents !== 'boolean') throw new Error(`${where} (${id}): "subagents" must be true or false`);
   const agent = { ...(raw as unknown as AgentConfig) };

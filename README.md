@@ -478,6 +478,12 @@ Without a judge every agent works on it. **💬 Discuss** next to Send makes it 
 the judge would have decided (see "The agents talking to each other"). **Change agents or models** under the box takes the follow-up
 to the start screen instead, where you can pick another team or other settings.
 
+While a run goes on, **Model ▾** on an agent's card (and on the judge's) picks another model of the
+same tool and how hard it thinks. The agent uses it from its next step, in the same conversation; a
+step already running finishes on the model it started with. The next message in the conversation
+starts on the new model too. To put another tool in a seat (Claude for Codex), use **Change agents
+or models** for the next message.
+
 The 📎 in that box attaches to the message, the same ways as on the start screen (files, a folder,
 the open file, the selected text, a pasted picture, files dropped with Shift held). The files are put
 in every copy before any agent is told about the message, and the message names them. A follow-up
@@ -504,7 +510,16 @@ side bar reopen any of them.
 | Setting | Claude Code | Codex |
 |---|---|---|
 | Everything they normally have (default) | Auto permission mode: all tools, your MCP servers, skills, browser and web, each action checked by Claude Code's own safety classifier | Full access, as with `--yolo`: the whole machine (GPUs, data, caches, network), your MCP servers, no approval prompts |
+| Everything, no checks | Everything, with no safety check (`bypassPermissions`, as with `--dangerously-skip-permissions`): commands that reach outside the project run too, such as restarting a service or starting a server | The same as Everything |
 | Files and shell in their copy only | Edits auto-accepted in the copy, shell allowed, no MCP tools | Its sandbox with writes limited to its copy, network off |
+
+On Everything, Claude Code's safety check may refuse a command that reaches outside the project
+(restarting your workers through `systemd-run --user`, say), and the agent then asks you to do it.
+Choose **Everything, no checks** to let it. Your project itself stays protected in their layers or
+copies either way. Where no-checks mode is not allowed (an organization policy, running as root),
+Claude falls back to auto mode and the run's notes say so. You can change this during a run in
+**⚙ Options → What the agents may use**, from each agent's next step; `"access": "unchecked"` in the
+config file.
 
 By default an agent works as it does when you run it yourself: the same tools, MCP servers, model,
 GPUs and terminal, subagents included, and no time limit on a turn. What differs is only that its
@@ -563,7 +578,7 @@ Agents written here appear in the panel's **Add agent** list next to the detecte
 | `type` | `claude`, `codex` or `custom` (any command). |
 | `model`, `effort` | Passed to the CLI. Empty: its own default. `"model": "auto"` changes model with the step. |
 | `tiers` | For `auto`: the seat's own `strong`, `balanced` and `cheap` models, each `{ "model": ..., "effort": ... }`. Claude Code and Codex have built-in ones; a `custom` agent on `auto` must give them, and takes them as `{model}` and `{effort}` in `args`. |
-| `access` | `full` (default) or `restricted`, as in the table above. |
+| `access` | `full` (default), `unchecked` or `restricted`, as in the table above. |
 | `subagents` | `true`: this seat may start subagents of its own. Default: the run's `subagents`, which is `true`. |
 | `command` | The executable. Required for `custom`. |
 | `args` | `claude`/`codex`: extra arguments, appended. `custom`: the whole argument list. |

@@ -3655,3 +3655,95 @@ test('an agent its plan\'s limit stopped carries on in the same step once the us
     else process.env.CODEX_HOME = was;
   }
 });
+
+test('what the agents may use: no checks runs Claude with bypassPermissions, and falls back to auto mode where that is refused', async () => {
+  const scratch = runsDir();
+  const tool = (refuse: boolean): { command: string; args: string } => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-cli-'));
+    const args = path.join(dir, 'args.jsonl');
+    const ok = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'done', session_id: 's' });
+    fs.writeFileSync(path.join(dir, 'tool'), `#!/usr/bin/env node
+const fs = require('fs');
+const a = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(args)}, JSON.stringify(a) + '\\n');
+if (${refuse} && a.includes('bypassPermissions')) { process.stderr.write('Error: --permission-mode bypassPermissions is not available: disabled by your organization\\n'); process.exit(1); }
+process.stdin.resume();
+process.stdin.once('data', () => { process.stdout.write(${JSON.stringify(ok + '\n')}); });
+`);
+    fs.chmodSync(path.join(dir, 'tool'), 0o755);
+    return { command: path.join(dir, 'tool'), args };
+  };
+  const run = async (access: AgentConfig['access'], refuse = false): Promise<{ result: TurnResult; args: string[][]; notes: string[] }> => {
+    const t = tool(refuse);
+    const notes: string[] = [];
+    const result = await createAgent({ id: 'c', type: 'claude', env: { ANTHROPIC_API_KEY: null }, command: t.command, access }).run({
+      prompt: 'hello', cwd: scratch, readOnly: false, timeoutMs: 20000, signal: new AbortController().signal, workspace: scratch, scratchDir: scratch,
+      onEvent: () => undefined, onNotice: (n) => void notes.push(n),
+    });
+    return { result, args: fs.readFileSync(t.args, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]), notes };
+  };
+  const mode = (a: string[]): string | undefined => a[a.indexOf('--permission-mode') + 1];
+  assert.equal(mode((await run('full')).args[0]), 'auto', 'full: everything, approved by the safety check');
+  assert.equal(mode((await run(undefined)).args[0]), 'auto');
+  assert.equal(mode((await run('restricted')).args[0]), 'acceptEdits');
+  const free = await run('unchecked');
+  assert.equal(free.result.ok, true, free.result.error);
+  assert.deepEqual(free.args.map(mode), ['bypassPermissions'], 'no checks: nothing stands between it and a command');
+  // Refused here (a policy): the turn runs anyway, in auto mode, and the run's notes say so once.
+  const refused = await run('unchecked', true);
+  assert.equal(refused.result.ok, true, refused.result.error);
+  assert.deepEqual(refused.args.map(mode), ['bypassPermissions', 'auto']);
+  assert.match(refused.notes.join('\n'), /no checks is not allowed here; it continues in auto mode/);
+  assert.throws(() => resolveConfig({ ...base, agents: [{ id: 'a', type: 'claude', access: 'everything' }] }), /"access" must be "full", "unchecked" or "restricted"/);
+});
+
+test('another model for a seat while the run goes on: its next step uses it, in the same conversation', async () => {
+  const seen: { id: string; phase: Phase; model?: string; effort?: string; resume?: string }[] = [];
+  let arena!: Arena;
+  const configs = new Map<string, AgentConfig>();
+  const record = (id: string, phase: Phase, req: TurnRequest): void => {
+    const c = configs.get(id)!;
+    seen.push({ id, phase, model: req.model ?? c.model, effort: req.model !== undefined ? req.effort : c.effort, resume: req.resume });
+  };
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.',
+    config: resolveConfig({ ...base, judge: null, agents: [{ id: 'a', type: 'claude', model: 'claude-sonnet-5-5', effort: 'medium' }, { id: 'b', type: 'custom', command: 'x' }] }),
+    agentFactory: (config) => {
+      configs.set(config.id, config);
+      return factory({
+        a: (phase, req) => {
+          record('a', phase, req);
+          if (phase === 'propose') {
+            // Changed while its first step runs: that step keeps the model it started with.
+            assert.equal(arena.setModel('a', 'claude-opus-5-5', 'high', 'Claude · Opus 5.5 · high'), undefined);
+            fix(req.cwd, 'add', 'sub', 'mul');
+            return ok('## Approach\nall three');
+          }
+          return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+        },
+        b: (phase, req) => {
+          if (phase === 'propose') {
+            assert.match(arena.setModel('b', 'other', '') ?? '', /runs a command of its own/, 'a custom tool has its model in its command');
+            assert.equal(arena.options().access, 'full');
+            assert.deepEqual(arena.setOptions({ access: 'unchecked' }), ['the agents may use everything, with no checks on what they run']);
+            assert.deepEqual([configs.get('a')!.access, configs.get('b')!.access], ['unchecked', undefined], 'a custom tool runs as its command says');
+            assert.equal(arena.options().access, 'unchecked');
+            fix(req.cwd, 'add');
+            return ok('## Approach\nadd');
+          }
+          return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+        },
+      })(config);
+    },
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  const a = seen.filter((x) => x.id === 'a');
+  assert.deepEqual([a[0].phase, a[0].model, a[0].effort], ['propose', 'claude-sonnet-5-5', 'medium']);
+  assert.ok(a.length > 1);
+  for (const later of a.slice(1)) assert.deepEqual([later.model, later.effort], ['claude-opus-5-5', 'high'], later.phase);
+  assert.ok(a.slice(1).some((x) => x.resume === 'a-session'), 'it goes on in the session it had');
+  const seat = state.agents.find((x) => x.id === 'a')!;
+  assert.deepEqual([seat.label, seat.model, seat.effort], ['Claude · Opus 5.5 · high', 'claude-opus-5-5', 'high']);
+  assert.ok(state.log.some((l) => /^You moved a to Claude · Opus 5\.5 · high\. The step it is on finishes on the model it started with/.test(l.text)));
+});

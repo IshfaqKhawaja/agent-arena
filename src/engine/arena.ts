@@ -14,7 +14,7 @@ import {
   afterLimitPrompt, answerPrompt, consultPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
-import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
+import { JOB_LABEL, TIERS, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
 import {
   branchSlug, createSandbox, defaultSandboxRoot, discardChanges as dropNow, folderOf, hasChanges as dirtyNow, isShared, markBase, pathIn, peek, resultBranch, runIn,
   sandboxExists, shareable, snapshot as recordNow,
@@ -573,6 +573,52 @@ export class Arena extends EventEmitter {
     }
   }
 
+  /** A session to resume: kept last in the map, so the newest key of a seat's folder is its latest conversation. */
+  private keepSession(key: string, session: string): void {
+    this.sessions.delete(key);
+    this.sessions.set(key, session);
+  }
+
+  /**
+   * The user picked another model for a seat while the run goes on. Its next step uses it, in the
+   * same conversation: the session it had last in each folder is resumed on the new model. A step
+   * already running finishes on the model it started with. Returns why it cannot be done, if so.
+   */
+  setModel(agentId: string, model: string, effort = '', label?: string): string | undefined {
+    const agent = this.agents.get(agentId);
+    if (!agent || this.state.status !== 'running' || this.closing) return 'That agent is not in a run that is going.';
+    const cfg = agent.config;
+    if (cfg.type === 'custom') return `${this.ctx.labels[agentId] ?? agentId} runs a command of its own, with its model in it: pick another model for the next message, under the box.`;
+    if (model === 'auto' && !cfg.tiers) return 'This tool cannot pick a model for each step.';
+    const st = this.agentState(agentId);
+    const was = st.label;
+    cfg.model = model || undefined;
+    cfg.effort = model === 'auto' ? undefined : effort || undefined;
+    this.fellBack.delete(agentId);
+    this.refused.delete(agentId);
+    st.model = model;
+    st.effort = model === 'auto' ? '' : effort;
+    st.auto = isAuto(cfg);
+    st.using = undefined;
+    if (label) {
+      st.label = label;
+      this.ctx.labels[agentId] = label;
+    }
+    // The conversation goes on: the latest session of each folder is resumed under the key the new model uses.
+    const latest = new Map<string, string>();
+    for (const [key, session] of this.sessions) {
+      const [id, cwd] = key.split('\n');
+      if (id === agentId) latest.set(cwd, session);
+    }
+    const models = model === 'auto' ? TIERS.map((t) => cfg.tiers?.[t]?.model).filter((m): m is string => m !== undefined) : [''];
+    for (const [cwd, session] of latest) for (const m of models) this.keepSession(`${agentId}\n${cwd}\n${m}`, session);
+    const now = label ?? describeChoice({ model: model === 'auto' ? 'Auto' : model, effort: st.effort });
+    this.log('info', `You moved ${was} to ${now}. ${st.status === 'working' ? 'The step it is on finishes on the model it started with; from its next step it' : 'From its next step it'} uses the new one, in the same conversation.`);
+    this.stream(agentId, 'info', `Model changed by you: ${now}, from its next step.`);
+    this.changed();
+    return undefined;
+  }
+
   /** The agents working in this run. */
   private taking(): string[] {
     return this.contestants.map((a) => a.id).filter((id) => {
@@ -1005,7 +1051,11 @@ export class Arena extends EventEmitter {
   /** The settings that can change while the run goes on, as they stand now. */
   options(): LiveOptions {
     const c = this.config;
-    return { ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, liveTalk: c.liveTalk, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch };
+    const access = [...this.agents.values()].filter((a) => a.config.type !== 'custom').map((a) => a.config.access ?? 'full');
+    return {
+      ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, liveTalk: c.liveTalk, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch,
+      access: access.length && access.every((x) => x === access[0]) ? access[0] : undefined,
+    };
   }
 
   setOptions(o: LiveOptions): string[] {
@@ -1035,6 +1085,10 @@ export class Arena extends EventEmitter {
       c.liveTalk = o.liveTalk;
       this.ctx.liveTalk = o.liveTalk && this.team.length > 1;
       said.push(o.liveTalk ? 'the agents can talk to each other while they work' : 'the agents do not talk to each other while they work');
+    }
+    if ((o.access === 'full' || o.access === 'unchecked' || o.access === 'restricted') && o.access !== this.options().access) {
+      for (const a of this.agents.values()) if (a.config.type !== 'custom') a.config.access = o.access;
+      said.push({ full: 'the agents may use everything they normally can, Claude\'s safety check approving each command', unchecked: 'the agents may use everything, with no checks on what they run', restricted: 'the agents may use only the files in their copy' }[o.access]);
     }
     if (typeof o.subagents === 'boolean' && o.subagents !== c.subagents) {
       c.subagents = o.subagents;
@@ -1226,7 +1280,7 @@ export class Arena extends EventEmitter {
       if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
       const going = once(sent).then((r) => {
         // Stopped in the middle: the session holds what it did so far, and a follow-up carries on in it.
-        if (this.aborter.signal.aborted && r.sessionId && !look) this.sessions.set(key, r.sessionId);
+        if (this.aborter.signal.aborted && r.sessionId && !look) this.keepSession(key, r.sessionId);
         return r;
       });
       this.inflight.add(going);
@@ -1237,7 +1291,7 @@ export class Arena extends EventEmitter {
       }
       if (this.aborter.signal.aborted || look?.signal.aborted || this.wasCut(agentId, job, beside)) break;
       if (result.ok) {
-        if (result.sessionId && !look) this.sessions.set(key, result.sessionId);
+        if (result.sessionId && !look) this.keepSession(key, result.sessionId);
         break;
       }
       const oneModel = modelLimit(result.error ?? '', pick ? pick.choice : own);
@@ -1304,7 +1358,7 @@ export class Arena extends EventEmitter {
         this.changed();
         break;
       }
-      if (next.sessionId) this.sessions.set(key, next.sessionId);
+      if (next.sessionId) this.keepSession(key, next.sessionId);
       const stands = /^\s*[`*]*@stands\b[`*]*[ \t]*:?\s*/i.exec(next.text);
       for (const r of said) {
         if (r.status === 'answered') continue;
@@ -1339,7 +1393,7 @@ export class Arena extends EventEmitter {
         this.stream(agentId, 'error', `Could not take in your message (${next.error ?? 'unknown error'}); the earlier reply stands.`);
         break;
       }
-      if (next.sessionId) this.sessions.set(key, next.sessionId);
+      if (next.sessionId) this.keepSession(key, next.sessionId);
       result = next;
     }
     fs.writeFileSync(base + '.reply.md', result.ok ? result.text : `FAILED: ${result.error}\n\n${result.text}`);

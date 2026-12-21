@@ -348,6 +348,8 @@ export interface RosterEntry {
   provider: string;
   model: string;
   effort: string;
+  /** The id the seat had: kept when its model was changed during a run, so its work and session carry on. */
+  seat?: string;
 }
 
 /** Turn "this provider, this model, this effort" into a runnable agent. Ids are unique within `taken`. */
@@ -361,7 +363,7 @@ export function agentFor(p: Provider, entry: RosterEntry, taken: Set<string>, ro
   const modelLabel = auto ? 'Auto' : (p.models.find((m) => m.id === entry.model)?.label ?? entry.model);
   const slug = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   const stem = role === 'judge' ? 'judge' : [p.id, slug(entry.model), entry.effort].filter(Boolean).join('-').slice(0, 28) || p.id;
-  let id = stem;
+  let id = entry.seat && role === 'agent' && !taken.has(entry.seat) ? entry.seat : stem;
   for (let n = 2; taken.has(id); n++) id = `${stem}-${n}`;
   taken.add(id);
   const label = [p.label.replace(/ (Code|CLI|Agent)$/, ''), entry.model ? modelLabel : '', entry.effort].filter(Boolean).join(' · ');

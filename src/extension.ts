@@ -21,7 +21,7 @@ interface StartMessage {
   rounds: number;
   test: string;
   ask: 'never' | 'start' | 'always';
-  access: 'full' | 'restricted';
+  access: 'full' | 'unchecked' | 'restricted';
   /** For seats on auto: the strength of model per kind of step. */
   routing?: Partial<Record<Job, Tier>>;
   writeup?: boolean;
@@ -178,6 +178,7 @@ type FromView =
   | { type: 'options'; id: string; options: LiveOptions }
   | { type: 'answer'; answers: Record<string, string> | null }
   | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
+  | { type: 'setModel'; id: string; agent: string; model: string; effort?: string }
   | { type: 'copy'; text: string; what?: string }
   | { type: 'attach'; what: 'files' | 'folder' | 'active' | 'selection' }
   | { type: 'attachUris'; uris: string[] }
@@ -757,6 +758,9 @@ class Controller {
       case 'attachData':
         await this.attach(m);
         return;
+      case 'setModel':
+        await this.setModel(m.id, m.agent, m.model, m.effort ?? '');
+        return;
       case 'say':
         if (!(this.arena && this.shown === this.arena.state && this.arena.say(m.text, m.to, attachmentsOf(m.attachments)))) {
           this.notice('error', 'This run is over, so the message was not sent. Use Follow up to continue from it.');
@@ -921,7 +925,7 @@ class Controller {
         for (let n = 2; taken.has(id); n++) id = `${fromConfig.id}-${n}`;
         taken.add(id);
         // The model and effort picked in the panel for this run win over the file's.
-        const agent: AgentConfig = { ...fromConfig, id, enabled: true };
+        const agent: AgentConfig = { ...fromConfig, id, enabled: true, access: fromConfig.access ?? m.access };
         const changed = (e.model || '') !== (fromConfig.model ?? '') || (e.effort || '') !== (fromConfig.effort ?? '');
         if (changed && p) {
           agent.model = e.model || undefined;
@@ -1245,9 +1249,50 @@ class Controller {
     } catch {
       // an older run: the project's settings
     }
-    const c = live?.options() ?? this.config().config ?? DEFAULT_CONFIG;
+    const c: LiveOptions = live?.options() ?? this.config().config ?? DEFAULT_CONFIG;
     const pick = <K extends keyof LiveOptions>(k: K): LiveOptions[K] => (live ? c[k] : (how[k as keyof StartMessage] as LiveOptions[K]) ?? c[k]);
-    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), liveTalk: pick('liveTalk'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch') };
+    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), liveTalk: pick('liveTalk'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch'), access: live ? c.access : how.access ?? 'full' };
+  }
+
+  /**
+   * Another model for a seat while its run goes on. The run uses it from the seat's next step, and the
+   * run's record keeps it, so the next message in the conversation starts on it too.
+   */
+  private async setModel(id: string, agentId: string, model: string, effort: string): Promise<void> {
+    const arena = this.hub.running().find((a) => a.state.id === id);
+    const seat = arena?.state.agents.find((a) => a.id === agentId);
+    if (!arena || !seat) return this.notice('error', 'This run is over: pick the model for the next message under the box.');
+    const p = this.providers(await this.detected(), this.config().config ?? DEFAULT_CONFIG).providers.find((x) => x.id === seat.provider);
+    const known = p?.models.find((x) => x.id === model);
+    if (!p || (model !== 'auto' && !known) || known?.unusable) return this.notice('error', 'That model cannot be used here.');
+    const efforts = known?.efforts?.length ? known.efforts : p.efforts;
+    if (effort && (model === 'auto' || !efforts.includes(effort))) effort = '';
+    const name = [p.label.replace(/ (Code|CLI|Agent)$/, ''), model === 'auto' ? 'Auto' : model ? known!.label : '', effort].filter(Boolean).join(' · ');
+    const label = seat.role === 'judge' ? `Judge (${name})` : name;
+    const why = arena.setModel(agentId, model, effort, label);
+    if (why) return this.notice('error', why);
+    // The run's record, so a follow-up starts on the new model: seats are recorded in the order they run in.
+    const entry: RosterEntry = { provider: p.id, model, effort, seat: seat.role === 'judge' ? undefined : agentId };
+    const at = arena.state.agents.filter((a) => a.role === 'contestant').findIndex((a) => a.id === agentId);
+    const put = (how: { agents: RosterEntry[]; judge: RosterEntry | null }): boolean => {
+      if (seat.role === 'judge') {
+        if (!how.judge || how.judge.provider !== p.id) return false;
+        how.judge = entry;
+        return true;
+      }
+      if (at < 0 || how.agents[at]?.provider !== p.id) return false;
+      how.agents[at] = entry;
+      return true;
+    };
+    const file = path.join(arena.state.runDir, 'start.json');
+    try {
+      const how = JSON.parse(fs.readFileSync(file, 'utf8')) as StartMessage;
+      if (put(how)) fs.writeFileSync(file, JSON.stringify(how));
+    } catch {
+      // an older run with no record of how it started
+    }
+    const roster = this.context.workspaceState.get<{ agents: RosterEntry[]; judge: RosterEntry | null }>(ROSTER_KEY);
+    if (roster && put(roster)) await this.context.workspaceState.update(ROSTER_KEY, roster);
   }
 
   /** Settings changed from under a run: the run takes them if it is going, and a follow-up from it starts with them. */
@@ -1261,6 +1306,7 @@ class Controller {
     if (typeof raw.grace === 'number' && raw.grace >= 0 && raw.grace <= 100) o.grace = raw.grace;
     if (raw.apply === 'auto' || raw.apply === 'approve' || raw.apply === 'manual') o.apply = raw.apply;
     for (const k of ['peerVote', 'subagents', 'liveTalk', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
+    if (raw.access === 'full' || raw.access === 'unchecked' || raw.access === 'restricted') o.access = raw.access;
     this.hub.running().find((a) => a.state.id === id)?.setOptions(o);
     const file = path.join(run.runDir, 'start.json');
     try {

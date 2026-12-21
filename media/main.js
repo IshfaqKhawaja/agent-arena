@@ -385,8 +385,10 @@
             el('input', { type: 'text', value: test, 'aria-label': 'Command that checks a result', placeholder: 'for example: npm test', oninput: (e) => { draft.test = e.target.value; persist(); } }),
             el('span', { class: 'muted small', text: 'With one, every result is run and scored. Without one, the agents and the judge decide by reading.' })) : null,
           group('What may the agents use?',
-            radios('What may the agents use', 'access', draft.access, [['full', 'Everything they normally can'], ['restricted', 'Only the files in their copy']], (v) => { draft.access = v; persist(); render(); }),
-            'Everything: the web and the tools you have connected to them.'),
+            radios('What may the agents use', 'access', draft.access, [['full', 'Everything they normally can'], ['unchecked', 'Everything, no checks'], ['restricted', 'Only the files in their copy']], (v) => { draft.access = v; persist(); render(); }),
+            draft.access === 'unchecked'
+              ? 'Every command runs without a safety check, also outside the project: restarting a service, starting a server, deleting files. Claude runs as with --dangerously-skip-permissions; Codex runs this way on Everything already. Your project itself stays protected in their copies.'
+              : 'Everything: the web and the tools you have connected to them. Claude\'s safety check still approves each command, and may refuse ones that reach outside the project.'),
           fold('advanced', 'Advanced', { class: 'advanced' },
             el('div', { class: 'grid2' },
               field('Combining the results into one',
@@ -451,6 +453,8 @@
         'Once one result passes every test, the others get that much more time than it took; whoever has not finished is left out. Faster, but in the benchmark it lost a task the full arena solved.'] : null,
       ['peerVote', 'Agents judge each other\'s results', o.peerVote === false ? 'no' : 'yes', [['yes', 'Yes'], ['no', 'No']], !many ? 'Needs two agents.' : ctx.solve && o.apply === 'manual' && 'Off when you pick the result yourself.',
         'At the end each agent ranks every result, its own included. Without a judge their ranking picks the winner; with one, the judge sees it and must say why if it picks another. One more turn per agent.'],
+      o.access ? ['access', 'What the agents may use', o.access, [['full', 'Everything'], ['unchecked', 'Everything, no checks'], ['restricted', 'Their copy only']], false,
+        'Everything: Claude\'s safety check approves each command, and may refuse ones that reach outside the project. No checks: every command runs, also outside the project (restarting a service, starting a server). From each agent\'s next step.'] : null,
       ['subagents', 'Subagents', o.subagents ? 'yes' : 'no', [['yes', 'Yes'], ['no', 'No']], false,
         'Yes: an agent may hand parts of its work to helpers on its own model. Several at once can use up a plan\'s limit in minutes.'],
       ctx.solve ? ['apply', 'When a result is picked', o.apply, [['approve', 'Ask me'], ['auto', 'Apply it'], ['manual', 'I pick']], false,
@@ -883,7 +887,7 @@
     }
   }
 
-  function laneHead(a) {
+  function laneHead(a, run) {
     const u = a.usage;
     const cost = costOf(u);
     const use = [u.turns ? `${u.turns} turn${u.turns === 1 ? '' : 's'}` : '', u.inputTokens || u.outputTokens ? `${tokens(u.inputTokens)} in · ${tokens(u.outputTokens)} out` : '', cost ? cost.text : ''].filter(Boolean).join(' · ');
@@ -893,7 +897,8 @@
         a.role === 'judge' ? el('span', { class: 'swatch cj' }) : dot(a.id),
         el('strong', { text: a.label }),
         el('span', { class: 'spacer' }),
-        el('span', { class: 'muted small', title: cost ? cost.title : '', text: use })),
+        el('span', { class: 'muted small', title: cost ? cost.title : '', text: use }),
+        run ? liveModelChip(a, run) : null),
       el('div', { class: 'row lane-state ' + a.status },
         a.status === 'working' ? el('span', { class: 'spinner' }) : el('span', { class: 'dot ' + a.status }),
         el('span', { class: a.status === 'failed' ? 'error small' : 'muted small', text: a.status === 'idle' && a.activity ? a.activity : state }),
@@ -901,7 +906,7 @@
     ];
   }
 
-  function agentLane(a) {
+  function agentLane(a, state) {
     let lane = lanes.get(a.id);
     if (!lane) {
       lane = { head: el('div', { class: 'lane-head' }), body: el('div', { class: 'lane-body' }), root: null, keep: { bottom: true, top: 0 } };
@@ -909,7 +914,7 @@
       lanes.set(a.id, lane);
       for (const item of transcripts[a.id] || []) addToLane(lane, item, a.id);
     }
-    lane.head.replaceChildren(...laneHead(a));
+    lane.head.replaceChildren(...laneHead(a, state));
     return lane;
   }
 
@@ -940,9 +945,40 @@
     return a.activity ? cap(a.activity) : 'Waiting for its turn';
   }
 
+  /** While the run goes on: another model for this seat (the judge's too), from its next step, in the same conversation. */
+  function liveModelChip(a, state) {
+    if (state.status !== 'running' || a.type === 'custom') return null;
+    const p = provider(a.provider);
+    if (!p || !p.models.length) return null;
+    const key = 'livemodel:' + a.id;
+    const open = menu === key;
+    const cur = a.auto ? 'auto' : a.model || '';
+    const send = (model, effort) => { menu = null; render(); vscode.postMessage({ type: 'setModel', id: state.id, agent: a.id, model, effort }); };
+    const model = p.models.find((m) => m.id === cur);
+    const efforts = a.auto ? [] : ((model && model.efforts && model.efforts.length ? model.efforts : p.efforts) || []);
+    const pick = (on, title, sub, onclick, disabled) => el('button', { class: 'pick' + (on ? ' on' : ''), role: 'menuitemradio', 'aria-checked': String(on), disabled, onclick },
+      el('span', { class: 'tick', text: on ? '✓' : '' }),
+      el('span', { class: 'pick-text' }, el('span', { text: title }), sub ? el('span', { class: 'muted small', text: sub }) : null));
+    return el('div', { class: 'menuwrap livemodel' },
+      el('button', {
+        class: 'chip modelchip' + (open ? ' on' : ''), 'aria-haspopup': 'menu', 'aria-expanded': String(open),
+        title: `Change the model ${a.role === 'judge' ? 'the judge' : 'this agent'} uses, from its next step. It keeps its conversation.`,
+        onclick: (e) => { e.stopPropagation(); menu = open ? null : key; render(); },
+      }, el('span', { text: 'Model' }), el('span', { class: 'caret', text: '▾' })),
+      open ? el('div', { class: 'menu seatmenu', role: 'menu', onclick: (e) => e.stopPropagation() },
+        el('div', { class: 'menu-label', text: 'Model, from its next step' }),
+        p.tiers ? pick(cur === 'auto', 'Auto', 'Picks a model for each step: strong for hard ones, cheaper for simple ones.', () => send('auto', '')) : null,
+        p.models.map((m) => pick(cur === m.id, m.id ? m.label : 'Default', m.note || (m.id ? '' : 'the model and effort set in the tool'), () => send(m.id, ''), !!m.unusable)),
+        efforts.length ? [
+          el('div', { class: 'menu-label', text: 'How hard it thinks' }),
+          el('div', { class: 'picks-row' }, [''].concat(efforts).map((x) => el('button', { class: 'seg' + ((a.effort || '') === x ? ' on' : ''), 'aria-pressed': String((a.effort || '') === x), text: x || 'default', onclick: () => send(cur, x) }))),
+        ] : null,
+        el('div', { class: 'muted small menu-note', text: (a.status === 'working' ? 'The step it is on now finishes on the model it started with. ' : '') + 'It keeps its conversation, and the next message in this conversation starts on the new model too.' })) : null);
+  }
+
   /** One agent as a row: who, what it is doing, what it has produced. A click shows what it thought and did. */
   function agentCard(a, state) {
-    const lane = agentLane(a);
+    const lane = agentLane(a, state);
     const open = expanded.has(a.id);
     const mine = state.candidates.filter((c) => c.author === a.id && c.status !== 'building');
     const tagOf = (c) => el('span', {
@@ -965,7 +1001,9 @@
       a.status === 'failed'
         ? el('span', { class: 'error small detail', text: (a.activity || '').replace(/^.*? failed: /, '') })
         : open ? null : el('span', { class: 'latest muted small', 'data-latest': a.id, text: latest[a.id] || '' }));
-    return el('div', { class: 'agentcard ' + (a.role === 'judge' ? 'cj' : colorOf(a.id)) }, head, open ? lane.body : null);
+    const chip = liveModelChip(a, state);
+    return el('div', { class: 'agentcard ' + (a.role === 'judge' ? 'cj' : colorOf(a.id)) + (menu === 'livemodel:' + a.id ? ' menuopen' : '') },
+      chip ? el('div', { class: 'cardtop' }, head, chip) : head, open ? lane.body : null);
   }
 
   function agentsSection(state) {
@@ -986,7 +1024,7 @@
     if (laneView === 'list') return [bar, el('div', { class: 'agentlist' }, used.map((a) => agentCard(a, state))), rest];
     const grid = el('div', { class: 'lanes' + (laneView === 'all' ? '' : ' solo') });
     if (laneView === 'feed') grid.append(feedLane(state).root);
-    else for (const a of used) { const lane = agentLane(a); lane.root.append(lane.body); grid.append(lane.root); }
+    else for (const a of used) { const lane = agentLane(a, state); lane.root.append(lane.body); grid.append(lane.root); }
     return [bar, grid, rest];
   }
 

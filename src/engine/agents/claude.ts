@@ -23,6 +23,8 @@ let keyRefused = false;
 const PAID_ELSEWHERE = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 /** Set once `--permission-mode auto` was refused. */
 let autoRefused = false;
+/** Set once `--permission-mode bypassPermissions` was refused (a policy, or running as root). */
+let bypassRefused = false;
 
 function describeTool(name: string, input: Record<string, unknown>): string {
   const pick = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? input.description ?? '';
@@ -51,6 +53,12 @@ export class ClaudeAgent implements Agent {
     const keyProblem = /credit balance is too low|invalid api key|invalid x-api-key/i.test(`${first.error ?? ''} ${first.text}`);
     // Auto mode is the "everything, approved by a safety check" mode. Where the account or CLI lacks it,
     // fall back to edits and shell in the copy.
+    // No checks asked for, and refused here: the safety check of auto mode it is.
+    if (!first.ok && this.unchecked && /permission.?mode|bypass|dangerously|not (available|enabled|supported)/i.test(first.error ?? '') && !first.text) {
+      bypassRefused = true;
+      notice('Running Claude with no checks is not allowed here; it continues in auto mode, where its safety check approves each command.');
+      return this.once(req, env);
+    }
     if (!first.ok && this.full && !autoRefused && /permission.?mode|auto mode|not (available|enabled|supported)/i.test(first.error ?? '') && !first.text) {
       autoRefused = true;
       notice('Auto permission mode is not available here; Claude continues with file and shell access only.');
@@ -75,6 +83,11 @@ export class ClaudeAgent implements Agent {
     return this.config.access !== 'restricted';
   }
 
+  /** Everything, with no safety check on what it runs: as Codex runs on full access. */
+  private get unchecked(): boolean {
+    return this.config.access === 'unchecked' && !bypassRefused;
+  }
+
   private async once(req: TurnRequest, env: NodeJS.ProcessEnv): Promise<TurnResult> {
     // Its input is a stream too: that is how a message reaches it while a turn is running.
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
@@ -91,7 +104,8 @@ export class ClaudeAgent implements Agent {
     // Read-only is said in the prompt and the engine restores the copy after the turn (Bash could
     // always write); with restricted access the tools are only not allowed, which keeps the cache.
     const deny = this.config.subagents === true ? [] : SUBAGENT_TOOLS;
-    if (this.full && !autoRefused) args.push('--permission-mode', 'auto', ...(req.talk ? ['--allowedTools', TALK_TOOLS.slice(1)] : []));
+    if (this.unchecked) args.push('--permission-mode', 'bypassPermissions');
+    else if (this.full && !autoRefused) args.push('--permission-mode', 'auto', ...(req.talk ? ['--allowedTools', TALK_TOOLS.slice(1)] : []));
     else if (req.readOnly) args.push('--allowedTools', READ_TOOLS + (req.talk ? TALK_TOOLS : ''));
     else args.push('--permission-mode', 'acceptEdits', '--allowedTools', WRITE_TOOLS + (req.talk ? TALK_TOOLS : ''));
     if (deny.length) args.push('--disallowedTools', deny.join(','));

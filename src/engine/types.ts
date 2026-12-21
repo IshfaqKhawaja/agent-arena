@@ -36,9 +36,11 @@ export interface AgentConfig {
   tiers?: Partial<Record<Tier, ModelChoice>>;
   /**
    * `full` (default): everything the CLI normally has (all tools, MCP servers, skills, web), approved
-   * automatically. `restricted`: files and shell in its copy only.
+   * automatically (Claude Code: by its safety check, in auto mode). `unchecked`: the same, with no
+   * check at all, so commands outside the project (restarting a service, say) run too; Codex already
+   * runs that way on `full`. `restricted`: files and shell in its copy only.
    */
-  access?: 'full' | 'restricted';
+  access?: 'full' | 'unchecked' | 'restricted';
   /**
    * May start subagents of its own (Claude Code's Agent and Workflow tools, Codex's multi-agent
    * mode). Default: the run's `subagents`, which is off: every helper runs on the seat's own model
@@ -400,7 +402,10 @@ export interface Candidate {
 }
 
 /** The settings that can be changed while a run goes on: each counts from the next point the run reads it. */
-export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'liveTalk' | 'subagents' | 'apply' | 'writeup' | 'branch'>>;
+export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'liveTalk' | 'subagents' | 'apply' | 'writeup' | 'branch'>> & {
+  /** What every seat of the run may use, from its next step. */
+  access?: NonNullable<AgentConfig['access']>;
+};
 
 export interface Review {
   agentId: string;
