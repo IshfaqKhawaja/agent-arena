@@ -78,7 +78,8 @@ misleading test, ask when it is stuck, disagree with a reason. Nobody waits for 
   it, as for a message from you.
 - A follow-up given to one agent alone still has the others on the line. The working agent can
   call a teammate in with `say` (for a second view, or because you asked for it), and so can the
-  judge when you ask it to have them discuss. The called-in agent reads the work so far, answers
+  judge when you ask it to have them discuss. So can you: **Call … in to talk** under the agents, or
+  any message you send to an agent marked "Not needed this time". The called-in agent reads the work so far, answers
   with `say` and talks it through. It changes no files: the result stays the working agent's.
 - Each still builds its own result in its own folder; talking is how the results get better, and
   the reviews and the vote at the end work as before.

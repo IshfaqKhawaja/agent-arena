@@ -424,6 +424,16 @@ export class Arena extends EventEmitter {
       note.id = this.state.notes.length + 1;
       this.state.notes.push(note);
       const shown = note.attached?.length ? `${body}\n(attached: ${note.attached.map((x) => x.name).join(', ')})` : body;
+      // Not working in this run: what the user writes to it calls it in, to talk with those who are.
+      if (this.leftOut().includes(target)) {
+        note.seenBy.push(target);
+        note.replies = [{ t: Date.now(), by: target, text: 'was called in to talk with the agents working on this; what they say is under "The agents are talking while they work".', auto: true }];
+        this.stream(target, 'user', shown);
+        post(this.chatDir, { from: 'user', to: target, text: note.attachedText ? `${body}\n\n${note.attachedText}` : body });
+        this.readChat();
+        this.changed();
+        return;
+      }
       // The run is waiting on the judge's questions: what the user writes to the judge, or to
       // everyone, is the answer. It is settled for the task, and nobody owes a reply to it.
       if (this.resolveAnswer && this.state.pending && this.judge && (target === 'all' || target === this.judge.id)) {
@@ -789,7 +799,10 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     let decides = false;
     try {
       const dir = await this.placeOf(agentId);
-      if (!dir) return settle(this.aborter.signal.aborted ? stopped : 'It is not taking part in this run, so it did not answer.', true);
+      if (!dir) {
+        const off = this.agentState(agentId).skipped && !this.config.liveTalk;
+        return settle(this.aborter.signal.aborted ? stopped : off ? 'It is not working in this run. With ⚙ Options → Talk while working on, a message to it calls it in to talk with the others.' : 'It is not taking part in this run, so it did not answer.', true);
+      }
       // While this waits for the agent's step to end, the agent may become reachable inside the step.
       let inside: string | undefined;
       let turned = false;

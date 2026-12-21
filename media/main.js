@@ -1042,7 +1042,17 @@
     // Agents the judge did not call on for a follow-up are named in one line, not listed.
     const used = state.agents.filter((a) => !a.skipped);
     const unused = state.agents.filter((a) => a.skipped);
-    const rest = unused.length ? el('div', { class: 'muted small unused', text: 'Not needed this time: ' + unused.map((a) => a.label).join(', ') + '.' }) : null;
+    // While the run goes on, one of them can be called in to talk with those who work: a message to it does that.
+    const callIn = (a) => {
+      sayTo = a.id;
+      render();
+      const box = document.querySelector('.saybox textarea');
+      if (box) box.focus();
+    };
+    const canCall = state.status === 'running' && !(host.runOptions && host.runOptions.liveTalk === false);
+    const rest = unused.length ? el('div', { class: 'row muted small unused' },
+      el('span', { text: 'Not needed this time: ' + unused.map((a) => a.label).join(', ') + '.' }),
+      canCall ? unused.map((a) => el('button', { class: 'link', text: `Call ${a.label} in to talk`, title: `Write to ${a.label}: it reads what the others have done and talks it through with them. It changes no files.`, onclick: () => callIn(a) })) : null) : null;
     if (laneView === 'list') return [bar, el('div', { class: 'agentlist' }, used.map((a) => agentCard(a, state))), rest];
     const grid = el('div', { class: 'lanes' + (laneView === 'all' ? '' : ' solo') });
     if (laneView === 'feed') grid.append(feedLane(state).root);
@@ -1177,6 +1187,10 @@
       ? 'It goes into their conversation: the next to speak reads it, and whoever you address answers next.'
       : toAgent && toAgent.role === 'judge'
         ? 'The judge answers right away; the agents keep working. It looks at what they are doing and puts to them what they need to hear.'
+        : toAgent && toAgent.skipped
+          ? (host.runOptions && host.runOptions.liveTalk === false
+            ? `${toAgent.label} is not working in this run. Turn on ⚙ Options → Talk while working to call it in.`
+            : `${toAgent.label} is not working in this run: this calls it in. It reads what the others have done so far and talks it through with them, changing no files.`)
         : toAgent
           ? `${toAgent.label} answers as soon as its current step ends.`
           : hasJudge ? 'Everyone reads it when their current step ends, and the judge answers you.' : 'They read it as soon as their current step ends, and each of them answers.';
@@ -1208,7 +1222,7 @@
           attachMenu('sayattach', ''),
           live && state.agents.length > 1 ? el('select', { class: 'ghost', 'aria-label': 'Send to', title: 'Who this message is for', onchange: (e) => { sayTo = e.target.value; render(); } },
             el('option', { value: 'all', text: 'To everyone', selected: to === 'all' }),
-            state.agents.map((a) => el('option', { value: a.id, text: 'To ' + a.label, selected: to === a.id })))
+            state.agents.map((a) => el('option', { value: a.id, text: 'To ' + a.label + (a.skipped ? ' (calls it in to talk)' : ''), selected: to === a.id })))
             : followOptions.length > 1 ? el('select', { class: 'ghost', 'aria-label': 'Send the follow-up to', title: 'Who takes this follow-up', onchange: (e) => { followTo = e.target.value; render(); } },
               followOptions.map(([v, t]) => el('option', { value: v, text: t, selected: follow === v }))) : null,
           canTalk ? el('button', { class: 'ghost' + (asTalk ? ' on' : ''), 'aria-pressed': String(asTalk), 'aria-label': 'Discuss', text: '💬 Discuss',

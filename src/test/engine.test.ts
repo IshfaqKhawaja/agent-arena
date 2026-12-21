@@ -3793,3 +3793,47 @@ test('another tool takes a seat over while the run goes on: same folder, its own
   assert.deepEqual([seat.label, seat.type, seat.provider, seat.model, seat.effort], ['Codex · GPT-X · high', 'codex', 'codex', 'gpt-x', 'high']);
   assert.ok(state.log.some((l) => /^You put Codex · GPT-X · high in place of a\. The step it is on finishes with the old tool/.test(l.text)));
 });
+
+test('a follow-up given to one agent: the user writes to the one left out, and that calls it in to talk', async () => {
+  const order: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let chatDir = '';
+  let arena!: Arena;
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Now fix mul too.', parent: 'earlier-run', context: EARLIER, to: 'b', interactive: true,
+    config: resolveConfig({ ...base, judge: null, maxRounds: 0, liveTalk: true }),
+    agentFactory: factory({
+      a: (phase, req) => {
+        order.push(`a ${phase}`);
+        assert.equal(phase, 'consult');
+        assert.match(req.prompt, /The user: Discuss b's fix with b\./);
+        post(req.talk!.args[1], { from: 'a', to: 'b', text: 'Looks right to me.' });
+        return ok('Told b.');
+      },
+      b: async (phase, req) => {
+        if (phase !== 'propose') return ok(json({ best: 'b', approve: true, blocking: [], comments: '' }));
+        chatDir = req.talk!.args[1];
+        fix(req.cwd, 'add', 'sub', 'mul');
+        await gate;
+        return ok('## Approach\nfixed');
+      },
+    }),
+  });
+  Arena.hearAfterMs = 100;
+  try {
+    const done = arena.run();
+    while (!chatDir) await new Promise((r) => setTimeout(r, 20));
+    const note = arena.say("Discuss b's fix with b.", 'a')!;
+    for (let i = 0; i < 200 && !readChat(chatDir).some((m) => m.from === 'a'); i++) await new Promise((r) => setTimeout(r, 50));
+    release();
+    const state = await done;
+    assert.equal(state.status, 'done', state.error);
+    assert.deepEqual(order, ['a consult']);
+    assert.deepEqual(readChat(chatDir).map((m) => `${m.from}>${m.to}`), ['user>a', 'a>b']);
+    assert.match(note.replies?.[0]?.text ?? '', /was called in to talk/);
+    assert.equal(note.waiting, undefined, 'it owes no answer beside the talk');
+  } finally {
+    Arena.hearAfterMs = 8000;
+  }
+});
