@@ -809,6 +809,23 @@ ${notes}
 It is part of the task; where it differs from the task, it wins. ${solving ? 'Change your work in this folder where it calls for it' : 'Change your answer where it calls for it'}, and leave the rest as it is. Then give your reply to the instructions above again, complete and in the same format. It replaces your earlier reply.`;
 }
 
+/** A step that a plan's usage limit cut off, carried on once the account can be used again. */
+export function afterLimitPrompt(task: string, notes: string, solving: boolean): string {
+  return `${task}
+
+# Carry on where you stopped
+
+You started this step before, but your plan's usage limit was reached before you finished, so it stopped. It can be used again now. ${solving ? 'What you did so far is still in this folder: look at it first, then carry on from there; do not start over' : 'Carry on from where you stopped; do not start over'}.${notes ? `
+
+While you were stopped, the user wrote to you:
+
+${notes}
+
+It is part of the task; where it differs from the task, it wins.` : ''}
+
+Then give your reply to the instructions above, complete and in the format they ask for.`;
+}
+
 export interface WatchInputs {
   /** The agent that is looked at. */
   target: string;

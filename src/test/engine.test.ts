@@ -2927,7 +2927,7 @@ test('a plan\'s usage limit is a failed step, not a reply: said once, not tried 
   assert.equal(state.status, 'done', state.error);
   assert.deepEqual(seen.filter((x) => x.id !== 'b').map((x) => [x.id, x.phase]), [['a', 'propose'], ['a', 'review']], 'one failed call: no second try, and no later step is started on that account');
   assert.deepEqual(state.log.filter((l) => /used up what the plan allows/.test(l.text)).map((l) => [l.level, l.text]), [
-    ['warn', 'a and judge have used up what the plan allows for now (You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)). Nothing more is asked of them in this run. The others carry on.'],
+    ['warn', 'a and judge have used up what the plan allows for now (You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)). Nothing more is asked of them until you log in with another account or write to them. The others carry on.'],
   ]);
   assert.deepEqual([state.verdict?.winner, state.verdict?.decidedBy], ['a', 'scoreboard'], 'what was finished before the limit still counts');
   await removeSandboxes(state.sandboxRoot);
@@ -3598,5 +3598,60 @@ test('a follow-up given to one agent: the user asks the judge to have them discu
     assert.ok(state.notes.some((n) => n.to === 'a' && n.via === 'judge' && n.replies?.[0]?.auto), 'the user sees that a was called in');
   } finally {
     Arena.hearAfterMs = 8000;
+  }
+});
+
+test('an agent its plan\'s limit stopped carries on in the same step once the user logs in with another account, or writes to it', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-codex-home-'));
+  const was = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  fs.writeFileSync(path.join(home, 'auth.json'), '{"account":"first"}');
+  try {
+    for (const how of ['login', 'message'] as const) {
+      fs.writeFileSync(path.join(home, 'auth.json'), '{"account":"first"}');
+      const prompts: string[] = [];
+      let arena!: Arena;
+      arena = new Arena({
+        workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', interactive: true,
+        config: resolveConfig({ ...base, judge: null, agents: [{ id: 'a', type: 'codex' }, { id: 'b', type: 'custom', command: 'x' }] }),
+        agentFactory: factory({
+          a: (phase, req, n) => {
+            if (phase !== 'propose') return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+            prompts.push(req.prompt);
+            if (n === 1) {
+              fix(req.cwd, 'add');
+              return { ok: false, text: '', error: 'You\'ve hit your usage limit. Upgrade to Pro or try again at Dec 22nd, 2026 1:25 AM.' };
+            }
+            fix(req.cwd, 'add', 'sub', 'mul');
+            return ok('## Approach\nall three');
+          },
+          b: async (phase, req) => {
+            if (phase !== 'propose') return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+            const a = (): { activity: string } => arena.state.agents.find((x) => x.id === 'a')!;
+            for (let i = 0; i < 200 && !/limit/.test(a().activity); i++) await new Promise((r) => setTimeout(r, 25));
+            assert.match(a().activity, /stopped at its plan's limit/);
+            if (how === 'login') fs.writeFileSync(path.join(home, 'auth.json'), '{"account":"second"}');
+            else arena.say('continue', 'a');
+            for (let i = 0; i < 200 && !arena.state.candidates.some((c) => c.id === 'a' && c.status === 'ready'); i++) await new Promise((r) => setTimeout(r, 25));
+            fix(req.cwd, 'add');
+            return ok('## Approach\nadd');
+          },
+        }),
+      });
+      const state = await arena.run();
+      assert.equal(state.status, 'done', state.error);
+      assert.equal(prompts.length, 2, how);
+      assert.match(prompts[1], /# Carry on where you stopped[\s\S]*What you did so far is still in this folder/);
+      if (how === 'message') {
+        assert.match(prompts[1], /the user wrote to you:\n\n- continue/);
+        assert.match(state.notes[0].replies?.[0]?.text ?? '', /carries on with your message/);
+        assert.equal(state.notes[0].waiting, undefined, 'nobody answers it beside the step');
+      }
+      assert.ok(state.log.some((l) => new RegExp(how === 'login' ? 'asked again after the plan\'s limit, as its login changed' : 'asked again after the plan\'s limit, as you wrote to it').test(l.text)), how);
+      assert.equal(state.candidates.find((c) => c.id === 'a')?.test?.passed, 3, `${how}: the carried-on result counts`);
+    }
+  } finally {
+    if (was === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = was;
   }
 });

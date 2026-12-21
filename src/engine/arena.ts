@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as os from 'node:os';
+import { createHash } from 'node:crypto';
 import { createAgent } from './agents';
 import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
@@ -9,7 +11,7 @@ import { markSeen, post, readChat, unheard, type ChatMessage, type Mate } from '
 import { calledSkills, installedSkills, withSkills, type Skill } from './skills';
 import { tail } from './proc';
 import {
-  answerPrompt, consultPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
+  afterLimitPrompt, answerPrompt, consultPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
 import { JOB_LABEL, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
@@ -129,6 +131,24 @@ const ANSWER_TEXT = '\u0000message';
 /** Seats that draw on one account's allowance: the same tool run the same way. A custom agent stands for itself. */
 const accountOf = (a: AgentConfig): string => (a.type === 'custom' ? `custom:${a.id}` : `${a.type}:${a.command ?? ''}`);
 
+/**
+ * Which login an agent's tool uses now: a fingerprint of the file it keeps it in. It changes when the
+ * user logs in with another account. undefined for a tool whose login is not known here.
+ */
+function loginOf(a: AgentConfig): string | undefined {
+  const file = a.type === 'codex'
+    ? path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json')
+    : a.type === 'claude'
+      ? path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), '.credentials.json')
+      : undefined;
+  if (!file) return undefined;
+  try {
+    return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return 'none';
+  }
+}
+
 class Stopped extends Error {
   constructor() {
     super('stopped');
@@ -186,6 +206,8 @@ export class Arena extends EventEmitter {
   static graceFloorMs = 60_000;
   /** Messages often come several in a row: a finished agent hears them together, once the newest is this old. */
   static hearAfterMs = 8_000;
+  /** How long an agent working alone waits, once its plan's limit stopped it, for another login or a message. */
+  static limitWaitMs = 15 * 60_000;
   private readonly aborter = new AbortController();
   /** Agents still on their first result, each with what stops it when the others are done waiting for it (see `grace`). */
   private readonly cuts = new Map<string, AbortController>();
@@ -268,6 +290,10 @@ export class Arena extends EventEmitter {
   private readonly offered = new Map<string, Set<number>>();
   /** Accounts that have used up what their plan allows, with what the tool said. Their seats are not called again in this run. */
   private readonly spent = new Map<string, string>();
+  /** The login each spent account had when it reached its limit: another login is another account. */
+  private readonly spentLogin = new Map<string, string | undefined>();
+  /** Agents whose step a usage limit cut off, waiting to carry on; what the user wrote to them meanwhile. */
+  private readonly paused = new Map<string, UserNote[]>();
   /** How many looks in a row each agent could not take. */
   private readonly lookFails = new Map<string, number>();
 
@@ -383,6 +409,9 @@ export class Arena extends EventEmitter {
     const body = text.trim() || (attachments.length ? 'See what I attached.' : '');
     if (!body || this.state.status !== 'running' || this.closing || this.aborter.signal.aborted) return undefined;
     const target = this.state.agents.some((a) => a.id === to) ? to : 'all';
+    // Written straight to an agent that reached its plan's limit: the user may have made room for it, so it is asked again.
+    const seat = this.agents.get(target);
+    if (seat && this.spent.has(accountOf(seat.config))) this.usableAgain(accountOf(seat.config), 'you wrote to it');
     const note: UserNote = { id: 0, t: Date.now(), text: body, to: target, seenBy: [] };
     const deliver = (): void => {
       if (this.state.status !== 'running' || this.aborter.signal.aborted) return;
@@ -516,6 +545,34 @@ export class Arena extends EventEmitter {
     this.called.set(id, loop);
   }
 
+  /**
+   * An agent whose step its plan's limit cut off waits, while the others still work (or, working alone,
+   * for a while), until its account can be used again: the user logs in with another account, or
+   * writes to it. Then what the user wrote meanwhile; undefined when the step closes without it.
+   */
+  private async untilUsable(a: AgentConfig, busy: Set<string>): Promise<UserNote[] | undefined> {
+    const account = accountOf(a);
+    if (!this.spent.has(account)) return undefined;
+    const notes: UserNote[] = [];
+    this.paused.set(a.id, notes);
+    const alone = !this.contestants.some((o) => o.id !== a.id && this.sandboxes.has(o.id));
+    const until = alone && this.interactive ? Date.now() + Arena.limitWaitMs : 0;
+    const name = this.ctx.labels[a.id] ?? a.id;
+    this.setAgent(a.id, 'idle', 'stopped at its plan\'s limit');
+    this.stream(a.id, 'info', `Stopped at its plan's limit. Log in with another account, or write to ${name}, and it carries on from here${until ? ` (the run waits ${minutes(Arena.limitWaitMs)} for that)` : ' while the others still work'}.`);
+    try {
+      for (;;) {
+        if (this.aborter.signal.aborted || this.closing) return undefined;
+        if (!this.stillOut(a)) return notes;
+        const others = [...busy].some((id) => id !== a.id);
+        if (!others && Date.now() >= until) return undefined;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    } finally {
+      this.paused.delete(a.id);
+    }
+  }
+
   /** The agents working in this run. */
   private taking(): string[] {
     return this.contestants.map((a) => a.id).filter((id) => {
@@ -526,7 +583,14 @@ export class Arena extends EventEmitter {
 
   /** These agents owe the user an answer to `note`. */
   private expect(note: UserNote, ids: string[]): void {
-    if (!ids.length) return;
+    // An agent whose step a limit cut off carries on with the message, instead of answering it beside the step.
+    for (const id of ids.filter((x) => this.paused.has(x))) {
+      this.paused.get(id)!.push(note);
+      if (!note.seenBy.includes(id)) note.seenBy.push(id);
+      (note.replies ??= []).push({ t: Date.now(), by: id, text: 'its step had stopped at its plan\'s limit: it is tried again, and carries on with your message.', auto: true });
+    }
+    ids = ids.filter((x) => !this.paused.has(x));
+    if (!ids.length) return this.changed();
     note.waiting = [...ids];
     for (const id of ids) {
       const p: Promise<void> = this.reply(note, id).finally(() => this.answering.delete(p));
@@ -1145,7 +1209,7 @@ export class Arena extends EventEmitter {
     const tries = look ? 0 : this.config.limits.retries;
     for (let attempt = 0; attempt <= tries; attempt++) {
       // Its account has used up what the plan allows: asking again only gets the same answer.
-      const out = this.spent.get(accountOf(agent.config));
+      const out = this.stillOut(agent.config);
       if (out) {
         result = { ok: false, text: '', error: out };
         if (!look) this.stream(agentId, 'error', `${what} was not started: ${out}`);
@@ -1509,13 +1573,33 @@ export class Arena extends EventEmitter {
     return (this.limited.get(accountOf(of)) ?? []).find((n) => limitNames(n, c));
   }
 
+  /** What stops this seat's account being used, unless the user has logged in with another account since. */
+  private stillOut(of: AgentConfig): string | undefined {
+    const account = accountOf(of);
+    const out = this.spent.get(account);
+    if (!out) return undefined;
+    const was = this.spentLogin.get(account);
+    if (was === undefined || loginOf(of) === was) return out;
+    this.usableAgain(account, 'its login changed: another account is used now');
+    return undefined;
+  }
+
+  /** The account may be used again: whatever stopped at its limit is tried again. */
+  private usableAgain(account: string, why: string): void {
+    if (!this.spent.delete(account)) return;
+    this.spentLogin.delete(account);
+    const seats = [...this.agents.values()].filter((a) => accountOf(a.config) === account).map((a) => this.ctx.labels[a.config.id] ?? a.config.id);
+    this.log('info', `${seats.join(' and ')} ${seats.length === 1 ? 'is' : 'are'} asked again after the plan's limit, as ${why}.`);
+  }
+
   private outOfUsage(of: AgentConfig, said: string): void {
     const account = accountOf(of);
     if (this.spent.has(account)) return;
     this.spent.set(account, said);
+    this.spentLogin.set(account, loginOf(of));
     const seats = [...this.agents.values()].filter((a) => accountOf(a.config) === account).map((a) => this.ctx.labels[a.config.id] ?? a.config.id);
     const rest = this.agents.size > seats.length ? ' The others carry on.' : '';
-    this.log('warn', `${seats.join(' and ')} ${seats.length === 1 ? 'has' : 'have'} used up what the plan allows for now (${said.trim()}). Nothing more is asked of ${seats.length === 1 ? 'it' : 'them'} in this run.${rest}`);
+    this.log('warn', `${seats.join(' and ')} ${seats.length === 1 ? 'has' : 'have'} used up what the plan allows for now (${said.trim()}). Nothing more is asked of ${seats.length === 1 ? 'it' : 'them'} until you log in with another account or write to ${seats.length === 1 ? 'it' : 'them'}.${rest}`);
   }
 
   private ready(kind?: Candidate['kind']): Candidate[] {
@@ -2030,7 +2114,12 @@ export class Arena extends EventEmitter {
             this.changed();
             const others = active.filter((o) => o.id !== a.id).map((o) => o.id);
             const prompt = proposePrompt(this.ctx, a.id, others);
-            const result = await this.turn(a.id, 'propose', this.solving ? 'solving' : 'answering', prompt, c.sandbox, !this.solving);
+            let result = await this.turn(a.id, 'propose', this.solving ? 'solving' : 'answering', prompt, c.sandbox, !this.solving);
+            // Cut off by its plan's limit: it waits while the step is open, and carries on once it can be used again.
+            for (let notes = await this.untilUsable(a, busy); notes; notes = await this.untilUsable(a, busy)) {
+              result = await this.turn(a.id, 'propose', this.solving ? 'carrying on after its limit' : 'answering, after its limit', afterLimitPrompt(prompt, notes.length ? Arena.noteLines(notes) : '', this.solving), c.sandbox, !this.solving);
+              if (result.ok) break;
+            }
             first.delete(a.id);
             if (!first.size && timer) clearTimeout(timer);
             const cut = this.cuts.get(a.id)?.signal.aborted === true && !result.ok;

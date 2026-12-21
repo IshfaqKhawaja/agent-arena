@@ -666,9 +666,11 @@ project: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt an
   model aside until it resets, in this run and the next ones (Opus stands in for Fable): every seat that uses it, the judge included, moves to the
   seat's next model in the same step (a seat on Auto takes its next strength), and the run's notes say
   so once. A seat with a fixed model and nothing to move to stops; the rest carry on. A limit of the
-  whole account (5-hour, weekly) ends the step that met it, and nothing more is asked of the seats on
-  that account in this run. What was finished before still counts, and agents on other tools carry
-  on. For the next message, **Change agents or models** under the box picks other models.
+  whole account (5-hour, weekly) stops the step that met it, and nothing more is asked of the seats on
+  that account until you make room: log in with another account in that tool (Arena notices the new
+  login), or write to the agent. The stopped step then carries on where it was, in the same folder and
+  session, with what you wrote. It waits for that while the others still work, or 15 minutes when it
+  works alone. What was finished before still counts, and agents on other tools carry on. For the next message, **Change agents or models** under the box picks other models.
 - **Wait for a slow agent stops on the visible tests.** In the benchmark it cost a task: Codex
   passed the tests the agents could see after 3 minutes, Claude was stopped 3 minutes later, and
   Codex's solution failed 5 of 55 hidden tests that the full arena passed. Use it only when your
