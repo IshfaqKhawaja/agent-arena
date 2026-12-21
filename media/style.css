@@ -349,6 +349,7 @@ button.agenthead:hover:not(:disabled) { background: var(--soft); }
 .agentcard.menuopen { overflow: visible; }
 .livemodel { padding: 8px 10px 0 0; flex: none; }
 .livemodel .menu { left: auto; right: 0; max-height: 60vh; overflow-y: auto; }
+.livemodel .menu > * { flex-shrink: 0; }
 .chip.modelchip { font-size: 0.85em; padding: 2px 10px; gap: 4px; }
 .agentcard > .lane-body { height: auto; min-height: 0; max-height: 440px; border-top: 1px solid var(--line); }
 

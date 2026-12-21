@@ -3747,3 +3747,49 @@ test('another model for a seat while the run goes on: its next step uses it, in 
   assert.deepEqual([seat.label, seat.model, seat.effort], ['Claude · Opus 5.5 · high', 'claude-opus-5-5', 'high']);
   assert.ok(state.log.some((l) => /^You moved a to Claude · Opus 5\.5 · high\. The step it is on finishes on the model it started with/.test(l.text)));
 });
+
+test('another tool takes a seat over while the run goes on: same folder, its own session, and a handover of where the seat stood', async () => {
+  const calls: { type: string; phase: Phase; resume?: string; prompt: string; cwd: string }[] = [];
+  let arena!: Arena;
+  let switched = false;
+  const script: Script = (phase, req) => {
+    if (phase === 'propose') {
+      if (calls.filter((c) => c.phase === 'propose').length === 1 && calls[0].type === 'claude' && !switched) {
+        switched = true;
+        // Codex takes the seat while Claude's first step runs: that step ends with Claude.
+        assert.equal(arena.setModel('a', 'gpt-x', 'high', 'Codex · GPT-X · high', { id: 'x', type: 'codex', provider: 'codex', model: 'gpt-x', effort: 'high', label: 'Codex' }), undefined);
+      }
+      fix(req.cwd, 'add', 'sub', 'mul');
+      return ok('## Approach\nall three, in calc.js');
+    }
+    return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+  };
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', interactive: true,
+    config: resolveConfig({ ...base, judge: null, agents: [{ id: 'a', type: 'claude' }, { id: 'b', type: 'custom', command: 'x' }] }),
+    agentFactory: (config) => ({
+      config,
+      async run(req: TurnRequest): Promise<TurnResult> {
+        const phase = phaseOf(req.prompt);
+        if (config.id === 'a') calls.push({ type: config.type, phase, resume: req.resume, prompt: req.prompt, cwd: req.cwd });
+        req.onEvent({ t: Date.now(), kind: 'text', text: `${config.id} ${phase}` });
+        const r = config.id === 'a' ? await script(phase, req, 1) : await (async () => {
+          if (phase === 'propose') { fix(req.cwd, 'add'); return ok('## Approach\nadd'); }
+          return ok(json({ best: 'a', approve: true, blocking: [], comments: '' }));
+        })();
+        return { sessionId: `${config.type}-session`, ...r };
+      },
+    }),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(calls[0].type, 'claude');
+  const after = calls.slice(1);
+  assert.ok(after.length && after.every((c) => c.type === 'codex'), 'every later step of the seat is Codex');
+  assert.ok(after.every((c) => c.resume !== 'claude-session'), 'Codex never resumes Claude\'s session');
+  assert.match(after[0].prompt, /^# You take over this seat\n\nUntil now a worked in this seat[\s\S]*transcripts\/a\.jsonl[\s\S]*Its last reply was:\n\n## Approach\nall three, in calc\.js\n\nCarry on from where it was/);
+  assert.doesNotMatch(after[1]?.prompt ?? '', /# You take over this seat/, 'the handover is read once');
+  const seat = state.agents.find((x) => x.id === 'a')!;
+  assert.deepEqual([seat.label, seat.type, seat.provider, seat.model, seat.effort], ['Codex · GPT-X · high', 'codex', 'codex', 'gpt-x', 'high']);
+  assert.ok(state.log.some((l) => /^You put Codex · GPT-X · high in place of a\. The step it is on finishes with the old tool/.test(l.text)));
+});

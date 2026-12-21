@@ -945,35 +945,57 @@
     return a.activity ? cap(a.activity) : 'Waiting for its turn';
   }
 
-  /** While the run goes on: another model for this seat (the judge's too), from its next step, in the same conversation. */
+  /** The tool shown in a seat's live model menu, while the user looks at another one's models. */
+  const liveTool = new Map();
+
+  /**
+   * While the run goes on: another model for this seat (the judge's too), from its next step. Of the
+   * same tool, it keeps its conversation; another tool takes the seat over, in the same folder.
+   */
   function liveModelChip(a, state) {
-    if (state.status !== 'running' || a.type === 'custom') return null;
-    const p = provider(a.provider);
-    if (!p || !p.models.length) return null;
+    if (state.status !== 'running') return null;
     const key = 'livemodel:' + a.id;
     const open = menu === key;
-    const cur = a.auto ? 'auto' : a.model || '';
-    const send = (model, effort) => { menu = null; render(); vscode.postMessage({ type: 'setModel', id: state.id, agent: a.id, model, effort }); };
-    const model = p.models.find((m) => m.id === cur);
-    const efforts = a.auto ? [] : ((model && model.efforts && model.efforts.length ? model.efforts : p.efforts) || []);
+    if (!open) liveTool.delete(a.id);
+    const own = provider(a.provider);
+    const tools = host.providers.filter((x) => x.models.length || x.tiers);
+    const p = provider(liveTool.get(a.id) || a.provider) || own;
+    if (!p || (!own && tools.length < 2)) return null;
+    const same = own && p.id === own.id;
+    const cur = same ? (a.auto ? 'auto' : a.model || '') : null;
+    const send = (model, effort) => { menu = null; liveTool.delete(a.id); render(); vscode.postMessage({ type: 'setModel', id: state.id, agent: a.id, provider: p.id, model, effort }); };
+    const model = same ? p.models.find((m) => m.id === cur) : null;
+    const efforts = !same || a.auto ? [] : ((model && model.efforts && model.efforts.length ? model.efforts : p.efforts) || []);
     const pick = (on, title, sub, onclick, disabled) => el('button', { class: 'pick' + (on ? ' on' : ''), role: 'menuitemradio', 'aria-checked': String(on), disabled, onclick },
       el('span', { class: 'tick', text: on ? '✓' : '' }),
       el('span', { class: 'pick-text' }, el('span', { text: title }), sub ? el('span', { class: 'muted small', text: sub }) : null));
+    const who = a.role === 'judge' ? 'the judge' : 'this agent';
+    const note = same
+      ? (a.status === 'working' ? 'The step it is on now finishes on the model it started with. ' : '') + 'It keeps its conversation, and the next message in this conversation starts on the new model too.'
+      : `${toolName(p)} takes this seat over from its next step${a.status === 'working' ? ' (the step running now finishes first)' : ''}, in the same folder. The conversation does not move between tools: ${toolName(p)} starts its own, with a handover of where ${own ? toolName(own) : 'the seat'} stood and its whole transcript to read.`;
     return el('div', { class: 'menuwrap livemodel' },
       el('button', {
         class: 'chip modelchip' + (open ? ' on' : ''), 'aria-haspopup': 'menu', 'aria-expanded': String(open),
-        title: `Change the model ${a.role === 'judge' ? 'the judge' : 'this agent'} uses, from its next step. It keeps its conversation.`,
+        title: `Change the model or the tool ${who} uses, from its next step`,
         onclick: (e) => { e.stopPropagation(); menu = open ? null : key; render(); },
       }, el('span', { text: 'Model' }), el('span', { class: 'caret', text: '▾' })),
       open ? el('div', { class: 'menu seatmenu', role: 'menu', onclick: (e) => e.stopPropagation() },
-        el('div', { class: 'menu-label', text: 'Model, from its next step' }),
+        tools.length > 1 ? [
+          el('div', { class: 'menu-label', text: a.role === 'judge' ? 'Who judges' : 'Agent' }),
+          el('div', { class: 'picks-row' }, tools.map((x) => el('button', {
+            class: 'seg' + (x.id === p.id ? ' on' : ''), 'aria-pressed': String(x.id === p.id), text: toolName(x),
+            title: own && x.id === own.id ? 'The tool in this seat now' : `Put ${toolName(x)} in this seat: pick its model below`,
+            onclick: () => { liveTool.set(a.id, x.id); render(); },
+          }))),
+        ] : null,
+        el('div', { class: 'menu-label', text: same ? 'Model, from its next step' : `${toolName(p)}'s model` }),
         p.tiers ? pick(cur === 'auto', 'Auto', 'Picks a model for each step: strong for hard ones, cheaper for simple ones.', () => send('auto', '')) : null,
         p.models.map((m) => pick(cur === m.id, m.id ? m.label : 'Default', m.note || (m.id ? '' : 'the model and effort set in the tool'), () => send(m.id, ''), !!m.unusable)),
         efforts.length ? [
           el('div', { class: 'menu-label', text: 'How hard it thinks' }),
           el('div', { class: 'picks-row' }, [''].concat(efforts).map((x) => el('button', { class: 'seg' + ((a.effort || '') === x ? ' on' : ''), 'aria-pressed': String((a.effort || '') === x), text: x || 'default', onclick: () => send(cur, x) }))),
         ] : null,
-        el('div', { class: 'muted small menu-note', text: (a.status === 'working' ? 'The step it is on now finishes on the model it started with. ' : '') + 'It keeps its conversation, and the next message in this conversation starts on the new model too.' })) : null);
+        el('div', { class: 'muted small menu-note', text: note })) : null);
   }
 
   /** One agent as a row: who, what it is doing, what it has produced. A click shows what it thought and did. */

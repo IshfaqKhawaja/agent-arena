@@ -178,7 +178,7 @@ type FromView =
   | { type: 'options'; id: string; options: LiveOptions }
   | { type: 'answer'; answers: Record<string, string> | null }
   | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
-  | { type: 'setModel'; id: string; agent: string; model: string; effort?: string }
+  | { type: 'setModel'; id: string; agent: string; model: string; effort?: string; provider?: string }
   | { type: 'copy'; text: string; what?: string }
   | { type: 'attach'; what: 'files' | 'folder' | 'active' | 'selection' }
   | { type: 'attachUris'; uris: string[] }
@@ -759,7 +759,7 @@ class Controller {
         await this.attach(m);
         return;
       case 'setModel':
-        await this.setModel(m.id, m.agent, m.model, m.effort ?? '');
+        await this.setModel(m.id, m.agent, m.model, m.effort ?? '', m.provider);
         return;
       case 'say':
         if (!(this.arena && this.shown === this.arena.state && this.arena.say(m.text, m.to, attachmentsOf(m.attachments)))) {
@@ -1258,29 +1258,40 @@ class Controller {
    * Another model for a seat while its run goes on. The run uses it from the seat's next step, and the
    * run's record keeps it, so the next message in the conversation starts on it too.
    */
-  private async setModel(id: string, agentId: string, model: string, effort: string): Promise<void> {
+  private async setModel(id: string, agentId: string, model: string, effort: string, tool?: string): Promise<void> {
     const arena = this.hub.running().find((a) => a.state.id === id);
     const seat = arena?.state.agents.find((a) => a.id === agentId);
     if (!arena || !seat) return this.notice('error', 'This run is over: pick the model for the next message under the box.');
-    const p = this.providers(await this.detected(), this.config().config ?? DEFAULT_CONFIG).providers.find((x) => x.id === seat.provider);
+    const had = seat.provider;
+    const { providers, configured } = this.providers(await this.detected(), this.config().config ?? DEFAULT_CONFIG);
+    const p = providers.find((x) => x.id === (tool || had));
     const known = p?.models.find((x) => x.id === model);
     if (!p || (model !== 'auto' && !known) || known?.unusable) return this.notice('error', 'That model cannot be used here.');
     const efforts = known?.efforts?.length ? known.efforts : p.efforts;
     if (effort && (model === 'auto' || !efforts.includes(effort))) effort = '';
     const name = [p.label.replace(/ (Code|CLI|Agent)$/, ''), model === 'auto' ? 'Auto' : model ? known!.label : '', effort].filter(Boolean).join(' · ');
     const label = seat.role === 'judge' ? `Judge (${name})` : name;
-    const why = arena.setModel(agentId, model, effort, label);
+    // Another tool in the seat: built as a seat of that tool would be at the start, then put in this one.
+    let other: AgentConfig | undefined;
+    if (p.id !== had) {
+      const entry: RosterEntry = { provider: p.id, model, effort };
+      const own = configured.get(p.id);
+      other = own
+        ? { ...own, model: model || own.model, effort: model === 'auto' ? undefined : effort || own.effort, tiers: model === 'auto' ? p.tiers ?? own.tiers : own.tiers ?? p.tiers }
+        : agentFor(p, entry, new Set(), seat.role === 'judge' ? 'judge' : 'agent');
+    }
+    const why = arena.setModel(agentId, model, effort, label, other);
     if (why) return this.notice('error', why);
     // The run's record, so a follow-up starts on the new model: seats are recorded in the order they run in.
     const entry: RosterEntry = { provider: p.id, model, effort, seat: seat.role === 'judge' ? undefined : agentId };
     const at = arena.state.agents.filter((a) => a.role === 'contestant').findIndex((a) => a.id === agentId);
     const put = (how: { agents: RosterEntry[]; judge: RosterEntry | null }): boolean => {
       if (seat.role === 'judge') {
-        if (!how.judge || how.judge.provider !== p.id) return false;
+        if (!how.judge || how.judge.provider !== had) return false;
         how.judge = entry;
         return true;
       }
-      if (at < 0 || how.agents[at]?.provider !== p.id) return false;
+      if (at < 0 || how.agents[at]?.provider !== had) return false;
       how.agents[at] = entry;
       return true;
     };

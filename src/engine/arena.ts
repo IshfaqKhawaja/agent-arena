@@ -213,6 +213,12 @@ export class Arena extends EventEmitter {
   private readonly cuts = new Map<string, AbortController>();
   /** Seats that say for themselves whether they may start subagents: the run's setting does not change them. */
   private readonly ownSubagents = new Set<string>();
+  /** How the agents are made: also for a seat that another tool takes over during the run. */
+  private readonly factory: AgentFactory;
+  /** For a seat another tool took over: who had it. Its first step there opens with a handover, since the conversation stays with the old tool. */
+  private readonly handoff = new Map<string, string>();
+  /** Each seat's last reply: what is handed over when another tool takes the seat. */
+  private readonly lastReply = new Map<string, string>();
   /** Per account: the models that reached a limit of their own in this run (lower-case names). */
   private readonly limited = new Map<string, string[]>();
   private readonly limitsFile: string | undefined;
@@ -319,7 +325,7 @@ export class Arena extends EventEmitter {
     const twice = ids.find((id, i) => ids.indexOf(id) !== i);
     if (twice) throw new Error(`Agent id "${twice}" is used twice`);
     if (!opts.prompt.trim()) throw new Error('The prompt is empty');
-    const factory = opts.agentFactory ?? createAgent;
+    const factory = (this.factory = opts.agentFactory ?? createAgent);
     const all = [...this.contestants, ...(this.judge ? [this.judge] : [])];
     // A seat that does not say whether it may start subagents goes by the run's setting.
     for (const a of all) {
@@ -574,7 +580,9 @@ export class Arena extends EventEmitter {
   }
 
   /** A session to resume: kept last in the map, so the newest key of a seat's folder is its latest conversation. */
-  private keepSession(key: string, session: string): void {
+  private keepSession(key: string, session: string, by?: Agent): void {
+    // A step that ended after another tool took the seat over: its session is the old tool's.
+    if (by && this.agents.get(key.split('\n')[0]) !== by) return;
     this.sessions.delete(key);
     this.sessions.set(key, session);
   }
@@ -584,9 +592,10 @@ export class Arena extends EventEmitter {
    * same conversation: the session it had last in each folder is resumed on the new model. A step
    * already running finishes on the model it started with. Returns why it cannot be done, if so.
    */
-  setModel(agentId: string, model: string, effort = '', label?: string): string | undefined {
+  setModel(agentId: string, model: string, effort = '', label?: string, tool?: AgentConfig): string | undefined {
     const agent = this.agents.get(agentId);
     if (!agent || this.state.status !== 'running' || this.closing) return 'That agent is not in a run that is going.';
+    if (tool && (tool.provider ?? tool.type) !== (agent.config.provider ?? agent.config.type)) return this.takeOver(agentId, tool, label);
     const cfg = agent.config;
     if (cfg.type === 'custom') return `${this.ctx.labels[agentId] ?? agentId} runs a command of its own, with its model in it: pick another model for the next message, under the box.`;
     if (model === 'auto' && !cfg.tiers) return 'This tool cannot pick a model for each step.';
@@ -617,6 +626,50 @@ export class Arena extends EventEmitter {
     this.stream(agentId, 'info', `Model changed by you: ${now}, from its next step.`);
     this.changed();
     return undefined;
+  }
+
+  /**
+   * Another tool takes over a seat while the run goes on (Codex for Claude, say). It works in the same
+   * folder, from the seat's next step. The conversation cannot move between tools, so it starts a
+   * session of its own, and its first step there opens with a handover: who had the seat, its last
+   * reply, and where its whole transcript is.
+   */
+  private takeOver(agentId: string, tool: AgentConfig, label?: string): string | undefined {
+    const old = this.agents.get(agentId)!.config;
+    const st = this.agentState(agentId);
+    const was = st.label;
+    const next: AgentConfig = { ...tool, id: agentId, access: old.access ?? tool.access, subagents: old.subagents, label: label ?? tool.label };
+    this.agents.set(agentId, this.factory(next));
+    st.type = next.type;
+    st.provider = next.provider ?? next.type;
+    st.model = next.model ?? '';
+    st.effort = next.model === 'auto' ? '' : next.effort ?? '';
+    st.auto = isAuto(next);
+    st.using = undefined;
+    const now = label ?? agentLabel(next);
+    st.label = now;
+    this.ctx.labels[agentId] = now;
+    // Its sessions are the old tool's: the new one cannot resume them.
+    for (const key of [...this.sessions.keys()]) if (key.startsWith(`${agentId}\n`)) this.sessions.delete(key);
+    this.fellBack.delete(agentId);
+    this.refused.delete(agentId);
+    this.handoff.set(agentId, was);
+    const busy = st.status === 'working';
+    this.log('info', `You put ${now} in place of ${was}. ${busy ? 'The step it is on finishes with the old tool; from the next step' : 'From its next step'} the new one works in the same folder, with a handover of where it stood.`);
+    this.stream(agentId, 'info', `Taken over by ${now}, from its next step.`);
+    this.changed();
+    return undefined;
+  }
+
+  /** What a tool that took a seat over reads first: who had it, its last reply, and where its whole transcript is. */
+  private handover(agentId: string, was: string): string {
+    const transcript = path.join(this.state.runDir, 'transcripts', `${agentId}.jsonl`);
+    const last = this.lastReply.get(agentId);
+    return `# You take over this seat
+
+Until now ${was} worked in this seat of the run; the user has put you in its place. Its conversation stays with its own tool, so you start without it, but its work does not: whatever it did is in the folder you work in. Its whole transcript (what it thought, ran and said, one JSON object per line) is at \`${transcript}\`; read the end of it if you need to know where it stood${last ? '. Its last reply was:' : ', for it had not finished a step yet.'}
+${last ? `\n${last.length > 6000 ? `…${last.slice(-6000)}` : last}\n` : ''}
+Carry on from where it was. Do not start over, and do not undo its work unless it is wrong. Below is what this step asks of you.`;
   }
 
   /** The agents working in this run. */
@@ -1145,6 +1198,17 @@ export class Arena extends EventEmitter {
    * and it ends when `look.signal` does.
    */
   private async turnNow(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean, beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
+    // A tool that took the seat over during the run reads the handover first, until it has done a step there.
+    const handed = look ? undefined : this.handoff.get(agentId);
+    const r = await this.turnOnce(agentId, job, what, handed ? `${this.handover(agentId, handed)}\n\n${prompt}` : prompt, cwd, readOnly, beside, look);
+    if (!look && r.ok) {
+      if (handed && this.handoff.get(agentId) === handed) this.handoff.delete(agentId);
+      if (r.text.trim()) this.lastReply.set(agentId, r.text.trim());
+    }
+    return r;
+  }
+
+  private async turnOnce(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean, beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
     this.check();
     const agent = this.agents.get(agentId)!;
     // A seat on auto takes the model this kind of step calls for; any other seat keeps its own.
@@ -1280,7 +1344,7 @@ export class Arena extends EventEmitter {
       if (sent !== prompt) fs.writeFileSync(base + '.prompt.md', sent);
       const going = once(sent).then((r) => {
         // Stopped in the middle: the session holds what it did so far, and a follow-up carries on in it.
-        if (this.aborter.signal.aborted && r.sessionId && !look) this.keepSession(key, r.sessionId);
+        if (this.aborter.signal.aborted && r.sessionId && !look) this.keepSession(key, r.sessionId, agent);
         return r;
       });
       this.inflight.add(going);
@@ -1291,7 +1355,7 @@ export class Arena extends EventEmitter {
       }
       if (this.aborter.signal.aborted || look?.signal.aborted || this.wasCut(agentId, job, beside)) break;
       if (result.ok) {
-        if (result.sessionId && !look) this.keepSession(key, result.sessionId);
+        if (result.sessionId && !look) this.keepSession(key, result.sessionId, agent);
         break;
       }
       const oneModel = modelLimit(result.error ?? '', pick ? pick.choice : own);
@@ -1358,7 +1422,7 @@ export class Arena extends EventEmitter {
         this.changed();
         break;
       }
-      if (next.sessionId) this.keepSession(key, next.sessionId);
+      if (next.sessionId) this.keepSession(key, next.sessionId, agent);
       const stands = /^\s*[`*]*@stands\b[`*]*[ \t]*:?\s*/i.exec(next.text);
       for (const r of said) {
         if (r.status === 'answered') continue;
@@ -1393,7 +1457,7 @@ export class Arena extends EventEmitter {
         this.stream(agentId, 'error', `Could not take in your message (${next.error ?? 'unknown error'}); the earlier reply stands.`);
         break;
       }
-      if (next.sessionId) this.keepSession(key, next.sessionId);
+      if (next.sessionId) this.keepSession(key, next.sessionId, agent);
       result = next;
     }
     fs.writeFileSync(base + '.reply.md', result.ok ? result.text : `FAILED: ${result.error}\n\n${result.text}`);

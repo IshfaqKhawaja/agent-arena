@@ -478,11 +478,16 @@ Without a judge every agent works on it. **💬 Discuss** next to Send makes it 
 the judge would have decided (see "The agents talking to each other"). **Change agents or models** under the box takes the follow-up
 to the start screen instead, where you can pick another team or other settings.
 
-While a run goes on, **Model ▾** on an agent's card (and on the judge's) picks another model of the
-same tool and how hard it thinks. The agent uses it from its next step, in the same conversation; a
-step already running finishes on the model it started with. The next message in the conversation
-starts on the new model too. To put another tool in a seat (Claude for Codex), use **Change agents
-or models** for the next message.
+While a run goes on, **Model ▾** on an agent's card (and on the judge's) picks another model and
+how hard it thinks. The agent uses it from its next step; a step already running finishes on the
+model it started with. The next message in the conversation starts on the new model too.
+
+- **Another model of the same tool** keeps the conversation: the agent's session goes on, on the new
+  model.
+- **Another tool** (Codex in Claude's seat, or back): pick it in the menu's top row, then its model.
+  It takes the seat over in the same folder, so the work so far stays. A conversation cannot move
+  between tools, so it starts its own, and its first step opens with a handover: who had the seat,
+  its last reply, and the path of its whole transcript to read.
 
 The 📎 in that box attaches to the message, the same ways as on the start screen (files, a folder,
 the open file, the selected text, a pasted picture, files dropped with Shift held). The files are put
