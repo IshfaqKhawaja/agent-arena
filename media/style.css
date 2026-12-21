@@ -421,6 +421,9 @@ button.gear.on { border-color: var(--vscode-focusBorder, #0078d4); }
 /* What you said during a run, and the answers. */
 .chat { display: flex; flex-direction: column; gap: 8px; }
 .chat .bubble.them.failed { border-style: dashed; }
+/* In the conversation with the team, what you write sits on the right, as in a messenger; the answers on the left. */
+.chat .bubble.you { align-self: flex-end; max-width: min(80%, 640px); text-align: left; }
+.chat .bubble.you .attached { justify-content: flex-end; }
 .chatnote { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
 .passed { align-self: stretch; max-width: 100%; padding: 6px 12px; border-left: 2px solid var(--line, rgba(127,127,127,.35)); color: var(--dim); }
 .passed .label { display: block; font-size: 0.75em; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.8; margin-bottom: 2px; }
