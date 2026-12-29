@@ -8,7 +8,7 @@ import {
   defaultLimitsFile, pruneCopies, removeSandboxes, scoreboardText, type ArenaEvent, type Detection, type Job, type RosterEntry, type RunState, type Tier, allRunRoots, projectRuns,
 } from './engine';
 
-const HELP = `Agent Arena: several agents, one prompt, one common solution.
+const HELP = `Agent Arena: several agents, one prompt, one result.
 
   arena run "<prompt>" [options]     run the agents on a prompt
   arena detect                       list the agent tools found on this machine, with their models
@@ -23,11 +23,22 @@ Options for run:
                         The model "auto" lets the seat change model with the step (claude:auto).
                         Default: the agents in the config, else one per tool found, each on the
                         model and effort set in the tool itself
+  --style together|compete   together (default): they work on one result at the same time, in one
+                        folder, talking as they go, and the judge checks it. compete: each builds
+                        its own; they review each other and the best one wins or is combined
+  --no-minds            working together, they do not follow each other's thinking (by default what
+                        goes through one's mind reaches the others about once a minute)
+  --access full|unchecked|restricted   what the agents may run: everything, with Claude's own safety
+                        check on each command (default); everything, with no check; or only files
+                        and shell in their own copy
   --judge <spec>        tool[:model[:effort]] of the judge (default: the first agent's tool)
   --ask never|start|always   when the judge may put questions to you (default: always, in a terminal)
   --mode solve|discuss  solve: change code and score it. discuss: answer a question
   --test "<command>"    test command, overriding the config
-  --rounds <n>          merge/vote rounds
+  --rounds <n>          how often the work is taken up again after a check (together: the judge or the
+                        tests send it back; compete: merge and vote)
+
+When they compete:
   --discuss <n>         after the reviews the agents talk to each other, one at a time: at most n
                         messages each, or "unlimited" (the default); 0 turns it off
   --watch, --no-watch   while the agents work, each on its own, they look at each other: one is
@@ -40,20 +51,23 @@ Options for run:
                         stopped and the run goes on without it (default 0: wait for everyone)
   --no-peer-vote        the agents do not rank every result at the end (by default each one
                         does, its own included; without a judge their ranking picks the winner)
+  --lead <who>          who writes the common solution: auto (the judge decides whether and who),
+                        best, judge, or an agent id
+  --no-talk             the agents do not talk to each other while they work (by default they
+                        can, with say and listen tools)
+
+In every run:
   --no-subagents        each seat is one agent: no subagents of its own (by default an agent may
                         start them, as when you run it yourself; several at once use up a plan's
                         limit fast)
-  --no-talk             the agents do not talk to each other while they work (by default they
-                        can, with say and listen tools)
   --talk                the agents discuss the prompt among themselves and the judge sums it up;
                         nothing is built (needs two agents)
   --route <list>        for seats on auto, the strength per step: step=strong|balanced|cheap, comma
                         separated (steps: ${JOBS.join(', ')})
   --attach <paths>      files and folders for the agents to read, comma separated (images too)
-  --lead <who>          who writes the common solution: auto (the judge decides whether and who),
-                        best, judge, or an agent id
   --no-writeup          do not write a commit message and PR text at the end
-  --no-branch           do not put the winning result on a new branch at the end
+  --no-branch           make no branch: by default a run in a git project gets a branch of its own at the
+                        start, with your uncommitted work on it, and the result goes on it
   --no-judge            nobody asks questions; the scoreboard and votes decide
   --runs <dir>          where run records go (default: ~/.agent-arena/projects/<project path>/runs,
                         the same folder the VS Code panel lists)
@@ -64,7 +78,7 @@ Options for run:
 function parse(argv: string[]): { cmd: string; rest: string[]; flags: Map<string, string | true> } {
   const flags = new Map<string, string | true>();
   const rest: string[] = [];
-  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach', 'watch-every', 'grace']);
+  const valued = new Set(['workspace', 'config', 'agents', 'judge', 'ask', 'mode', 'test', 'rounds', 'discuss', 'runs', 'route', 'lead', 'attach', 'watch-every', 'grace', 'style', 'access']);
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -174,6 +188,18 @@ async function main(): Promise<number> {
     if (m !== 'solve' && m !== 'discuss') throw new Error('--mode must be solve or discuss');
     config.mode = m;
   }
+  if (flags.has('style')) {
+    const s = String(flags.get('style'));
+    if (s !== 'together' && s !== 'compete') throw new Error('--style must be together or compete');
+    config.style = s;
+  }
+  if (flags.has('no-minds')) config.minds = false;
+  if (flags.has('access')) {
+    const a = String(flags.get('access'));
+    if (a !== 'full' && a !== 'unchecked' && a !== 'restricted') throw new Error('--access must be full, unchecked or restricted');
+    for (const x of config.agents) x.access = a;
+    if (config.judge) config.judge.access = a;
+  }
   if (flags.has('test')) config.test.command = String(flags.get('test'));
   if (flags.has('rounds')) config.maxRounds = Math.max(0, Number(flags.get('rounds')) || 0);
   if (flags.has('discuss')) {
@@ -259,12 +285,18 @@ async function main(): Promise<number> {
     }
     if (e.type === 'stream') {
       if (quiet && e.item.kind !== 'phase' && e.item.kind !== 'error') return;
+      // A teammate's thought on its way to this one is told in the lane it came from already.
+      if (e.item.kind === 'mind') return;
       // What another agent says about this one's work is read whole, like a message of its own.
       const whole = e.item.kind === 'text' || e.item.kind === 'peer';
       const text = whole ? e.item.text : e.item.text.split('\n')[0].slice(0, 220);
       const lead = e.item.kind === 'text' ? '' : e.item.kind === 'peer' ? `${e.item.from ?? 'another agent'}, after looking at its work: ` : e.item.kind + ': ';
       console.log(`[${e.agentId}] ${lead}${text}`);
       return;
+    }
+    if (e.state.brief && !seen.has('brief')) {
+      seen.add('brief');
+      console.log(`\n${e.state.title ? e.state.title + '\n' : ''}${e.state.brief}${e.state.start && !e.state.start.gone ? `\n(branch ${e.state.start.name})` : ''}${e.state.away ? '\n(in a folder of its own: this has nothing to do with your project)' : ''}\n`);
     }
     for (const p of e.state.phases) {
       const key = `${p.name}/${p.round}/${p.status}`;
@@ -287,6 +319,11 @@ async function main(): Promise<number> {
   for (const c of state.candidates) {
     console.log(`${c.id} (${c.author}, ${c.status}): ${c.changedFiles.length} files, +${c.insertions} -${c.deletions}${c.patchFile ? '  ' + c.patchFile : ''}`);
   }
+  if (state.cards?.length) {
+    const who = (id?: string): string => state.agents.find((a) => a.id === id)?.label ?? (id === 'user' ? 'you' : id ?? '');
+    console.log('\nThe board:');
+    for (const c of state.cards) console.log(`  ${c.n}. ${c.title} (${who(c.by)}'s idea${c.who ? `, ${who(c.who)} on it` : ''}): ${c.status}${c.result ? `. ${c.result.replace(/\s+/g, ' ')}` : ''}`);
+  }
   if (state.reply) console.log(`\n${state.reply.text}`);
   if (state.kind === 'talk') {
     const name = (id: string): string => (id === 'user' ? 'You' : state.agents.find((a) => a.id === id)?.label ?? id);
@@ -306,10 +343,10 @@ async function main(): Promise<number> {
     if (v.risks.length) console.log('Risks:\n' + v.risks.map((r) => '  - ' + r).join('\n'));
     if (v.followups.length) console.log('Next:\n' + v.followups.map((r) => '  - ' + r).join('\n'));
     const winner = state.candidates.find((c) => c.id === v.winner);
-    if (state.mode === 'discuss' && winner) console.log('\n' + winner.summary);
+    if ((state.mode === 'discuss' || state.style === 'together') && winner) console.log('\n' + winner.summary);
     const w = state.writeup;
     if (w) console.log(`\nCommit message (written by ${w.by} with ${w.model}):\n${w.commit}\n\nPull request: ${w.title}\n${w.body}`);
-    if (state.branch) console.log(`\nThe result is on the new branch ${state.branch.name}${state.branch.withUncommitted ? ' (its first commit holds what was uncommitted when the run began)' : ''}. Your files and your current branch are unchanged.`);
+    if (state.branch) console.log(`\nThe result is on the branch ${state.branch.name}${state.branch.withUncommitted ? ' (its first commit holds what was uncommitted when the run began)' : ''}. Your files and your current branch are unchanged.`);
     if ((flags.has('apply') || config.apply === 'auto') && winner?.patchFile) {
       const r = await applyToWorkspace(workspace, winner.patchFile);
       console.log(r.ok ? `\nApplied ${winner.id} to ${workspace}: ${r.how}` : `\nCould not apply ${winner.id}: ${r.error}`);

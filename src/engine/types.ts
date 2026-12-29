@@ -1,8 +1,8 @@
-import type { ChatMessage } from './talkserver';
+import type { Card, ChatMessage } from './talkserver';
 /** Shared types of the arena engine. Nothing in src/engine imports `vscode`. */
 
 export type Mode = 'solve' | 'discuss';
-export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'summary' | 'plan' | 'merge' | 'vote' | 'rank' | 'judge' | 'writeup';
+export type PhaseName = 'setup' | 'ask' | 'propose' | 'test' | 'review' | 'discuss' | 'summary' | 'plan' | 'merge' | 'vote' | 'rank' | 'judge' | 'writeup' | 'act';
 /** How strong a model a step needs. */
 export type Tier = 'strong' | 'balanced' | 'cheap';
 /** The kinds of work an agent turn can be. */
@@ -120,7 +120,14 @@ export interface ArenaConfig {
    */
   ask: 'never' | 'start' | 'always';
   mode: Mode;
-  /** Merge/vote rounds before the run stops trying to reach agreement. */
+  /**
+   * How several agents share a task. `together` (default): they work on one result at the same time,
+   * in one folder, sharing the work out between them and talking as they go; the judge checks it and
+   * sends it back when something is missing. `compete`: each builds a result of its own, they review
+   * each other, and the judge picks or has the best parts combined.
+   */
+  style: 'together' | 'compete';
+  /** Merge/vote rounds before the run stops trying to reach agreement; together, how often a result may be sent back. */
   maxRounds: number;
   /**
    * Who writes the common solution. `auto` (default): the judge decides whether one is needed and who
@@ -167,6 +174,11 @@ export interface ArenaConfig {
    */
   liveTalk: boolean;
   /**
+   * With `together`: while they work, each agent hears what goes through its teammates' minds, as it
+   * happens, and can step in and guide them. A few lines about once a minute. true (default).
+   */
+  minds: boolean;
+  /**
    * How long the arena waits for a slow agent once another's result passes every test, as a
    * multiple of the time that result took (at least a minute). An agent still on its first result
    * when that time is up is stopped, and the run goes on without it. 0 (default): wait for every
@@ -208,11 +220,12 @@ export interface StreamItem {
   /**
    * `thinking`: the model's reasoning, as far as its CLI gives it out. `user`: a message the user
    * sent during the run. `judge`: what the judge put to this agent on the user's behalf. `phase`: the start of a turn.
-   * `peer`: what another agent said to this one after looking at its work.
+   * `peer`: what another agent said to this one after looking at its work. `mind`: what a teammate
+   * was thinking, passed on to this one while both work.
    */
-  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user' | 'judge' | 'peer';
+  kind: 'text' | 'thinking' | 'tool' | 'result' | 'info' | 'error' | 'phase' | 'user' | 'judge' | 'peer' | 'mind';
   text: string;
-  /** For `peer`: the id of the agent that said it. */
+  /** For `peer` and `mind`: the id of the agent that said or thought it. */
   from?: string;
 }
 
@@ -282,11 +295,34 @@ export interface NoteReply {
   auto?: boolean;
 }
 
+/** A command that an agent's tool would not run. */
+export interface Refusal {
+  id: number;
+  t: number;
+  agentId: string;
+  /** The command, or the tool and what it was to act on. */
+  what: string;
+  /** Why the tool refused, in its own words. */
+  why: string;
+  status: 'open' | 'allowed' | 'left';
+}
+
+/** What an adapter can do with a turn while it runs, beside handing it a message. */
+export interface TurnControl {
+  /** Change what the agent may use from here on, in this turn. false: only its next step can. */
+  access: (a: NonNullable<AgentConfig['access']>) => boolean;
+}
+
 export interface TurnRequest {
   prompt: string;
   cwd: string;
   /** The turn must not change files. Adapters enforce it where the CLI can; the engine resets the copy afterwards anyway. */
   readOnly: boolean;
+  /**
+   * The turn is in the user's real project, to read it and nothing else: no commands, no writing.
+   * Unlike `readOnly`, nothing puts a change back afterwards, so the adapter must make sure of it.
+   */
+  eyesOnly?: boolean;
   /** Session id from an earlier turn in the same cwd. */
   resume?: string;
   /**
@@ -314,7 +350,9 @@ export interface TurnRequest {
    * turn can take one. `put` hands the text to the running turn and says whether it was taken;
    * once the turn's reply is in, it is not. An adapter that cannot do this never calls it.
    */
-  live?: (put: (text: string) => boolean) => void;
+  live?: (put: (text: string) => boolean, control?: TurnControl) => void;
+  /** The tool refused to run something. */
+  onRefused?: (what: string, why: string) => void;
   /**
    * The agents' line to each other (`talkserver`): an MCP server the adapter adds to the session,
    * started as `command args`, with `env` added. Left out: the agent has no one to talk to.
@@ -383,8 +421,10 @@ export interface TestResult {
 
 export interface Candidate {
   id: string;
-  /** Agent id of the author. */
+  /** Agent id of the author. For a joint result: whoever writes the report on it. */
   author: string;
+  /** A joint result: everyone who worked on it. */
+  by?: string[];
   kind: 'proposal' | 'merged';
   round: number;
   status: 'building' | 'ready' | 'failed';
@@ -402,7 +442,7 @@ export interface Candidate {
 }
 
 /** The settings that can be changed while a run goes on: each counts from the next point the run reads it. */
-export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'liveTalk' | 'subagents' | 'apply' | 'writeup' | 'branch'>> & {
+export type LiveOptions = Partial<Pick<ArenaConfig, 'ask' | 'discussion' | 'watch' | 'grace' | 'peerVote' | 'liveTalk' | 'minds' | 'subagents' | 'apply' | 'writeup' | 'branch'>> & {
   /** What every seat of the run may use, from its next step. */
   access?: NonNullable<AgentConfig['access']>;
 };
@@ -584,11 +624,31 @@ export interface RunState {
   votes: Vote[];
   /** At the end, each agent's ranking of every finished result. */
   rankings?: Ranking[];
-  /** What the agents said to each other directly while they worked (`liveTalk`). */
+  /** What the agents said to each other directly while they worked (`liveTalk`), and what happened to the cards. */
   chat?: ChatMessage[];
+  /** With `together`: the team's board, as it stands: ideas and pieces of work, who is on them, what came of them. */
+  cards?: Card[];
+  /** What this work is called, in a few words, as the judge read it. */
+  title?: string;
+  /** How the judge understood the request, before anything was set up. */
+  brief?: string;
+  /** What was asked has nothing to do with the open project: it was not brought in, and nothing was made of it. */
+  away?: boolean;
+  /** The branch that holds the project as it was when the work began, made before anyone started; the result goes on it. Gone again when nothing came of the run. */
+  start?: { name: string; commit: string; withUncommitted: boolean; gone?: boolean };
+  /** The user had what was left for the real project (`after`) done. */
+  afterStarted?: boolean;
   peerPick?: PeerPick;
   /** `talk`: the user asked the agents to discuss something. No results, no verdict: a conversation and what came of it. */
   kind?: 'talk';
+  /** `together`: the agents work on one result in one folder. Absent in runs from before there was a choice, where each built its own. */
+  style?: 'together' | 'compete';
+  /** With `together`: each time the result was looked at, by the tests or by the judge, and what was sent back. */
+  checks?: { t: number; round: number; by: string; accept: boolean; points: string[]; reasons?: string }[];
+  /** What the user asked for that can happen only once the result is in the real project (a commit, a push): an instruction for an agent. */
+  after?: string;
+  /** Commands an agent's own tool refused to run, for the user to allow. */
+  refusals?: Refusal[];
   /** What the agents said to each other, and what the user said to them meanwhile, in order. */
   talk?: TalkMessage[];
   /** With `watch`: what the agents said to each other about work in progress, in order. */
@@ -610,9 +670,11 @@ export interface RunState {
   verdict?: Verdict;
   writeup?: Writeup;
   /** A follow-up: how the judge decided to handle it. */
-  route?: { handle: 'answer' | 'one' | 'all' | 'talk'; agent?: string; why: string; by?: 'user' };
-  /** A follow-up the judge answered itself. The run ends with it: no candidates, no verdict. */
+  route?: { handle: 'answer' | 'do' | 'one' | 'all' | 'talk'; agent?: string; why: string; by?: 'user' };
+  /** A follow-up the judge answered itself, or something an agent did in the real project (`route.handle` is `do`). The run ends with it: no candidates, no verdict. */
   reply?: { by: string; text: string };
+  /** With `do`: the agent put the result of the run before this one into the project, because what was asked needed it. */
+  broughtIn?: boolean;
   /** The branch of the project the winning result was put on, by itself, when the run ended. */
   branch?: { name: string; commit: string; from: string; withUncommitted: boolean };
   /** What the judge decided about a common solution: whether to write one, and who. */

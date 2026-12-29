@@ -20,6 +20,8 @@ export interface ModelOption {
   note?: string;
   /** Known not to work for this account: shown, but not selectable. */
   unusable?: boolean;
+  /** An earlier model: it still runs, and is listed apart from the current ones. */
+  older?: boolean;
 }
 
 export interface Provider {
@@ -139,7 +141,7 @@ const NOT_DRIVABLE: Record<string, string> = {
   'amazonwebservices.amazon-q-vscode': 'Amazon Q',
 };
 
-const CLAUDE_MODELS: ModelOption[] = [
+const KNOWN_CLAUDE_MODELS: ModelOption[] = [
   { id: '', label: 'Default', note: 'your Claude Code setting' },
   { id: 'fable', label: CLAUDE_NAMES.fable, note: 'most capable' },
   { id: 'opus', label: CLAUDE_NAMES.opus },
@@ -148,17 +150,101 @@ const CLAUDE_MODELS: ModelOption[] = [
 ];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+/** One model as Claude Code describes it when it is asked what it offers. */
+interface ClaudeOffer {
+  value?: unknown;
+  displayName?: unknown;
+  description?: unknown;
+  /** An older model: Claude Code keeps it at the end of its own list. */
+  overflow?: unknown;
+  supportsEffort?: unknown;
+  supportedEffortLevels?: unknown;
+}
+
+/**
+ * The models this Claude Code offers this account, asked of it directly: the first message of its
+ * stream protocol is answered with them, at once and without using a model. So a new model is here
+ * the day Claude Code has it. undefined when it does not answer (an old version, or no login).
+ */
+async function claudeOffers(command: string, useKey: boolean): Promise<ClaudeOffer[] | undefined> {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (!useKey) delete env.ANTHROPIC_API_KEY;
+  for (const k of Object.keys(env)) if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_')) delete env[k];
+  let offers: ClaudeOffer[] | undefined;
+  const got = new AbortController();
+  await run(command, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'], {
+    env, cwd: os.tmpdir(), timeoutMs: 10000, signal: got.signal,
+    input: JSON.stringify({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }) + '\n',
+    stdin: () => undefined,
+    onStdout: (line) => {
+      if (!line.includes('"control_response"')) return;
+      try {
+        const list = (JSON.parse(line) as { response?: { response?: { models?: unknown } } }).response?.response?.models;
+        if (Array.isArray(list)) offers = list as ClaudeOffer[];
+      } catch {
+        /* not the answer */
+      }
+      got.abort();
+    },
+  });
+  return offers?.length ? offers : undefined;
+}
+
+/** "Opus 5.6 · For complex work" is a name and a few words about it. */
+function nameAndNote(o: ClaudeOffer): { name: string; note: string } {
+  const text = typeof o.description === 'string' ? o.description : '';
+  const shown = typeof o.displayName === 'string' ? o.displayName : '';
+  const [first, ...rest] = text.split(' · ');
+  const named = /^[A-Z][A-Za-z]* \d+(?:\.\d+)*(?: |$)/;
+  // The family entries are shown as "Opus"; which Opus it is stands in the description.
+  const name = named.test(shown) ? shown : named.test(first) ? first : shown || first;
+  const note = named.test(first) ? rest.join(' · ') : text;
+  return { name: name.trim(), note: note.trim() };
+}
+
+/** A tool's own words about a model, as a note beside its name: "Our most capable model." reads "most capable model". */
+function aside(text: string): string | undefined {
+  const t = text.trim().replace(/^Our /, '').replace(/\.$/, '');
+  return t ? t[0].toLowerCase() + t.slice(1) : undefined;
+}
+
+/** Read Claude Code's answer into the models to pick from, and note what each family name runs now. */
+export function readClaudeOffers(offers: ClaudeOffer[], set?: string): ModelOption[] {
+  const out: ModelOption[] = [];
+  for (const o of offers) {
+    if (typeof o.value !== 'string' || !o.value) continue;
+    const { name, note } = nameAndNote(o);
+    const levels = Array.isArray(o.supportedEffortLevels) ? o.supportedEffortLevels.filter((e): e is string => typeof e === 'string') : undefined;
+    const efforts = o.supportsEffort === false ? [] : levels;
+    if (o.value === 'default') {
+      out.unshift({ id: '', label: 'Default', note: set ? `your Claude Code setting, ${CLAUDE_NAMES[set] ?? set}` : name && name !== 'Default (recommended)' ? `Claude Code's choice, ${name}` : undefined, efforts });
+      continue;
+    }
+    if (o.value in CLAUDE_NAMES && /\d/.test(name)) CLAUDE_NAMES[o.value] = name;
+    out.push({ id: o.value, label: name || o.value, note: o.overflow === true ? undefined : aside(note), efforts, older: o.overflow === true || undefined });
+  }
+  // The note on Default was written before the family names were read: say it with what they run now.
+  if (set && out[0]?.id === '') out[0].note = `your Claude Code setting, ${CLAUDE_NAMES[set] ?? out.find((m) => m.id === set)?.label ?? set}`;
+  return out;
+}
+
 /** Claude's models, Default naming the model set in Claude Code's own settings. */
-function claudeModels(): ModelOption[] {
+async function claudeModels(command: string): Promise<ModelOption[]> {
   let set: string | undefined;
   try {
     const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
     const m = (JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) as { model?: unknown }).model;
-    if (typeof m === 'string' && m) set = CLAUDE_NAMES[m] ?? m;
+    if (typeof m === 'string' && m) set = m;
   } catch {
     set = undefined;
   }
-  return CLAUDE_MODELS.map((m) => (m.id === '' && set ? { ...m, note: `your Claude Code setting, ${set}` } : m));
+  // An API key set on the machine hides what the claude.ai login offers (older models too), so the
+  // login is asked beside it, and the longer list is shown: a model the paying one lacks has a stand-in.
+  const lists = await Promise.all((process.env.ANTHROPIC_API_KEY ? [false, true] : [false]).map((k) => claudeOffers(command, k).catch(() => undefined)));
+  const offers = lists.filter((l): l is ClaudeOffer[] => l !== undefined).sort((a, b) => b.length - a.length)[0];
+  const live = offers && readClaudeOffers(offers, set);
+  if (live && live.length > 1) return live[0].id === '' ? live : [{ id: '', label: 'Default' }, ...live];
+  return KNOWN_CLAUDE_MODELS.map((m) => (m.id === '' && set ? { ...m, note: `your Claude Code setting, ${CLAUDE_NAMES[set] ?? set}` } : m));
 }
 
 /** VS Code started from the desktop often lacks the shell's PATH, so the usual install folders are searched too. */
@@ -264,9 +350,9 @@ async function codexModels(command: string): Promise<{ models: ModelOption[]; de
         .map((l) => (typeof l === 'string' ? l : (l as { effort?: string }).effort))
         .filter((e): e is string => typeof e === 'string');
       const label = typeof m.display_name === 'string' ? m.display_name : slug;
-      if (m.visibility === 'list') listed.push({ id: slug, label, efforts });
+      if (m.visibility === 'list') listed.push({ id: slug, label, efforts, note: typeof m.description === 'string' ? aside(m.description) : undefined });
       // Codex leaves these out of its own picker (older or preview models), yet runs them when named.
-      else if (m.supported_in_api !== false) more.push({ id: slug, label, efforts, note: 'not in Codex\'s own list' });
+      else if (m.supported_in_api !== false) more.push({ id: slug, label, efforts, note: 'not in Codex\'s own list', older: true });
     }
     models.push(...listed, ...more);
     // A default the account cannot use fails every non-interactive run: preselect one that is offered.
@@ -318,7 +404,10 @@ export async function detect(extensions: InstalledExtension[] = scanExtensionFol
           note: passed ? [k.note, `Using the copy bundled with the VS Code extension (${version}): the ${path.basename(passed.command)} on your PATH is older (${passed.version}).`].filter(Boolean).join(' ') : k.note,
           template: k.template, modelFlag: k.modelFlag,
         };
-        if (k.type === 'claude') return { ...base, models: claudeModels(), efforts: CLAUDE_EFFORTS, tiers: tiersFor('claude') };
+        if (k.type === 'claude') {
+          const models = await claudeModels(c.command);
+          return { ...base, models, efforts: CLAUDE_EFFORTS, tiers: tiersFor('claude', '', [], undefined, models) };
+        }
         if (k.type === 'codex') {
           const m = await codexModels(c.command);
           const efforts = [...new Set(m.models.flatMap((x) => x.efforts ?? []))];

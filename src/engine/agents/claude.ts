@@ -13,7 +13,10 @@ const NESTED = [
 
 const WRITE_TOOLS = 'Bash,Read,Edit,Write,NotebookEdit,Glob,Grep,WebFetch,WebSearch';
 const READ_TOOLS = 'Bash,Read,Glob,Grep,WebFetch,WebSearch';
-const TALK_TOOLS = ',mcp__arena__say,mcp__arena__listen';
+const TALK_TOOLS = ',mcp__arena__say,mcp__arena__listen,mcp__arena__look,mcp__arena__guide,mcp__arena__suggest,mcp__arena__weigh,mcp__arena__pick,mcp__arena__close';
+/** For a turn in the user's real project: it reads, and has nothing it could change something with. */
+const EYES = 'Read,Glob,Grep';
+const HANDS = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 /** The tools Claude Code starts helpers of its own with. `Agent` is listed under `Task` by some versions. */
 const SUBAGENT_TOOLS = ['Agent', 'Task', 'Workflow'];
 
@@ -21,10 +24,36 @@ const SUBAGENT_TOOLS = ['Agent', 'Task', 'Workflow'];
 let keyRefused = false;
 /** Anything here means the turn is paid for some other way than a claude.ai login, whatever the CLI says about keys. */
 const PAID_ELSEWHERE = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
-/** Set once `--permission-mode auto` was refused. */
-let autoRefused = false;
-/** Set once `--permission-mode bypassPermissions` was refused (a policy, or running as root). */
-let bypassRefused = false;
+/** What a Claude Code on this machine turned down, by its command: another copy of it may well do it. */
+const turnedDown = {
+  /** `--permission-mode auto`. */
+  auto: new Set<string>(),
+  /** `--permission-mode bypassPermissions` (a policy, or running as root). */
+  bypass: new Set<string>(),
+  /** To start with the switch to no checks prepared: then only the next step can have it. */
+  switch: new Set<string>(),
+  /** To move a command to the background at `DEAF_MS`: it ends the command instead. */
+  move: new Set<string>(),
+};
+/**
+ * The longest a command may keep Claude from hearing anything. What is said to it is read between two
+ * steps, so a ten-minute command in the way means ten minutes of a colleague who does not answer. After
+ * this long Claude Code moves the command to the background, and wakes Claude when it is through.
+ */
+const DEAF_MS = 45_000;
+/** How long a turn that ended while such a command was still running is kept open for what comes of it. */
+const PAUSE_MS = 15 * 60_000;
+
+/** Why Claude Code would not run a tool, from what it told the model. undefined: an ordinary failure. */
+export function refusal(text: string): string | undefined {
+  if (/denied by a built-in Claude Code safety check/i.test(text)) return 'Claude Code has a check of its own on deletions that could take away more than intended.';
+  if (/denied by the Claude Code auto mode classifier/i.test(text)) {
+    const reason = /Reason:\s*\[?([^\].\n]+)/i.exec(text)?.[1].trim();
+    return `Claude's safety check stopped it${reason ? `: ${reason.toLowerCase()}` : ''}.`;
+  }
+  if (/permission (?:for this \w+ (?:was|has been) denied|to use \S+ (?:was|has been) denied)|requested permissions? to .{0,80} haven't granted|this command requires approval/i.test(text)) return 'Claude Code needs a permission for it.';
+  return undefined;
+}
 
 function describeTool(name: string, input: Record<string, unknown>): string {
   const pick = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? input.description ?? '';
@@ -45,6 +74,10 @@ export class ClaudeAgent implements Agent {
 
   async run(req: TurnRequest): Promise<TurnResult> {
     const env = agentEnv(this.config, NESTED);
+    if (req.talk && !turnedDown.move.has(this.command) && !this.config.env?.BASH_MAX_TIMEOUT_MS) {
+      env.BASH_DEFAULT_TIMEOUT_MS = String(DEAF_MS);
+      env.BASH_MAX_TIMEOUT_MS = String(DEAF_MS);
+    }
     if (keyRefused) delete env.ANTHROPIC_API_KEY;
     // About the machine, not about this agent: it belongs in the run's notes, not in whichever lane met it first.
     const notice = req.onNotice ?? ((text: string): void => req.onEvent({ t: Date.now(), kind: 'info', text }));
@@ -55,12 +88,16 @@ export class ClaudeAgent implements Agent {
     // fall back to edits and shell in the copy.
     // No checks asked for, and refused here: the safety check of auto mode it is.
     if (!first.ok && this.unchecked && /permission.?mode|bypass|dangerously|not (available|enabled|supported)/i.test(first.error ?? '') && !first.text) {
-      bypassRefused = true;
+      turnedDown.bypass.add(this.command);
       notice('Running Claude with no checks is not allowed here; it continues in auto mode, where its safety check approves each command.');
       return this.once(req, env);
     }
-    if (!first.ok && this.full && !autoRefused && /permission.?mode|auto mode|not (available|enabled|supported)/i.test(first.error ?? '') && !first.text) {
-      autoRefused = true;
+    if (!first.ok && this.full && !turnedDown.switch.has(this.command) && !first.text && /allow-dangerously|unknown option|dangerously-skip/i.test(first.error ?? '')) {
+      turnedDown.switch.add(this.command);
+      return this.once(req, env);
+    }
+    if (!first.ok && this.full && !turnedDown.auto.has(this.command) && /permission.?mode|auto mode|not (available|enabled|supported)/i.test(first.error ?? '') && !first.text) {
+      turnedDown.auto.add(this.command);
       notice('Auto permission mode is not available here; Claude continues with file and shell access only.');
       return this.once(req, env);
     }
@@ -78,6 +115,10 @@ export class ClaudeAgent implements Agent {
     return first;
   }
 
+  private get command(): string {
+    return this.config.command ?? 'claude';
+  }
+
   /** Full access: every tool the user's Claude Code has (MCP servers, skills, subagents, web). */
   private get full(): boolean {
     return this.config.access !== 'restricted';
@@ -85,7 +126,7 @@ export class ClaudeAgent implements Agent {
 
   /** Everything, with no safety check on what it runs: as Codex runs on full access. */
   private get unchecked(): boolean {
-    return this.config.access === 'unchecked' && !bypassRefused;
+    return this.config.access === 'unchecked' && !turnedDown.bypass.has(this.command);
   }
 
   private async once(req: TurnRequest, env: NodeJS.ProcessEnv): Promise<TurnResult> {
@@ -103,15 +144,23 @@ export class ClaudeAgent implements Agent {
     // whole conversation, at the price of writing it, and so does the next turn that gives them back.
     // Read-only is said in the prompt and the engine restores the copy after the turn (Bash could
     // always write); with restricted access the tools are only not allowed, which keeps the cache.
-    const deny = this.config.subagents === true ? [] : SUBAGENT_TOOLS;
-    if (this.unchecked) args.push('--permission-mode', 'bypassPermissions');
-    else if (this.full && !autoRefused) args.push('--permission-mode', 'auto', ...(req.talk ? ['--allowedTools', TALK_TOOLS.slice(1)] : []));
+    const deny = this.config.subagents === true && !req.eyesOnly ? [] : [...SUBAGENT_TOOLS];
+    if (req.eyesOnly) {
+      deny.push(...HANDS);
+      // The user's other servers are left out too: any of them could write somewhere, and it starts faster.
+      args.push('--permission-mode', 'default', '--allowedTools', EYES, '--strict-mcp-config');
+    } else if (this.unchecked) args.push('--permission-mode', 'bypassPermissions');
+    else if (this.full && !turnedDown.auto.has(this.command)) {
+      args.push('--permission-mode', 'auto', ...(req.talk ? ['--allowedTools', TALK_TOOLS.slice(1)] : []));
+      // Changes nothing by itself: it only lets the user take the checks off while this turn is running.
+      if (!turnedDown.switch.has(this.command)) args.push('--allow-dangerously-skip-permissions');
+    }
     else if (req.readOnly) args.push('--allowedTools', READ_TOOLS + (req.talk ? TALK_TOOLS : ''));
     else args.push('--permission-mode', 'acceptEdits', '--allowedTools', WRITE_TOOLS + (req.talk ? TALK_TOOLS : ''));
     if (deny.length) args.push('--disallowedTools', deny.join(','));
     // The line to the other agents. Added on every turn of the run, so the tools the session has do
     // not change from one turn to the next (that would throw away its prompt cache).
-    if (req.talk) {
+    if (req.talk && !req.eyesOnly) {
       args.push('--mcp-config', JSON.stringify({ mcpServers: { arena: { type: 'stdio', command: req.talk.command, args: req.talk.args, env: req.talk.env } } }));
     }
     // Without this the stream carries thinking blocks with no text in them.
@@ -127,6 +176,19 @@ export class ClaudeAgent implements Agent {
     let io: { write: (text: string) => boolean; end: () => void } | undefined;
     /** The turn's reply is not in yet: a message can still be handed to it. */
     let open = true;
+    /** Commands moved to the background because they took long, and not through yet. */
+    const moved = new Set<string>();
+    /** The last reply only ended a turn that such a command is going to wake again. */
+    let paused = false;
+    let pause: NodeJS.Timeout | undefined;
+    /** The reply is in: nothing more is handed over, and the process may end. */
+    const finish = (): void => {
+      clearTimeout(pause);
+      open = false;
+      io?.end();
+    };
+    /** What each tool call was for, to name the one that was refused. */
+    const calls = new Map<string, string>();
     const emit = (kind: StreamItem['kind'], text: string): void => {
       if (text.trim()) req.onEvent({ t: Date.now(), kind, text });
     };
@@ -141,6 +203,11 @@ export class ClaudeAgent implements Agent {
       }
       if (typeof ev.session_id === 'string') sessionId = ev.session_id;
       if (ev.type === 'system' && ev.subtype === 'init' && typeof ev.apiKeySource === 'string') keySource = ev.apiKeySource;
+      if (ev.type === 'system' && typeof ev.task_id === 'string') {
+        const patch = (ev.patch ?? {}) as { is_backgrounded?: boolean; status?: string };
+        if (ev.subtype === 'task_updated' && patch.is_backgrounded) moved.add(ev.task_id);
+        else if (ev.subtype === 'task_notification' || (ev.subtype === 'task_updated' && patch.status && patch.status !== 'running')) moved.delete(ev.task_id);
+      }
       const message = ev.message as { content?: unknown } | undefined;
       const blocks = Array.isArray(message?.content) ? (message.content as Record<string, unknown>[]) : [];
       if (ev.type === 'assistant') {
@@ -152,12 +219,20 @@ export class ClaudeAgent implements Agent {
           } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
             emit('thinking', b.thinking);
           } else if (b.type === 'tool_use') {
-            emit('tool', describeTool(String(b.name), (b.input ?? {}) as Record<string, unknown>));
+            const input = (b.input ?? {}) as Record<string, unknown>;
+            if (typeof b.id === 'string') calls.set(b.id, typeof input.command === 'string' ? input.command : describeTool(String(b.name), input));
+            emit('tool', describeTool(String(b.name), input));
           }
         }
       } else if (ev.type === 'user') {
         for (const b of blocks) {
-          if (b.type === 'tool_result' && b.is_error) emit('result', 'failed: ' + brief(resultText(b.content), 400));
+          if (b.type !== 'tool_result' || !b.is_error) continue;
+          const said = resultText(b.content);
+          if (/command timed out after (?:45s|45000|0?m? ?45)/i.test(said)) turnedDown.move.add(this.command);
+          emit('result', 'failed: ' + brief(said, 400));
+          const why = refusal(said);
+          const what = calls.get(String(b.tool_use_id));
+          if (why && what && this.config.access !== 'restricted') req.onRefused?.(what, why);
         }
       } else if (ev.type === 'result') {
         const usage = (ev.usage ?? {}) as Record<string, number>;
@@ -173,15 +248,21 @@ export class ClaudeAgent implements Agent {
             turns: 1,
           };
         } else {
-          // A message handed over as the reply was being written got a short turn of its own: the
-          // reply to the task stands, and what that turn used is counted.
+          if (paused) {
+            // It went on once its command was through: that is the reply, unless it only adds a line to it.
+            const now = typeof ev.result === 'string' ? ev.result.trim() : '';
+            final.text = final.text.length > 400 && now.length < final.text.length / 2 ? `${final.text}\n\n${now}`.trim() : now || final.text;
+            final.isError = ev.is_error === true;
+          }
+          // Otherwise a message handed over as the reply was being written got a short turn of its own:
+          // the reply to the task stands. What that turn used is counted either way.
           final.cost = Math.max(final.cost, cost);
           final.input += tokensIn;
           final.output += usage.output_tokens ?? 0;
         }
-        // The reply is in: nothing more is handed over, and the process may end.
-        open = false;
-        io?.end();
+        paused = moved.size > 0 && !final.isError && open;
+        if (paused) pause ??= setTimeout(finish, PAUSE_MS);
+        else finish();
       }
     };
 
@@ -191,13 +272,22 @@ export class ClaudeAgent implements Agent {
       stdin: (x) => {
         io = x;
         if (!open) x.end();
-        else req.live?.((text) => open && x.write(said(text)));
+        else {
+          req.live?.((text) => open && x.write(said(text)), {
+            access: (to) => {
+              if (!open || !this.full || (to === 'unchecked' && (turnedDown.switch.has(this.command) || turnedDown.bypass.has(this.command)))) return false;
+              const mode = to === 'unchecked' ? 'bypassPermissions' : to === 'full' ? 'auto' : undefined;
+              return !!mode && x.write(JSON.stringify({ type: 'control_request', request_id: `mode-${Date.now()}`, request: { subtype: 'set_permission_mode', mode } }) + '\n');
+            },
+          });
+        }
       },
       timeoutMs: req.timeoutMs,
       signal: req.signal,
       keepJobs: true,
       onStdout: onLine,
     });
+    clearTimeout(pause);
 
     // On the login the figure is an estimate at API prices, not a charge. Said only when Claude itself says "no key".
     const onPlan = keySource === 'none' && !PAID_ELSEWHERE.some((k) => env[k]);

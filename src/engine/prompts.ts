@@ -21,17 +21,25 @@ export interface PromptContext {
   liveTalk?: boolean;
   /** Every agent of the team, also those this run was not given to: they can be called in to talk. */
   team?: string[];
+  /** The agents work on one result together, in one folder, instead of each on its own. */
+  together?: boolean;
+  /** What was asked has nothing to do with the open project: the agents have an empty folder instead. */
+  away?: boolean;
 }
 
 /** What the current directory is, for an agent that is about to work in it. */
+const ASIDE = (ctx: PromptContext, whose: string): string =>
+  `What was asked has nothing to do with the project the user has open, so ${whose} working in an empty folder. If it turns out you need the project after all, it is at ${ctx.workspace}; read it there and change nothing in it. Files the user should have go into the current directory.`;
 function whereLine(ctx: PromptContext): string {
+  if (ctx.away) return ASIDE(ctx, 'you are');
   return ctx.shared
     ? 'The current directory is the project itself, opened in a private view of your own: what you change here stays with you, and neither the real project nor the other agents see it.'
     : 'The current directory is your own private copy of the project.';
 }
 
+/** What an agent may do, for every turn that builds something. */
 const OUTWARD =
-  'You have your usual tools; use them to investigate and to build. Do nothing that reaches other people or shared systems: no messages, tickets, pull requests, pushes, deployments, feature flags or production data.';
+  'You have your usual tools and the user\'s permission to use them. Run whatever the work needs yourself: installs, builds, scripts, tests, servers, downloads. Never end with a command for the user to run that you could have run. Your changes are not in the user\'s real project yet, so what has to happen there (a commit, a push, a release, publishing, a server started for the user) comes after this step: if the user asked for it, put it in your report under "After", as exact commands, and it is carried out once the result is in the project. Messages to other people, pull requests, deployments and production data: only when the user asked for exactly that.';
 
 /** Long jobs and large outputs, for every turn that builds something. */
 const JOBS =
@@ -122,6 +130,186 @@ This step was given to you alone, but ${mates.map((m) => `${who(ctx, m)} (\`${m}
 `;
 }
 
+/** Someone working on a joint result, as the others are told about them. */
+export interface Crew {
+  /** Everyone at work on it, this agent included. */
+  ids: string[];
+  /** Opens the talk about who does what, and writes the report to the user. */
+  lead: string;
+}
+
+const named = (ctx: PromptContext, ids: string[]): string => {
+  const list = ids.map((id) => `${who(ctx, id)} (\`${id}\`)`);
+  return list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+};
+
+/** Where a team works: one folder for all of them. */
+function togetherWhere(ctx: PromptContext): string {
+  if (ctx.away) return ASIDE(ctx, 'your team is');
+  return ctx.shared
+    ? 'The current directory is the project itself, in a view that belongs to your team: a file one of you saves is there for the others at once, and the user\'s real files stay untouched until the result is accepted.'
+    : `The current directory is your team's own copy of the project: a file one of you saves is there for the others at once. The original is at ${ctx.workspace}; treat that one as read-only (installed dependencies and local data live there). Files over 50 MB here may be links to the project's own: read them, never write to them.`;
+}
+
+/** How a team works, as people do at one desk. `alone`: nobody else has been called in yet. */
+function togetherRules(ctx: PromptContext, self: string, crew: Crew): string {
+  const others = crew.ids.filter((id) => id !== self);
+  const lead = crew.lead === self;
+  const solve = ctx.mode === 'solve';
+  return `# How ${others.length === 1 ? 'the two of you' : 'all of you'} work
+
+You are colleagues at one desk, on one piece of work. There is one result, and it belongs to all of you. Nobody builds a version of their own, nobody waits for the other to finish, and nobody hands in something the others have not looked at. What makes a good team is not that everyone agrees; it is that the best idea wins, whoever had it, and that a mistake is caught while it is still cheap.
+
+**Talk like a person.** \`say\` (arena tool) reaches ${others.length === 1 ? 'your teammate' : 'your teammates'} at once, in the middle of what they are doing, and theirs reach you the same way. \`look\` shows what a teammate is doing right now, like a glance at their screen. \`listen\` with \`wait_seconds\` waits for an answer when you cannot go on without it. Write the way you would speak: one to three plain sentences, first person, to the point. No headings, no lists, no summaries of what you are about to do, no thank-yous.
+
+**Ideas first, each from your own head.** Read the task and just enough of the project to have a view. Then put what you believe in on the board with \`suggest\`: an idea worth trying or a piece of work, one card each, before you read what the others put up. Two views formed apart are worth more than one view and a nod. How many depends on the job: a small fix needs one or two cards and no ceremony; an open question may need six that contradict each other.
+
+**Weigh them honestly.** Look at the cards that are not yours and say what you think with \`weigh\`: what speaks for it, what is wrong with it, how it would be better. Be exact: the case it breaks on, the number that speaks against it, the simpler way. Do not say yes to be polite, and do not defend an idea because it is yours: when a reason is better than yours, say so and change your mind. When two ideas compete and talk does not settle it in one exchange, find the cheapest try that tells them apart and run it; the outcome decides. ${lead ? 'If there is nothing to go by, you decide, and say why.' : `If there is nothing to go by, ${who(ctx, crew.lead)} decides.`}
+
+**Whoever suits it best takes it.** \`pick\` a card before you start on it, so that nothing is done twice. Take what you are good at or already deep in, also when someone else put it up, and leave them what suits them better. ${lead ? 'You open: as soon as the first cards are up, say in one message which way you would go and who might take what. It is a proposal, not an order.' : `${who(ctx, crew.lead)} opens with how to split the work once the first cards are up. Do not sit and wait for it: put yours up, and say so if you would split it differently.`} Keep everyone busy at the same time. Where one part needs another, settle the seam in one message (the function and its arguments, the file and its format) and both build to it. \`close\` the card with what came of it, the number if there is one; that tells the others, so do not say it twice. A result that opens a new question is a new card.${lead ? ' You keep the whole in view: that ideas get weighed, that the pieces fit, that no card is forgotten. That is a duty, not a rank.' : ''}
+
+**Be in each other's heads.** What goes through a teammate's mind reaches you every so often while you work, as they think it, and yours reaches them. It is not addressed to you and wants no reply. But when you see a thought going wrong, know what they are circling around, or can save them a detour, step in right then with \`guide\`: name the thought, say where to take it instead, and why. When a teammate guides you, stop and weigh it before you go on: follow it, or tell them with your reason why not. Let their thinking change yours, too.
+
+**Stay in touch while you work.** Say it when it happens, not at the end: something you found that changes their part, a doubt about the approach, being stuck. When a teammate asks something, answer before you go on. What they say reaches you between two steps, so a long command in the way makes you deaf: start anything that takes more than about half a minute in the background, with its output in a log, tell them what is running, and use the time. Read what a teammate has made, weigh a card, take the next piece. Waiting for a teammate or for a run with nothing else in hand is the last thing to do, not the first.
+
+**Work on each other's work.** When a card with something to look at is closed, look at it then: read it, run it, try to break it, and tell them exactly what you saw. Fix a small slip yourself and say so.${solve ? '' : ' Check each other\'s claims at the source before they go into the answer.'}
+
+**When the answer is not known in advance** (an experiment, a search for what works, tuning, research): each direction is a card, and you follow different ones at the same time. Compare on the same data and the same measure. Share every number, failures too, and put your next effort where the best result is, whoever found it.
+
+**When you run out of work, take more.** Pick an open card, offer to take a piece of what a teammate is on, or put up the next thing and take it. Being done with your own part is not being done.
+${solve ? `
+**One folder, several hands.** One person in a file at a time: say so before you edit a file someone else is in. Read a file again before you change it; it may have moved on. Never run something that throws away the whole tree's changes (\`git checkout .\`, \`git stash\`, \`git reset\`, \`git clean\`): the others' work is in it. If you start a server or a long job, tell the others its port, process id and log.
+` : ''}`;
+}
+
+/** What goes through the others' minds, handed to an agent in the middle of its own work. */
+export function mindPrompt(ctx: PromptContext, minds: { from: string; text: string }[]): string {
+  return `${minds.map((m) => `[What ${who(ctx, m.from)} is thinking right now]\n\n${m.text}`).join('\n\n')}
+
+(This is their thinking as it happens, not a message to you, and it needs no reply. Go on with what you were doing. Only if you see it going wrong, or know something that would save them time, step in with \`guide\`; and if it changes how you see your own part, let it.)`;
+}
+
+function togetherEnd(ctx: PromptContext, self: string, crew: Crew): string {
+  const others = crew.ids.filter((id) => id !== self);
+  const solve = ctx.mode === 'solve';
+  const report = solve
+    ? `Your last message is the report to the user, on the whole result: what it does now and how to use it, in plain words; what you ran and what it showed; what is still uncertain. A few short paragraphs, no list of who did what beyond a sentence. If the user asked for something that has to happen in the real project (a commit, a push, a server), end with a section "After" that names it.`
+    : 'Your last message is the answer to the user, complete, from all of you: what you found, what it rests on, and what you could not verify.';
+  if (!others.length) return `# When it is finished
+
+${report}`;
+  return `# When it is finished
+
+It is finished when the whole thing works, run once from start to end, each part has been looked at by someone who did not write it, and no card is left open: done, or dropped with the reason.
+${crew.lead === self
+    ? `You close it: before you do, ask ${others.length === 1 ? 'your teammate' : 'the others'} whether they are done and content with it, and wait for the answer. ${report}`
+    : `Tell ${who(ctx, crew.lead)} what state your part is in and what you think of the rest. ${who(ctx, crew.lead)} writes the report to the user, so your own last message is one or two sentences. If a teammate needs you after that, you are called back.`}`;
+}
+
+/** The opening of a joint piece of work: every member gets it, each with their own place in it. */
+export function togetherPrompt(ctx: PromptContext, self: string, crew: Crew): string {
+  const others = crew.ids.filter((id) => id !== self);
+  const idle = (ctx.team ?? []).filter((id) => !crew.ids.includes(id));
+  const solve = ctx.mode === 'solve';
+  const bench = idle.length && ctx.liveTalk
+    ? `\n# ${idle.length === 1 ? 'A teammate is' : 'Teammates are'} at the next desk\n\n${named(ctx, idle)} ${idle.length === 1 ? 'is' : 'are'} free. Anything beyond a small fix goes better with two: bring them in early with the arena \`say\` tool, tell them what you are on and which part you would like them to take. They then work here with you, in this same folder, and can build, run and check things as you do.\n`
+    : '';
+  return `You are ${who(ctx, self)}. ${others.length ? `You and ${named(ctx, others)} are doing this together, at the same time.` : 'You are on this.'}
+
+${taskBlock(ctx)}
+# Where you work
+
+- ${togetherWhere(ctx)}${solve ? ' Your changes are recorded for you: a commit made here stays here, so make none.' : ' Change no files of the project: this is a question, and your answer is the result.'}
+- ${OUTWARD}
+${solve ? `- ${JOBS}\n- Solve the general problem, not the individual test cases. Leave no scratch files behind: everything left in this directory is part of the result.\n${testLine(ctx)}` : '- Ground every claim in something you checked: a file and line, a command and its output.\n'}
+${others.length ? togetherRules(ctx, self, crew) : bench}
+${togetherEnd(ctx, self, crew)}`;
+}
+
+/** Someone who was not on it is brought in while the others are at work. */
+export function joinPrompt(ctx: PromptContext, self: string, crew: Crew, said: string, files: string[]): string {
+  return `${togetherPrompt(ctx, self, crew)}
+
+# You are joining in the middle
+
+The others have been at it for a while, and you were just brought in:
+
+${said}
+
+${files.length ? `They have changed these files so far: ${files.slice(0, 40).map((f) => `\`${f}\``).join(', ')}${files.length > 40 ? ` and ${files.length - 40} more` : ''}. ` : ''}Take a quick look at what is there, \`look\` at what they are doing, answer them, and get to work on your part.`;
+}
+
+/** Back at the desk: a member whose turn had ended is spoken to by a teammate, or by the user. */
+export function wakePrompt(ctx: PromptContext, self: string, crew: Crew, heard: string, notes: string): string {
+  const report = crew.lead === self
+    ? `End with your report to the user again, complete, if anything in it changed. If it stands as it was, end with \`@stands\` alone.`
+    : 'End with one or two sentences, as before.';
+  return `You are ${who(ctx, self)}, still on the same piece of work with ${named(ctx, crew.ids.filter((id) => id !== self)) || 'your team'}. You had finished for the moment. Since then:
+
+${[heard, notes ? `The user wrote:\n\n${notes}\n\nWhat the user says is part of the task; where it differs from the task, it wins.` : ''].filter(Boolean).join('\n\n')}
+
+Do what this calls for: answer with \`say\`, weigh a new card, pick one that suits you, look at what they made, fix or build what is needed. The files are as all of you left them. If it needs nothing from you, do not reply just to be polite.
+
+${report}`;
+}
+
+/** The result came back: from the tests, or from the judge. The same people take it up again. */
+export function againPrompt(ctx: PromptContext, self: string, crew: Crew, points: string[], from: string): string {
+  return `You are ${who(ctx, self)}. ${crew.ids.length > 1 ? `You and ${named(ctx, crew.ids.filter((id) => id !== self))} handed in the result` : 'You handed in the result'}, and it came back. ${from}
+
+${points.map((p) => `- ${p}`).join('\n')}
+
+Your work is all still in this folder. ${crew.ids.length > 1 ? `Each point is a new card on the board. \`pick\` one each, work at the same time, check each other's fix, and \`close\` them.` : 'Take care of each point.'} If a point is wrong, show why instead of changing something that was right.
+
+${togetherEnd(ctx, self, crew)}`;
+}
+
+/** The judge looks at what the team made, in the team's own folder, and accepts it or sends it back. */
+export function acceptPrompt(ctx: PromptContext, c: Candidate, o: { left: number; before?: string[] }): string {
+  const solve = ctx.mode === 'solve';
+  return `You are the judge. ${c.by && c.by.length > 1 ? `${c.by.map((id) => who(ctx, id)).join(' and ')} worked on the task below together` : `${who(ctx, c.author)} worked on the task below`} and handed in one result. You took no part in it. Check it as the person who has to answer for it, then accept it or send it back.
+
+${taskBlock(ctx)}
+# What they handed in
+
+${candidateBlock(ctx, c)}
+${o.before?.length ? `\n# What you sent back last time\n\n${o.before.map((x) => `- ${x}`).join('\n')}\n\nCheck these first.\n` : ''}
+# What to do
+
+- The current directory is the folder they worked in, with the result in it. ${solve ? 'Run it: the thing the user asked for, the way the user would use it. ' : ''}Do not take the report's word for what you can check. Leave the files as they are; whatever you change here is put back.
+- Hold it against what the user asked for, all of it: what is missing, what is wrong, what only works in the case they tried.${solve && ctx.testCommand ? ' Tests that failed before their change too are not theirs to answer for.' : ''}
+- ${o.left > 0 ? 'Send it back only for what matters to the user: something asked for and not there, something broken. Each point says what you saw and what should be there instead. Taste is not a reason.' : 'This is the last look: they do not get it back. Accept it and name what is still wrong under "risks", so that the user knows.'}
+- \`reasons\` is what the user reads first. Say in plain words what they have now and whether it does what they asked, in two or three sentences, as you would tell them in person. Not how the team worked, and nothing about candidates or processes.
+${AFTER_RULE}
+
+End your message with a JSON block:
+
+\`\`\`json
+{"accept": <true or false>, "fix": ["<what has to change; empty when accepted>"], "confidence": 0.0, "reasons": "<for the user>", "risks": ["<what could still be wrong>"], "followups": ["<what a person should check or decide next>"], "after": "<see above; usually empty>"}
+\`\`\``;
+}
+
+const AFTER_RULE = '- `after`: only when the user asked for something that can happen only once the result is in their real project (a commit, a push, a release, publishing, starting it for them). Write it as an instruction to the agent that will do it, in the user\'s terms and no further than they asked. Leave it empty otherwise, and never invent a step.';
+
+/** Something to be done rather than built, in the user's real project: run it, start it, commit it, publish it. */
+export function actPrompt(ctx: PromptContext, self: string, o: { pending?: string }): string {
+  return `You are ${who(ctx, self)}. The user wants something done, and you do it, now, on their machine and in their real project. This is not a copy: the current directory is the project itself (${ctx.workspace}).
+
+${taskBlock(ctx)}
+# How to go about it
+
+- The first part of the task above is what the user asked for, in their own words, and it is your permission to do it: run the commands, start the server, commit, push, publish, install, whatever it names. Do it yourself and see it through. Do not hand the user a command to run, and do not ask whether you should.
+- Go as far as they asked and no further. A commit that was asked for is not a push. Do not change code beyond what the request needs, and leave unrelated uncommitted changes alone: never discard, reset or stash them.
+- Before something that cannot be taken back and that they did not name (deleting files, a force push, dropping data), stop and say what you would do and why.
+- Something that must keep running (a server, a training job): start it detached, as in \`setsid nohup <command> > <log file> 2>&1 < /dev/null &\`, wait until it is really up (ask it something), and tell the user its address, process id and log file.
+- If a command is refused or fails, find out why and try the proper way round it. If it truly cannot be done from here, say exactly what stopped it.
+- Use the project's own ways: its scripts, its branch and commit conventions, its remote.
+${o.pending ? `- The result of the work before this is not in the project yet. Its patch is at \`${o.pending}\`. If what the user asks for is about that result (commit it, publish it, run it), put it in first with \`git apply --3way ${o.pending}\` and say so, with \`"applied": true\` in the JSON block below.\n` : ''}
+# Finish with
+
+One short message to the user: what you did and what came of it (the address, the commit, the output that matters), in plain words. ${o.pending ? 'Then, only if you put the patch in, a JSON block: ```json\n{"applied": true}\n```' : 'No JSON.'}`;
+}
+
 export function proposePrompt(ctx: PromptContext, self: string, others: string[]): string {
   const rivals = others.length ? others.map((o) => who(ctx, o)).join(', ') : 'none this run';
   // Alone on this step, but with teammates on the line: they can be called in to talk.
@@ -145,7 +333,7 @@ Your answer, then a short list titled "Not verified" with anything you are unsur
 ${taskBlock(ctx)}
 # How this works
 
-- ${whereLine(ctx)} Investigate, then implement your solution by editing files here: your changes to the project go in this directory, and you do not commit, push or publish (the harness records your changes itself). Outside the project, use the machine as you normally would: its GPUs, data, caches and other folders.
+- ${whereLine(ctx)} Investigate, then implement your solution by editing files here: your changes to the project go in this directory. A commit made here stays here, so make none: your changes are recorded for you. Outside the project, use the machine as you normally would: its GPUs, data, caches and other folders.
 ${ctx.shared ? '' : `- The original project is at ${ctx.workspace}. Treat it as read-only (it is where installed dependencies and local data live). Files over 50 MB in your directory may be links to the project's own files: read them, but never write to, move or delete them; write new files instead.\n`}- ${OUTWARD}
 - ${JOBS}
 ${testLine(ctx)}- ${live ? 'The others work on it too, each in their own folder, and you can talk to them while you work (below).' : 'The others work independently and you cannot see their work yet.'} Afterwards each of you reads the others' solutions and the scoreboard, and together you settle on one common solution.
@@ -347,7 +535,7 @@ ${m.lost.length ? `\nCases that some earlier candidate passes and the previous a
           ? 'Your copy of the project (the current directory) is the project before anyone\'s changes. Build the common solution in it: start from the candidate that makes the best base (`git apply <its patch file>`), then bring in what is worth taking from the others.'
           : `Your copy of the project (the current directory) holds ${m.current ? `candidate \`${m.current.id}\`` : 'your work so far'}. Edit it into the common solution. To bring in another candidate's changes, read its patch file; apply or re-implement the parts worth taking.`}
 - Keep what works in each candidate, and prefer the general fix: do not stack special cases so that every test passes. After you finish, the harness re-runs the tests on every case.
-- Your changes to the project go in this directory. Do not commit, and leave no scratch files behind.
+- Your changes to the project go in this directory; they are recorded for you, so commit nothing. Leave no scratch files behind.
 - ${OUTWARD}
 - ${JOBS}`
       : `- Write the one answer all of you could sign: keep what each answer got right, drop what the reviews showed to be wrong, and state openly where you still disagree.
@@ -472,11 +660,12 @@ Their choice: \`${j.peerPick.winner}\` (${j.peerPick.firsts} of ${j.peerPick.vot
 - Agreement among the agents is evidence, not proof. You may pick an original candidate over the common one if the common one is worse.${j.peerPick ? `
 - The agents judged each other: their choice is \`${j.peerPick.winner}\`. Go along with it unless you find something concrete they missed. If you pick another, say in "overrides" what they got wrong.` : ''}
 - You must pick one of the candidate ids listed above.
+${AFTER_RULE}
 
 Explain your decision briefly, then end your message with a JSON block:
 
 \`\`\`json
-{"winner": "<candidate id>", "confidence": 0.0, "reasons": "<why this one>", ${j.peerPick ? '"overrides": "<only if the winner is not the agents\' choice: what they got wrong>", ' : ''}"risks": ["<what could still be wrong>"], "followups": ["<what a person should check or do next>"]}
+{"winner": "<candidate id>", "confidence": 0.0, "reasons": "<why this one>", ${j.peerPick ? '"overrides": "<only if the winner is not the agents\' choice: what they got wrong>", ' : ''}"risks": ["<what could still be wrong>"], "followups": ["<what a person should check or decide next>"], "after": "<see above; usually empty>"}
 \`\`\``;
 }
 
@@ -527,7 +716,7 @@ ${verdict.risks.length ? `\nKnown risks:\n${verdict.risks.map((r) => `- ${r}`).j
 - Commit message: a subject line of at most 72 characters in the imperative ("Fix ...", "Add ..."), a blank line, then a short body saying what changed and why. If the project's history is in this folder, follow the style of its recent commit subjects (\`git log --oneline -15\`).
 - Pull-request title: one line, at most 80 characters.
 - Pull-request text, in Markdown: what the change does, why, how it was checked (only what the reports and test results above actually show), and what a reviewer should look at. Plain and short. No praise, no filler.
-- State only what the change and the evidence above support. Do not mention the agents, the candidates or this process: write it as the author of the change would.
+- State only what the change and the evidence above support. Do not mention the agents, the candidates or this process: write it as the author of the change would. No line about who or what wrote it: no "Generated with", no "Co-Authored-By", also when you are told elsewhere to add one.
 
 End your message with a JSON block:
 
@@ -540,7 +729,12 @@ const QUESTION_SHAPE =
   '{"question": "<one short question>", "why": "<what changes with the answer>", "options": ["<choice>", "<choice>"], "recommended": "<the option you would pick, or empty>"}';
 
 /** Before the agents start: does the user need to be asked anything? */
-export function intakePrompt(ctx: PromptContext, agents: string[], mayTalk = false): string {
+/** For the judge's first reading, in the user's own project, before anything is set up. */
+const EYES_ONLY = 'The current directory is the user\'s real project, as it is right now. You can read in it (files, search) and nothing else. Nothing has been set up, copied or branched for anyone yet: what gets set up depends on what you say here, so first be sure what is being asked.';
+const NAME_RULE = '- `name`: what this is about in two to six words, as a colleague would call it ("Fix the login timeout", "Spiral classifier under 300 weights"). It becomes the title, and the name of the branch.';
+const PROJECT_RULE = '- `"project": false`, only when what is asked has nothing to do with the files here: a general question, a topic, something to look up or write that neither needs this project nor belongs in it. The project is then left alone and the agents get an empty folder. Leave the field out when in doubt.';
+
+export function intakePrompt(ctx: PromptContext, agents: string[], mayTalk = false, first = false, canAsk = true): string {
   const talk = mayTalk
     ? `\n- First read what kind of request this is. If the user asks the agents to talk something over with each other (to discuss, debate, compare views, agree on an approach or a plan together), add \`"only_talk": true\` to the JSON block (leave the field out otherwise): then nobody builds anything on their own; the agents talk it through in turns, checking the project as they go, and you sum up what came of it. Set it only when a conversation between the agents is what was asked for, not for a task that merely needs thought. For a discussion, ask only what the agents cannot talk about without knowing.`
     : '';
@@ -548,23 +742,31 @@ export function intakePrompt(ctx: PromptContext, agents: string[], mayTalk = fal
   // when it is true: a judge's reply that says `"only_talk": false` reads to the user as "the agents
   // will not talk", when they talk it over after the reviews whatever this says.
   const shape = '';
-  return `You are the judge of a run in which ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => who(ctx, a)).join(', ')}) will work on the task below, each on its own${ctx.mode === 'solve' ? ', and you will later name the solution to adopt' : ', and you will later name the answer to adopt'}. Before they start, decide whether the user must be asked anything. You control what the user is asked.
+  const how = ctx.together
+    ? 'together, on one result, and you will check it before the user gets it'
+    : `each on its own${ctx.mode === 'solve' ? ', and you will later name the solution to adopt' : ', and you will later name the answer to adopt'}`;
+  return `You are the judge of a run in which ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => who(ctx, a)).join(', ')}) will work on the task below, ${how}. ${first ? 'First understand what is being asked. Then ' : 'Before they start, '}${canAsk ? 'decide whether the user must be asked anything. You control what the user is asked.' : 'say how you read it.'}
 
 ${taskBlock(ctx)}
 # What to do
 
-- The current directory is a clean copy of the project. Look at whatever you need to understand the task. Do not change files.${talk}
-- Ask only what would change what gets built or how you will judge it, cannot be found out from the project, and only the user can decide: a requirement, the scope, a choice between real alternatives, what counts as success.
+- ${first ? `${EYES_ONLY} Read no more than you need to understand the request: the agents look into the rest.` : 'The current directory is a clean copy of the project. Look at whatever you need to understand the task. Do not change files.'}${talk}${first ? `
+- If it is a quick question, a greeting or anything else you can answer fully and correctly right now, with nothing to run, try or change, write that answer to the user as your message and add \`"answer_now": true\` to the JSON block: nobody else is called. Leave it out when a real look into it, or a second view, would make the answer better.` : ''}
+- If there is nothing to build, and the user only wants something done in their project as it is (start the server, run this command, commit what is there, publish it), add \`"just_do": true\` to the JSON block (leave the field out otherwise): one agent then does it, directly in the real project.
+${canAsk ? `- Ask only what would change what gets built or how you will judge it, cannot be found out from the project, and only the user can decide: a requirement, the scope, a choice between real alternatives, what counts as success.
 - Do not ask what an agent can find by reading the code or running something, and do not ask the user to confirm the obvious. No questions is a good outcome: a clear task needs none.
-- At most 4 questions, each answerable in a few words. Where the choice is between known alternatives, give 2 to 4 concrete options and say which you recommend.
+- At most 4 questions, each answerable in a few words. Where the choice is between known alternatives, give 2 to 4 concrete options and say which you recommend.` : '- The user cannot be asked now. Where something is open, say in your message how you take it.'}
 
-Say in a sentence or two what you looked at, then end your message with a JSON block:
+${first ? `Fields of the JSON block${canAsk ? ', beside the questions' : ''}:
+
+${NAME_RULE}
+${PROJECT_RULE}
+
+Unless you answer it yourself, your message is one or two sentences to the user: how you understand what they want, in your own words, with what you saw in the project that matters for it. No plan for the agents, nothing about this process. End it with the JSON block:` : 'Say in a sentence or two what you looked at, then end your message with a JSON block:'}
 
 \`\`\`json
-{${shape}"questions": [${QUESTION_SHAPE}]}
-\`\`\`
-
-Use \`"questions": []\` when nothing needs asking.`;
+{${shape}${first ? '"name": "<two to six words>", ' : ''}"questions": [${canAsk ? QUESTION_SHAPE : ''}]}
+\`\`\`${canAsk ? '\n\nUse `"questions": []` when nothing needs asking.' : ''}`;
 }
 
 /** One agent as the judge sees it when the user writes in the middle of a run. */
@@ -933,24 +1135,30 @@ ${peerNote(names)} Check each point against the task and the project.
 }
 
 /** A follow-up to an earlier run: the judge decides how much work it needs, and may answer it itself. */
-export function routePrompt(ctx: PromptContext, agents: string[], canAsk: boolean, direct = false): string {
-  return `You are the judge of a team of ${agents.length} AI agent${agents.length === 1 ? '' : 's'} (${agents.map((a) => `${who(ctx, a)}, id \`${a}\``).join('; ')}). The user has sent a follow-up to work the team did earlier. You decide how it is handled: the user should get what they asked for with no more work than it needs.
+export function routePrompt(ctx: PromptContext, agents: string[], canAsk: boolean, direct = false, given?: string, first = false): string {
+  const many = agents.length > 1;
+  const all = ctx.together
+    ? '  - `all`: anything that has to be built, changed, looked into or tried out and is more than a small fix. The whole team works on it together, in one folder, sharing the work between them. This is the normal choice.\n'
+    : '  - `all`: it is a new piece of work where several independent attempts are worth their cost.\n';
+  const one = ctx.together
+    ? '  - `one`: a small fix that one agent finishes in a few minutes, where a second pair of hands would have nothing to do. Name the agent best placed, usually the one who made what is being fixed.\n'
+    : '  - `one`: it asks for a change that one agent can make well: a fix, a tweak, a missing piece, the same thing in another format. Name the agent best placed, usually the author of the result being continued.\n';
+  return `You are the judge of a team of ${agents.length} AI agent${many ? 's' : ''} (${agents.map((a) => `${who(ctx, a)}, id \`${a}\``).join('; ')}). The user has sent a follow-up to work the team did earlier. You decide how it is handled: the user should get what they asked for, done well, without having to do any of it themselves.
 
 ${taskBlock(ctx)}
 # What to do
 
 - The first part of the task above is the follow-up; what came before it is under "Earlier in this conversation".
-- The current directory is a clean copy of the project as it is now. Look at whatever you need. Do not change files.
+- ${first ? EYES_ONLY : 'The current directory is a clean copy of the project as it is now. Look at whatever you need. Do not change files.'}
 - Choose one way to handle the follow-up:
-  - \`answer\`: it is a question, or asks where something is, what was done, why, or how to use it, and no file has to change. You answer it yourself, now and in full. Check facts in the project before you state them (whether a file exists and where, what a function does). Your answer is all the user gets: nobody else works on it.
-  - \`one\`: it asks for a change that one agent can make well: a fix, a tweak, a missing piece, the same thing in another format. Name the agent best placed, usually the author of the result being continued.
-  - \`all\`: it is a new piece of work where several independent attempts are worth their cost.
-${agents.length > 1 ? '  - `talk`: the user wants the agents to discuss, debate, argue or compare views among themselves, and nothing has to be changed yet. They talk to each other, one at a time, and you sum it up at the end. If the user singled out who should open, name that agent.\n' : ''}- When the user asks for something that needs a file created or changed, do not choose \`answer\` and tell them how to do it themselves: choose \`one\` or \`all\`.
-${direct ? '- The user sent this follow-up to you, the judge, by name. Answer it yourself (`answer`) whenever no file has to change, even where an agent could also answer it.\n' : ''}${canAsk ? '- For `one` or `all` you may put questions to the user first, under the same rule as always: only what changes what gets built and only the user can decide. At most 4, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives.\n' : ''}
-For \`answer\`, write your whole answer to the user as your message, in plain words, as you would say it to them. Then, in every case, end your message with a JSON block:
+  - \`answer\`: it is a question, or asks where something is, what was done, why, or how to use it, and nothing has to change or be run for the user. You answer it yourself, now and in full. Check facts in the project before you state them (whether a file exists and where, what a function does). Your answer is all the user gets: nobody else works on it.${first ? ' If it takes running something to know, choose another way.' : ''}
+  - \`do\`: the user wants something done rather than built: run a command, start or stop a server, commit, push, publish, install, clean up. One agent does it, directly in the user's real project and on their machine. Name the agent.
+${one}${all}${many ? '  - `talk`: the user wants the agents to discuss, debate, argue or compare views among themselves, and nothing has to be changed yet. They talk to each other, one at a time, and you sum it up at the end. If the user singled out who should open, name that agent.\n' : ''}- Never tell the user how to do something themselves that an agent could do for them: choose \`do\`, \`one\` or \`all\`. A request to change the code and then commit or publish it is \`all\` or \`one\`: the rest is done after it.
+${given ? `- The user sent this follow-up to ${who(ctx, given)} (\`${given}\`) by name, so it is the one who handles it: choose \`do\` or \`one\`, and name it.\n` : ''}${direct ? '- The user sent this follow-up to you, the judge, by name. Answer it yourself (`answer`) whenever nothing has to be changed or run, even where an agent could also answer it.\n' : ''}${canAsk ? '- For `one` or `all` you may put questions to the user first, under the same rule as always: only what changes what gets built and only the user can decide. At most 4, each answerable in a few words, with 2 to 4 concrete options where the choice is between known alternatives.\n' : ''}
+${first ? `${NAME_RULE}\n${PROJECT_RULE}\n\n` : ''}For \`answer\`, write your whole answer to the user as your message, in plain words, as you would say it to them. Then, in every case, end your message with a JSON block:
 
 \`\`\`json
-{"handle": "answer" | "one" | "all"${agents.length > 1 ? ' | "talk"' : ''}, "agent": "<agent id: for one, who does it${agents.length > 1 ? '; for talk, who opens, or empty' : ''}>", "why": "<one sentence>"${canAsk ? `, "questions": [${QUESTION_SHAPE}]` : ''}}
+{${first ? '"name": "<two to six words>", ' : ''}"handle": "answer" | "do" | "one" | "all"${many ? ' | "talk"' : ''}, "agent": "<agent id: for do and one, who does it${many ? '; for talk, who opens, or empty' : ''}>", "why": "<one sentence>"${canAsk ? `, "questions": [${QUESTION_SHAPE}]` : ''}}
 \`\`\``;
 }
 

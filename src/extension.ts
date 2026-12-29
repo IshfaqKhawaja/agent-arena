@@ -46,10 +46,29 @@ interface StartMessage {
   followUp?: string;
   /** The agents discuss the prompt among themselves instead of working on it. */
   talk?: boolean;
+  /** One result made by all of them, or one each and the best wins. */
+  style?: 'together' | 'compete';
+  /** While they work together, each hears what goes through the others' minds. */
+  minds?: boolean;
+  /** From the start screen: the way of working picked there, kept for the next time. */
+  how?: 'together' | 'compete' | 'talk';
+  /** Something to do in the real project, not to build: what a finished run left for after its result is in. */
+  act?: boolean;
   /** For a follow-up: who it is for, an agent's id, the judge's id or `all`. Unset: the judge decides. */
   to?: string;
   /** Files, folders and text attached to the task. */
   attachments?: Attachment[];
+}
+
+/** Who made a joint result: "Claude and Codex together". */
+function together(run: RunState, c: Candidate): string {
+  const names = (c.by ?? [c.author]).map((id) => run.agents.find((a) => a.id === id)?.label.split(' · ')[0] ?? id);
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]} together` : names[0];
+}
+
+/** A run in a few words: what the judge called it, else how the request begins. */
+function called(run: RunState): string {
+  return (run.title || run.prompt).replace(/\s+/g, ' ').trim();
 }
 
 function clip(text: string, n: number): string {
@@ -83,7 +102,8 @@ function earlier(chain: RunState[]): string {
     for (const c of run.clarifications) lines.push(`- ${c.question} ${c.by === 'user' ? 'The user' : 'The judge'}: ${c.answer}`);
     for (const n of run.notes ?? []) lines.push(`- The user said during that run: ${n.text}`);
     if (run.reply) {
-      lines.push('The judge answered it directly:', '', clip(run.reply.text.trim(), last ? 4000 : 1200), '');
+      const by = run.agents.find((a) => a.id === run.reply!.by);
+      lines.push(run.route?.handle === 'do' ? `${by?.label ?? run.reply.by} did it in the user's project and reported:` : 'The judge answered it directly:', '', clip(run.reply.text.trim(), last ? 4000 : 1200), '');
       return;
     }
     if (run.kind === 'talk') {
@@ -122,7 +142,7 @@ function earlier(chain: RunState[]): string {
       }
       return;
     }
-    lines.push(`Outcome: candidate "${winner.id}" was chosen (${v.decidedBy}). ${clip(v.reasons, last ? 1500 : 500)}`, '');
+    lines.push(winner.by ? `Outcome: ${together(run, winner)} made one result, and ${v.decidedBy === 'judge' ? 'the judge checked it' : 'it stands'}. ${clip(v.reasons, last ? 1500 : 500)}` : `Outcome: candidate "${winner.id}" was chosen (${v.decidedBy}). ${clip(v.reasons, last ? 1500 : 500)}`, '');
     if (winner.patchFile && winner.changedFiles.length) {
       lines.push(
         run.applied === winner.id
@@ -157,10 +177,12 @@ function exchange(run: RunState): { id: string; prompt: string; attached: string
     n ? (run.applied === winner.id ? 'applied to your project' : 'not applied') : '',
     run.branch ? `on branch ${run.branch.name}` : '',
   ].filter(Boolean).join(' · ');
-  return { ...base, kind: 'result', by: winner.kind === 'merged' ? 'Combined result' : label(winner.author), text: (n ? v.reasons : winner.summary || v.reasons).trim(), facts };
+  return { ...base, kind: 'result', by: winner.kind === 'merged' ? 'Combined result' : winner.by ? together(run, winner) : label(winner.author), text: (n ? v.reasons : winner.summary || v.reasons).trim(), facts };
 }
 
 const ROSTER_KEY = 'agentArena.roster';
+/** The way of working and the permissions picked last on the start screen of this workspace. */
+const LAST_KEY = 'agentArena.last';
 /** Runs folders whose earlier runs were already moved there in this window. */
 const moved = new Set<string>();
 
@@ -175,6 +197,10 @@ type FromView =
   | { type: 'openRun' | 'deleteRun' | 'deleteConversation' | 'followUp'; id: string }
   | { type: 'continue'; id: string; text: string; attachments?: Attachment[]; talk?: boolean; to?: string }
   | { type: 'wrapUp' }
+  | { type: 'card'; text: string }
+  | { type: 'allow'; run: string; id: number; yes: boolean }
+  | { type: 'applyThen'; candidateId: string }
+  | { type: 'finish'; id: string }
   | { type: 'options'; id: string; options: LiveOptions }
   | { type: 'answer'; answers: Record<string, string> | null }
   | { type: 'say'; text: string; to?: string; attachments?: Attachment[] }
@@ -223,10 +249,10 @@ class RunsTree implements vscode.TreeDataProvider<RunItem> {
     const runs = it.conversation;
     const first = runs ? runs[0] : it.run;
     const status = runs ? conversationStatus(runs) : it.run.status;
-    const label = (runs ? '' : it.run.parent ? '↳ ' : '') + first.prompt.replace(/\s+/g, ' ').slice(0, 80);
+    const label = (runs ? '' : it.run.parent ? '↳ ' : '') + called(first).slice(0, 80);
     const item = new vscode.TreeItem(label, runs && runs.length > 1 ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
     const when = new Date(it.run.startedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
-    item.description = `${status}${!runs && it.run.verdict ? ' · ' + it.run.verdict.winner : ''} · ${when}${runs && runs.length > 1 ? ` · ${runs.length} messages` : ''}`;
+    item.description = `${status}${!runs && it.run.verdict && it.run.style !== 'together' ? ' · ' + it.run.verdict.winner : ''} · ${when}${runs && runs.length > 1 ? ` · ${runs.length} messages` : ''}`;
     item.tooltip = runs && runs.length > 1 ? `${first.prompt}\n\nLast: ${it.run.prompt}` : it.run.prompt;
     item.contextValue = runs ? 'conversation' : 'run';
     item.id = (runs ? 'c:' : 'r:') + it.run.id;
@@ -246,6 +272,9 @@ class Hub {
   readonly tree: RunsTree;
   private readonly status: vscode.StatusBarItem;
   private detection: Promise<Detection> | undefined;
+  /** When the tools were last asked what they offer, and whether they are being asked now. */
+  private askedAt = 0;
+  private asking = false;
   /** The tab last in front. */
   private last: Controller | undefined;
   /** The text editor last in use: once a panel has the focus, VS Code reports no active editor. */
@@ -261,15 +290,49 @@ class Hub {
     this.setStatus();
     this.status.show();
     context.subscriptions.push(this.status);
+    // A tool that updates itself, or a model that comes out, while the window stays open.
+    context.subscriptions.push(vscode.extensions.onDidChange(() => void this.refresh(true)));
+    const hourly = setInterval(() => void this.refresh(), 60 * 60_000);
+    context.subscriptions.push({ dispose: () => clearInterval(hourly) });
   }
 
-  /** Agent tools on this machine: on PATH, or carried by an installed VS Code extension. Found once, then kept. */
+  private look(): Promise<Detection> {
+    this.askedAt = Date.now();
+    return detect(vscode.extensions.all.map((e) => ({ id: e.id.toLowerCase(), dir: e.extensionPath })));
+  }
+
+  /** Agent tools on this machine, with their models: on PATH, or carried by an installed VS Code extension. Kept, and looked at again now and then (`refresh`). */
   detected(fresh = false): Promise<Detection> {
-    if (fresh || !this.detection) {
-      const installed = vscode.extensions.all.map((e) => ({ id: e.id.toLowerCase(), dir: e.extensionPath }));
-      this.detection = detect(installed).catch(() => ({ providers: [], unsupported: [] }));
-    }
+    if (fresh || !this.detection) this.detection = this.look().catch(() => ({ providers: [], unsupported: [] }));
     return this.detection;
+  }
+
+  /**
+   * Asks the tools again what they offer, in the background: a new model shows up by itself, in
+   * windows that have been open for days too. Not more often than every ten minutes unless `now`.
+   */
+  async refresh(now = false): Promise<void> {
+    if (!this.detection || this.asking || (!now && Date.now() - this.askedAt < 10 * 60_000)) return;
+    this.asking = true;
+    try {
+      const before = await this.detection;
+      const found = await this.look();
+      // A tool that is just replacing itself does not answer for a moment: it is still there.
+      const gone = before.providers.filter((p) => !found.providers.some((x) => x.id === p.id) && fs.existsSync(p.command));
+      const after: Detection = { ...found, providers: before.providers.length ? [...found.providers, ...gone] : found.providers };
+      if (JSON.stringify(after) === JSON.stringify(before)) return;
+      this.detection = Promise.resolve(after);
+      // Only what a tool offers anew under its current models is worth a word; the lists show the rest.
+      const fresh = after.providers.flatMap((p) => {
+        const was = before.providers.find((x) => x.id === p.id);
+        return was ? p.models.filter((m) => m.id && !m.older && !was.models.some((x) => x.label === m.label)).map((m) => m.label) : [];
+      });
+      for (const t of this.tabs) t.offers(after, fresh);
+    } catch {
+      /* the list from before stays */
+    } finally {
+      this.asking = false;
+    }
   }
 
   /** The runs going in this window. */
@@ -370,6 +433,8 @@ class Controller {
   /** The run the next prompt follows up on. */
   private followUp: RunState | undefined;
   private notifiedQuestion = 0;
+  /** Refused commands the user was already told about, as `run/number`. */
+  private readonly notifiedRefusals = new Set<string>();
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly hub: Hub) {}
 
@@ -507,7 +572,7 @@ class Controller {
   /** The tab's title: what its run is about, so tabs side by side can be told apart. */
   private retitle(): void {
     if (!this.panel) return;
-    const words = this.shown?.prompt.replace(/\s+/g, ' ').trim() ?? '';
+    const words = this.shown ? called(this.shown) : '';
     this.panel.title = words ? `Arena: ${words.length > 28 ? words.slice(0, 27).trimEnd() + '…' : words}` : 'Agent Arena';
   }
 
@@ -572,6 +637,7 @@ class Controller {
     });
     this.panel.onDidChangeViewState((e) => {
       if (e.webviewPanel.active) this.hub.focused(this);
+      if (e.webviewPanel.visible) void this.hub.refresh();
     });
     this.panel.onDidDispose(() => {
       this.panel = undefined;
@@ -583,6 +649,12 @@ class Controller {
 
   private post(message: unknown): void {
     void this.panel?.webview.postMessage(message);
+  }
+
+  /** The tools' models changed while the page is open: it gets the new lists, and nothing else on it moves. */
+  offers(d: Detection, fresh: string[]): void {
+    this.post({ type: 'offers', providers: this.providers(d, this.config().config).providers, unsupported: d.unsupported });
+    if (fresh.length) this.post({ type: 'notice', level: 'info', text: `New: ${fresh.join(', ')}. Pick ${fresh.length === 1 ? 'it' : 'one'} from an agent's model menu.` });
   }
 
   private notice(level: 'info' | 'error', text: string): void {
@@ -631,13 +703,14 @@ class Controller {
         const first = runs[0];
         const r = runs[runs.length - 1];
         return {
-          id: r.id, prompt: first.prompt.replace(/\s+/g, ' ').slice(0, 200), last: runs.length > 1 ? r.prompt.replace(/\s+/g, ' ').slice(0, 200) : '',
+          id: r.id, title: first.title ?? '', prompt: first.prompt.replace(/\s+/g, ' ').slice(0, 200), last: runs.length > 1 ? r.prompt.replace(/\s+/g, ' ').slice(0, 200) : '',
           messages: runs.length, status: conversationStatus(runs), mode: r.mode, startedAt: r.startedAt,
           winner: r.verdict?.winner ?? '', agents: r.agents.filter((a) => a.role === 'contestant').map((a) => a.label),
         };
       }),
       followUp: this.followUp && { id: this.followUp.id, prompt: this.followUp.prompt.replace(/\s+/g, ' ').slice(0, 200), winner: this.followUp.verdict?.winner ?? '', attached: carried(this.followUp).map((a) => a.name) },
-      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, peerVote: config.peerVote, subagents: config.subagents, liveTalk: config.liveTalk, lead: config.lead },
+      config: config && { mode: config.mode, maxRounds: config.maxRounds, test: config.test.command, ask: config.ask, routing: config.routing, writeup: config.writeup, branch: config.branch, apply: config.apply, discussion: config.discussion, watch: config.watch, watchEverySec: config.watchEverySec, grace: config.grace, peerVote: config.peerVote, subagents: config.subagents, liveTalk: config.liveTalk, minds: config.minds, style: config.style, lead: config.lead },
+      last: this.context.workspaceState.get<{ how?: string; access?: string }>(LAST_KEY) ?? null,
       jobs: JOBS.map((id) => ({ id, label: JOB_LABEL[id] })),
       state: this.shown ?? null,
       // The earlier exchanges of the conversation the run on screen belongs to.
@@ -669,6 +742,18 @@ class Controller {
         if (pick) this.openRun(e.state.id);
       });
     }
+    // An agent's tool would not run a command: the user can let it, from wherever they are.
+    for (const r of e.state.refusals ?? []) {
+      const key = `${e.state.id}/${r.id}`;
+      if (r.status !== 'open' || this.notifiedRefusals.has(key)) continue;
+      this.notifiedRefusals.add(key);
+      const who = e.state.agents.find((a) => a.id === r.agentId)?.label.split(' · ')[0] ?? r.agentId;
+      void vscode.window.showWarningMessage(`Agent Arena: ${who} was not allowed to run: ${clip(r.what.replace(/\s+/g, ' '), 140)}`, 'Let it run', 'Show').then((pick) => {
+        if (pick === 'Let it run') this.hub.running().find((a) => a.state.id === e.state.id)?.allow(r.id, true);
+        else if (pick) this.openRun(e.state.id);
+      });
+    }
+    if (e.state.title && this.shown === e.state && this.panel && !this.panel.title.includes(e.state.title.slice(0, 12))) this.retitle();
   }
 
   private flush(): void {
@@ -736,6 +821,21 @@ class Controller {
         return;
       case 'wrapUp':
         if (!(this.arena && this.shown === this.arena.state && this.arena.wrapUp())) this.notice('error', 'The agents are not talking right now, so there is nothing to wrap up.');
+        return;
+      case 'card':
+        if (!(this.arena && this.shown === this.arena.state && this.arena.putCard(m.text))) this.notice('error', 'A card can be put up while the agents work together.');
+        return;
+      case 'allow':
+        this.hub.running().find((a) => a.state.id === m.run)?.allow(m.id, m.yes);
+        return;
+      case 'applyThen': {
+        const run = this.shown;
+        const c = run?.candidates.find((x) => x.id === m.candidateId);
+        if (run && c && (await this.apply(run, c, false)) && run.after) await this.finish(run.id);
+        return;
+      }
+      case 'finish':
+        await this.finish(m.id);
         return;
       case 'followUp':
         this.followUp = this.load(path.join(this.runsRoot(), m.id));
@@ -877,7 +977,7 @@ class Controller {
    * A follow-up sent from under a finished run: it starts at once, with the team and settings that
    * run had, and stays in the same conversation.
    */
-  private async continueRun(id: string, text: string, attachments?: Attachment[], talk = false, to?: string): Promise<void> {
+  private async continueRun(id: string, text: string, attachments?: Attachment[], talk = false, to?: string, act = false): Promise<void> {
     const parent = this.load(path.join(this.runsRoot(), id));
     if (!parent) {
       this.notice('error', 'That run is no longer on disk, so it cannot be continued.');
@@ -901,7 +1001,18 @@ class Controller {
         mode: parent.mode, rounds: this.config().config?.maxRounds ?? 2, test: parent.testCommand, ask: judge ? 'always' : 'never', access: 'full',
       };
     }
-    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments, talk, to });
+    await this.start({ ...how, type: 'start', prompt: text, followUp: parent.id, attachments, talk, to, act, how: undefined });
+  }
+
+  /** What the user asked for that waits for the result to be in the project (commit it, push it): an agent does it now. */
+  private async finish(id: string): Promise<void> {
+    const run = this.load(path.join(this.runsRoot(), id));
+    if (!run?.after) return;
+    const winner = run.candidates.find((c) => c.id === run.verdict?.winner);
+    await this.continueRun(id, run.after, undefined, false, winner?.author, true);
+    if (this.arena?.state.parent !== id) return;
+    run.afterStarted = true;
+    fs.writeFileSync(path.join(run.runDir, 'state.json'), JSON.stringify(run, null, 1));
   }
 
   private async start(m: StartMessage): Promise<void> {
@@ -959,6 +1070,9 @@ class Controller {
     config.judge = (m.judge && build(m.judge, 'judge')) || null;
     config.ask = m.ask;
     await this.context.workspaceState.update(ROSTER_KEY, { agents: m.agents, judge: m.judge });
+    if (m.how) await this.context.workspaceState.update(LAST_KEY, { how: m.how, access: m.access });
+    if (m.style === 'together' || m.style === 'compete') config.style = m.style;
+    if (typeof m.minds === 'boolean') config.minds = m.minds;
     config.mode = m.mode;
     config.maxRounds = Math.max(0, Math.min(10, Math.round(m.rounds)));
     config.test.command = m.test.trim();
@@ -981,6 +1095,8 @@ class Controller {
 
     const runId = newRunId();
     let arena: Arena;
+    /** The latest result of this conversation, while it is not in the project: something done there may need it first. */
+    let waiting: { run: RunState; c: Candidate } | undefined;
     try {
       const parent = m.followUp ? this.load(path.join(this.runsRoot(), m.followUp)) : undefined;
       const chain = parent ? this.chain(parent) : [];
@@ -991,12 +1107,14 @@ class Controller {
         Object.assign(carry.sessions, run.sessions ?? {});
         Object.assign(carry.sessionTotals, run.sessionTotals ?? {});
       }
+      const latest = [...chain].reverse().map((run) => ({ run, c: run.candidates.find((c) => c.id === run.verdict?.winner && c.patchFile && c.changedFiles.length) })).find((x) => x.c);
+      if (latest?.c && latest.run.applied !== latest.c.id) waiting = { run: latest.run, c: latest.c };
       // Stopped before its result (Stop, a reload, a crash): the agents carry on with what they had done.
       const carryOn = !!parent && unfinished(parent) && m.talk !== true;
       if (carryOn) carry.copies = carryOnCopies(chain);
       arena = new Arena({
         workspace: ws, runDir: path.join(this.runsRoot(), runId), config, prompt: m.prompt, runId, interactive: true, limitsFile: defaultLimitsFile(),
-        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry, carryOn,
+        parent: parent?.id, context: parent && earlier(chain), talk: m.talk === true, to: parent ? m.to : undefined, carry, carryOn, act: parent !== undefined && m.act === true, pending: waiting?.c.patchFile,
         // A follow-up keeps what the run before it was given, so "the image" still means something.
         attachments: [...(parent ? carried(parent) : []), ...attachmentsOf(m.attachments)]
           .filter((a, i, all) => all.findIndex((x) => x.path === a.path && x.text === a.text && x.from === a.from) === i),
@@ -1008,7 +1126,7 @@ class Controller {
     }
     // How this run was started, so a follow-up can go to the same team with the same settings.
     try {
-      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined, talk: undefined, to: undefined }));
+      fs.writeFileSync(path.join(arena.state.runDir, 'start.json'), JSON.stringify({ ...m, prompt: '', attachments: undefined, followUp: undefined, talk: undefined, to: undefined, act: undefined, how: undefined }));
     } catch {
       // the follow-up then rebuilds the team from the run's record
     }
@@ -1028,6 +1146,11 @@ class Controller {
       this.setStatus();
       // Its tab was closed while it went on: nothing is left to show it in.
       if (!this.panel) this.hub.forget(this);
+      // It put the result of the run before into the project, because what was asked needed it.
+      if (state.broughtIn && waiting) {
+        waiting.run.applied = waiting.c.id;
+        this.save(waiting.run);
+      }
       this.tree.refresh();
       if (this.shown === state) this.sendInit();
       const v = state.verdict;
@@ -1040,7 +1163,7 @@ class Controller {
           else if (pick) this.hub.openRun(state.id, this);
         });
       };
-      if (state.status === 'done' && state.reply) return tell('Agent Arena: the judge answered your follow-up.');
+      if (state.status === 'done' && state.reply) return tell(state.route?.handle === 'do' ? `Agent Arena: ${state.agents.find((a) => a.id === state.reply!.by)?.label.split(' · ')[0] ?? 'the agent'} did it in your project.` : 'Agent Arena: the judge has your answer.');
       if (state.status === 'done' && state.kind === 'talk') return tell(state.outcome ? 'Agent Arena: the agents finished discussing, and the judge summed it up.' : 'Agent Arena: the agents finished discussing.');
       if (state.status !== 'done') return tell(`Agent Arena ${state.status}${state.error ? ': ' + state.error : ''}`);
       // Read now, not at the start: it can be changed while the run goes on.
@@ -1050,7 +1173,11 @@ class Controller {
       if (config.apply !== 'auto') return tell(`Agent Arena finished and picked ${what}.`, 'Apply to my project');
       // Results are applied by themselves when the user chose so; Undo takes one out again.
       void this.apply(state, changes, false).then((ok) => {
-        if (ok) tell(`Agent Arena finished: ${what} is in your project.`, 'Undo');
+        if (ok && state.after) {
+          // The rest of what was asked for (commit it, push it) could only follow once it was in.
+          tell(`Agent Arena: ${what} is in your project. Now doing the rest of what you asked for there.`);
+          void this.finish(state.id);
+        } else if (ok) tell(`Agent Arena finished: ${what} is in your project.`, 'Undo');
         else tell(`Agent Arena finished and picked ${what}, but it could not be applied by itself.`);
       });
     });
@@ -1111,7 +1238,7 @@ class Controller {
 
   /** How a result is named to the user: whose it is, never its internal id. */
   private nameOf(run: RunState, c: Candidate): string {
-    return c.kind === 'merged' ? 'the combined result' : `the result of ${run.agents.find((a) => a.id === c.author)?.label ?? c.author}`;
+    return c.kind === 'merged' ? 'the combined result' : (c.by?.length ?? 0) > 1 ? `what ${together(run, c).replace(/ together$/, '')} made` : `the result of ${run.agents.find((a) => a.id === c.author)?.label ?? c.author}`;
   }
 
   /** The user picks the result themselves (nobody picked for them): it becomes the outcome of the run, gets its branch, and is applied. */
@@ -1251,7 +1378,7 @@ class Controller {
     }
     const c: LiveOptions = live?.options() ?? this.config().config ?? DEFAULT_CONFIG;
     const pick = <K extends keyof LiveOptions>(k: K): LiveOptions[K] => (live ? c[k] : (how[k as keyof StartMessage] as LiveOptions[K]) ?? c[k]);
-    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), liveTalk: pick('liveTalk'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch'), access: live ? c.access : how.access ?? 'full' };
+    return { ask: pick('ask'), discussion: pick('discussion'), watch: pick('watch'), grace: pick('grace'), peerVote: pick('peerVote'), subagents: pick('subagents'), liveTalk: pick('liveTalk'), minds: pick('minds'), apply: pick('apply'), writeup: pick('writeup'), branch: pick('branch'), access: live ? c.access : how.access ?? 'full' };
   }
 
   /**
@@ -1267,7 +1394,7 @@ class Controller {
     const p = providers.find((x) => x.id === (tool || had));
     const known = p?.models.find((x) => x.id === model);
     if (!p || (model !== 'auto' && !known) || known?.unusable) return this.notice('error', 'That model cannot be used here.');
-    const efforts = known?.efforts?.length ? known.efforts : p.efforts;
+    const efforts = known?.efforts ?? p.efforts;
     if (effort && (model === 'auto' || !efforts.includes(effort))) effort = '';
     const name = [p.label.replace(/ (Code|CLI|Agent)$/, ''), model === 'auto' ? 'Auto' : model ? known!.label : '', effort].filter(Boolean).join(' · ');
     const label = seat.role === 'judge' ? `Judge (${name})` : name;
@@ -1316,7 +1443,7 @@ class Controller {
     if (raw.watch === 'off' || raw.watch === 'peers') o.watch = raw.watch;
     if (typeof raw.grace === 'number' && raw.grace >= 0 && raw.grace <= 100) o.grace = raw.grace;
     if (raw.apply === 'auto' || raw.apply === 'approve' || raw.apply === 'manual') o.apply = raw.apply;
-    for (const k of ['peerVote', 'subagents', 'liveTalk', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
+    for (const k of ['peerVote', 'subagents', 'liveTalk', 'minds', 'writeup', 'branch'] as const) if (typeof raw[k] === 'boolean') o[k] = raw[k];
     if (raw.access === 'full' || raw.access === 'unchecked' || raw.access === 'restricted') o.access = raw.access;
     this.hub.running().find((a) => a.state.id === id)?.setOptions(o);
     const file = path.join(run.runDir, 'start.json');

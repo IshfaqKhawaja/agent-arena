@@ -7,17 +7,17 @@ import { createAgent } from './agents';
 import { agentLabel } from './config';
 import { asBool, asStringList, extractJson, withoutJson } from './json';
 import { knownLimits, rememberLimit, type KnownLimit } from './limits';
-import { markSeen, post, readChat, unheard, type ChatMessage, type Mate } from './talkserver';
+import { cardsOf, markSeen, nudge, post, readChat, spoken, unheard, type ChatMessage, type Mate } from './talkserver';
 import { calledSkills, installedSkills, withSkills, type Skill } from './skills';
 import { tail } from './proc';
 import {
-  afterLimitPrompt, answerPrompt, consultPrompt, handPrompt, hearPrompt, intakePrompt, judgePrompt, rankPrompt, mergePrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, triagePrompt, votePrompt, watchPrompt, writeupPrompt,
+  acceptPrompt, actPrompt, afterLimitPrompt, againPrompt, answerPrompt, consultPrompt, handPrompt, hearPrompt, intakePrompt, joinPrompt, judgePrompt, rankPrompt, mergePrompt, mindPrompt, moderatePrompt, outcomePrompt, parseQuestions, peerAfterPrompt, peerPrompt, planPrompt, proposePrompt, reviewPrompt, reworkPrompt, routePrompt, steerPrompt, talkPrompt, togetherPrompt, triagePrompt, votePrompt, wakePrompt, watchPrompt, writeupPrompt,
   type AgentPicture, type PromptContext, type SteerInputs,
 } from './prompts';
 import { JOB_LABEL, TIERS, chooseFor, describeChoice, fallbackFor, isAuto, limitNames, limitReached, modelLimit, modelRefused, sameChoice } from './routing';
 import {
-  branchSlug, createSandbox, defaultSandboxRoot, discardChanges as dropNow, folderOf, hasChanges as dirtyNow, isShared, markBase, pathIn, peek, resultBranch, runIn,
-  sandboxExists, shareable, snapshot as recordNow,
+  branchSlug, closeTogether, createSandbox, dropBranch, defaultSandboxRoot, discardChanges as dropNow, folderOf, hasChanges as dirtyNow, isShared, markBase, openTogether, pathIn, peek, resultBranch, runIn, startBranch,
+  sandboxExists, shareable, sharedViewWorks, snapshot as recordNow,
 } from './sandbox';
 import { compareCandidates, lostCases, peerPick, rank } from './score';
 import { runTests as testNow } from './tests';
@@ -26,7 +26,7 @@ import type {
   Attached,
   Attachment,
   Agent, AgentConfig, LiveOptions, Ranking, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
-  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnRequest, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnControl, TurnRequest, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
 } from './types';
 
 export interface ArenaOptions {
@@ -75,7 +75,14 @@ export interface ArenaOptions {
    * A discussion carries on in them, so each agent still has what it built and what it said.
    */
   carry?: { copies?: Record<string, string>; sessions?: Record<string, string>; sessionTotals?: Record<string, SessionTotals> };
+  /** Something to do in the real project rather than to build (commit it, start it): one agent does it, nobody is asked how to handle it. */
+  act?: boolean;
+  /** The patch of the last result of this conversation, when it is not in the project yet. */
+  pending?: string;
 }
+
+/** The folder of a team whose question has nothing to do with the open project. */
+const ASIDE = 'aside';
 
 /**
  * What happens in one sandbox happens one thing at a time: a turn, a test run, a record of its
@@ -101,6 +108,7 @@ function minutes(ms: number): string {
 }
 const snapshot = (dir: string, label: string): ReturnType<typeof recordNow> => alone(dir, () => recordNow(dir, label));
 const hasChanges = (dir: string): Promise<boolean> => alone(dir, () => dirtyNow(dir));
+/** Put a folder back as it was before a turn that was not to change it. */
 const discardChanges = (dir: string): Promise<boolean> => alone(dir, () => dropNow(dir));
 const runTests = (o: Parameters<typeof testNow>[0]): ReturnType<typeof testNow> => alone(o.sandbox, () => testNow(o));
 
@@ -119,12 +127,18 @@ const STEP_WORDS: Record<PhaseName, string> = {
   rank: 'the agents rank every result',
   judge: 'the result is named',
   writeup: 'the commit message is written',
+  act: 'an agent does what the user asked in the real project',
 };
 
 /** What an agent does in a step, as far as another agent looking at it is concerned. */
 const ACTS = new Set<StreamItem['kind']>(['text', 'thinking', 'tool', 'result']);
 /** A look at another agent is a short turn: it does not get the time a step of the run gets. */
 const LOOK_TIMEOUT_SEC = 300;
+
+/** A commit message or PR text is the user's own: the line some tools sign it with is taken off. */
+export function withoutCredit(text: string): string {
+  return text.split('\n').filter((l) => !/^\W*(?:generated|created|written|made) (?:with|by|using) \W*(?:claude|codex|chatgpt|gemini|copilot|cursor|openai|anthropic|an? ai\b)/i.test(l.trim()) && !/^co-authored-by:.*(?:claude|codex|anthropic|openai|gemini|copilot|cursor|noreply@)/i.test(l.trim())).join('\n').trim();
+}
 /** The key under which a free-text message answers all of the judge's questions at once. */
 const ANSWER_TEXT = '\u0000message';
 
@@ -206,6 +220,12 @@ export class Arena extends EventEmitter {
   static graceFloorMs = 60_000;
   /** Messages often come several in a row: a finished agent hears them together, once the newest is this old. */
   static hearAfterMs = 8_000;
+  /** The same for agents who work together: a colleague turns round at once. */
+  /** How often, at most, an agent hears what goes through its teammates' minds. */
+  static mindEveryMs = 60_000;
+  static wakeAfterMs = 1_500;
+  /** How often an agent is called back within one round of joint work: a conversation that goes in circles ends here. */
+  static wakeLimit = 25;
   /** How long an agent working alone waits, once its plan's limit stopped it, for another login or a message. */
   static limitWaitMs = 15 * 60_000;
   private readonly aborter = new AbortController();
@@ -283,7 +303,7 @@ export class Arena extends EventEmitter {
    */
   private readonly standby = new Map<string, UserNote[]>();
   /** Agents inside a step whose tool takes a message while it works: how to hand it one. */
-  private readonly live = new Map<string, (text: string) => boolean>();
+  private readonly live = new Map<string, (text: string, quietly?: boolean) => boolean>();
   /** What an agent was handed inside its step and has not answered yet, by the message's number. */
   private readonly handed = new Map<string, Map<number, { note: UserNote; marked: boolean; done: (answer: string | undefined) => void }>>();
   /** The user asked for the conversation to be closed. */
@@ -302,12 +322,32 @@ export class Arena extends EventEmitter {
   private readonly paused = new Map<string, UserNote[]>();
   /** How many looks in a row each agent could not take. */
   private readonly lookFails = new Map<string, number>();
+  /** The agents work on one result together (see `ArenaConfig.style`). */
+  private readonly together: boolean;
+  /** With `together`: the folder they all work in, once it is made. */
+  private common: string | undefined;
+  private making: Promise<string> | undefined;
+  /** With `together`: who is at work on the result now. */
+  private crew: { ids: string[]; lead: string; result: Candidate; reports: Map<string, string>; busy: Set<string>; out: Set<string>; tasks: Promise<void>[]; open: boolean; round: number; error?: unknown } | undefined;
+  /** Messages that were given to the agents another way: they are shown, not handed over again. */
+  private readonly quiet = new Set<string>();
+  /** An agent working in the real project (`do`): nothing there is ever recorded or put back. */
+  private acting: string | undefined;
+  private readonly act: boolean;
+  private readonly pending: string | undefined;
+  /** For an agent inside a step: how to change what it may use without waiting for its next one. */
+  private readonly controls = new Map<string, TurnControl>();
 
   constructor(opts: ArenaOptions) {
     super();
     this.config = opts.config;
     this.contestants = this.config.agents.filter((a) => a.enabled !== false);
     this.team = [...this.contestants];
+    this.together = this.config.style === 'together' && this.team.length > 1;
+    // Working together is talking to each other: there is no such thing without the line.
+    if (this.together) this.config.liveTalk = true;
+    this.act = opts.act === true;
+    this.pending = opts.pending;
     this.judge = this.config.judge ?? null;
     this.interactive = opts.interactive === true;
     this.attachments = opts.attachments ?? [];
@@ -343,6 +383,7 @@ export class Arena extends EventEmitter {
       id,
       parent: opts.parent,
       kind: this.talking ? 'talk' : undefined,
+      style: this.together ? 'together' : 'compete',
       prompt: opts.prompt,
       mode: this.config.mode,
       workspace: path.resolve(opts.workspace),
@@ -376,6 +417,7 @@ export class Arena extends EventEmitter {
       talk: this.state.talk!,
       liveTalk: this.config.liveTalk && this.team.length > 1,
       team: this.team.map((a) => a.id),
+      together: this.together,
     };
     this.chatDir = path.join(this.state.runDir, 'chat');
     for (const dir of ['transcripts', 'patches', 'tests', 'turns', 'scratch']) {
@@ -518,6 +560,19 @@ export class Arena extends EventEmitter {
    */
   private callIn(id: string): void {
     if (this.called.has(id) || this.closing || this.state.status !== 'running') return;
+    const seat = this.team.find((a) => a.id === id);
+    if (this.crew?.open && this.common && seat && !this.crew.ids.includes(id)) {
+      // Working together: whoever is brought in sits down at the same desk, and builds as the others do.
+      this.agentState(id).skipped = false;
+      this.contestants.push(seat);
+      this.sandboxes.set(id, this.common);
+      this.crew.ids.push(id);
+      this.crew.result.by = [...this.crew.ids];
+      this.log('info', `${this.ctx.labels[id] ?? id} joins in, in the same folder.`);
+      this.crew.tasks.push(this.member(seat, () => this.joining(id)));
+      this.changed();
+      return;
+    }
     const loop = (async (): Promise<void> => {
       const st = this.agentState(id);
       st.skipped = false;
@@ -525,7 +580,7 @@ export class Arena extends EventEmitter {
         const dir = path.join(this.state.sandboxRoot, id);
         this.setAgent(id, 'working', 'joining to talk: opening the project');
         const shared = await (this.sharing ??= this.decideSharing());
-        await createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link, shared });
+        await this.makeFolder(dir, shared);
         this.sandboxes.set(id, dir);
       }
       this.setAgent(id, 'idle', '');
@@ -769,6 +824,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
   /** The agent's folder, once it has one. undefined when it will not get one in this run. */
   private async placeOf(id: string): Promise<string | undefined> {
     for (;;) {
+      if (this.acting === id) return this.state.workspace;
       const dir = this.sandboxes.get(id);
       if (dir) return dir;
       const a = this.agentState(id);
@@ -824,12 +880,13 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           }
         })();
       });
-      const turn = alone(dir, async () => {
+      const turn = alone(this.laneOf(dir, agentId), async () => {
         if (inside !== undefined) return undefined;
         turned = true;
         this.check();
-        // Unsaved work in the folder is the agent's own; only a folder that was clean is put back.
-        const clean = !(await dirtyNow(dir));
+        // Unsaved work in the folder is the agent's own; only a folder that was clean is put back. A folder
+        // others work in too, and the real project, are never put back.
+        const clean = dir !== this.common && dir !== this.state.workspace && !(await dirtyNow(dir));
         const job = this.lastJob.get(`${agentId}\n${dir}`) ?? (judge ? 'ask' : 'review');
         const text = note.attachedText ? `${note.text}\n\n${note.attachedText}` : note.text;
         decides = !judge && !note.ask && this.standby.has(agentId) && !note.seenBy.includes(agentId);
@@ -837,7 +894,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           ? steerPrompt(this.ctx, await this.picture(note, text, again))
           : answerPrompt(this.ctx, {
             self: agentId, from: note.via, message: text, ask: note.ask === true, taken: note.seenBy.includes(agentId), mayRework: decides,
-            result: [...this.state.candidates].reverse().find((c) => c.author === agentId && c.status === 'ready')?.summary,
+            result: [...this.state.candidates].reverse().find((c) => (c.author === agentId || c.by?.includes(agentId)) && c.status === 'ready')?.summary ?? this.crew?.reports.get(agentId),
           });
         const what = again ? 'reading what the agents answered' : note.via ? 'answering what the judge put to it' : 'answering your message';
         const r = await this.turnNow(agentId, job, what, prompt, dir, true, true);
@@ -957,8 +1014,9 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       return flat.length > n ? `${flat.slice(0, n)}…` : flat;
     };
     const running = [...this.state.phases].reverse().find((p) => p.status === 'running');
-    const done = [...new Set(this.state.phases.filter((p) => p.status === 'done').map((p) => STEP_WORDS[p.name]))];
-    const step = `${running ? `The step now: ${STEP_WORDS[running.name]}${running.round > 1 ? ` (round ${running.round})` : ''}.` : 'Between two steps.'}${done.length ? ` Done so far: ${done.join('; ')}.` : ''}`;
+    const words = (n: PhaseName): string => (!this.together ? STEP_WORDS[n] : n === 'propose' ? 'the agents work on one result together, in one folder' : n === 'judge' ? 'you check the result' : STEP_WORDS[n]);
+    const done = [...new Set(this.state.phases.filter((p) => p.status === 'done').map((p) => words(p.name)))];
+    const step = `${running ? `The step now: ${words(running.name)}${running.round > 1 ? ` (round ${running.round})` : ''}.` : 'Between two steps.'}${done.length ? ` Done so far: ${done.join('; ')}.` : ''}`;
     const agents: AgentPicture[] = [];
     for (const id of this.leftOut().filter((x) => !this.called.has(x))) {
       agents.push({ id, status: 'not working in this run', activity: '', recent: [], files: [], moreFiles: 0, leftOut: true });
@@ -967,7 +1025,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       if (a.role === 'judge' || a.skipped) continue;
       const dir = this.sandboxes.get(a.id);
       const seen = dir ? await peek(dir).catch(() => ({ files: [], more: 0 })) : { files: [], more: 0 };
-      const c = [...this.state.candidates].reverse().find((x) => x.author === a.id && x.status === 'ready');
+      const c = [...this.state.candidates].reverse().find((x) => (x.author === a.id || x.by?.includes(a.id)) && x.status === 'ready');
       agents.push({
         id: a.id,
         status: a.status === 'working' ? 'working' : a.status === 'failed' ? 'failed' : 'not working right now',
@@ -1003,7 +1061,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     try {
       const file = path.join(this.state.runDir, 'state.json');
       // Kept with the run so a later discussion can carry on in the same copies and sessions.
-      this.state.copies = Object.fromEntries(this.sandboxes);
+      this.state.copies = Object.fromEntries([...this.sandboxes].filter(([, dir]) => dir !== this.state.workspace));
       this.state.sessions = Object.fromEntries(this.sessions);
       this.state.sessionTotals = Object.fromEntries(this.totals);
       fs.writeFileSync(file + '.tmp', JSON.stringify(this.state, null, 1));
@@ -1052,7 +1110,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       this.changed();
     }
     const clipped = item.text.length > 20000 ? { ...item, text: item.text.slice(0, 20000) + '\n… (cut)' } : item;
-    if (item.kind !== 'user' && item.kind !== 'judge' && item.kind !== 'peer') {
+    if (item.kind !== 'user' && item.kind !== 'judge' && item.kind !== 'peer' && item.kind !== 'mind') {
       const last = this.recent.get(agentId) ?? [];
       last.push(clipped);
       if (last.length > 40) last.shift();
@@ -1109,21 +1167,21 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     }
   }
 
-  /**
-   * The user changed settings while the run goes on. Each counts from the next point the run reads
-   * it: a discussion already going keeps its length, a look already started finishes. Returns what
-   * changed, in words.
-   */
   /** The settings that can change while the run goes on, as they stand now. */
   options(): LiveOptions {
     const c = this.config;
     const access = [...this.agents.values()].filter((a) => a.config.type !== 'custom').map((a) => a.config.access ?? 'full');
     return {
-      ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, liveTalk: c.liveTalk, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch,
+      ask: c.ask, discussion: c.discussion, watch: c.watch, grace: c.grace, peerVote: c.peerVote, liveTalk: c.liveTalk, minds: c.minds, subagents: c.subagents, apply: c.apply, writeup: c.writeup, branch: c.branch,
       access: access.length && access.every((x) => x === access[0]) ? access[0] : undefined,
     };
   }
 
+  /**
+   * The user changed settings while the run goes on. Each counts from the next point the run reads
+   * it: a discussion already going keeps its length, a look already started finishes. Returns what
+   * changed, in words.
+   */
   setOptions(o: LiveOptions): string[] {
     const c = this.config;
     const said: string[] = [];
@@ -1152,8 +1210,17 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       this.ctx.liveTalk = o.liveTalk && this.team.length > 1;
       said.push(o.liveTalk ? 'the agents can talk to each other while they work' : 'the agents do not talk to each other while they work');
     }
+    if (typeof o.minds === 'boolean' && o.minds !== c.minds) {
+      c.minds = o.minds;
+      said.push(o.minds ? 'the agents follow each other\'s thinking' : 'the agents do not follow each other\'s thinking');
+    }
     if ((o.access === 'full' || o.access === 'unchecked' || o.access === 'restricted') && o.access !== this.options().access) {
-      for (const a of this.agents.values()) if (a.config.type !== 'custom') a.config.access = o.access;
+      for (const [id, a] of this.agents) {
+        if (a.config.type === 'custom') continue;
+        a.config.access = o.access;
+        // In the middle of a step too, where the tool can: what was refused a moment ago can run now.
+        this.controls.get(id)?.access(o.access);
+      }
       said.push({ full: 'the agents may use everything they normally can, Claude\'s safety check approving each command', unchecked: 'the agents may use everything, with no checks on what they run', restricted: 'the agents may use only the files in their copy' }[o.access]);
     }
     if (typeof o.subagents === 'boolean' && o.subagents !== c.subagents) {
@@ -1177,6 +1244,37 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     return said;
   }
 
+  /** An agent's tool would not run something: shown to the user, who can let it run. */
+  private refusedBy(agentId: string, what: string, why: string): void {
+    const list = (this.state.refusals ??= []);
+    // Asked again and refused again: one entry is enough.
+    if (list.some((r) => r.agentId === agentId && r.what === what && r.status === 'open')) return;
+    list.push({ id: list.length + 1, t: Date.now(), agentId, what, why, status: 'open' });
+    this.changed();
+  }
+
+  /**
+   * The user's answer to a command that was refused. Allowed: from now on nothing is refused in this
+   * run, and the agent is told to go on with it. Returns false when there is nothing to answer.
+   */
+  allow(id: number, yes: boolean): boolean {
+    const r = this.state.refusals?.find((x) => x.id === id && x.status === 'open');
+    if (!r || this.state.status !== 'running') return false;
+    if (!yes) {
+      r.status = 'left';
+      this.changed();
+      return true;
+    }
+    for (const x of this.state.refusals!) if (x.status === 'open') x.status = 'allowed';
+    this.setOptions({ access: 'unchecked' });
+    // Straight into the step it is on; only an agent that is not in one gets it as a message.
+    const told = this.live.get(r.agentId)?.(`The user has seen the command you were refused and says: I allow this, go ahead and run it now.\n\n${r.what}`);
+    if (told) this.stream(r.agentId, 'user', `Allowed: ${r.what}`);
+    else this.say(`I allow this, go ahead and run it: ${r.what}`, r.agentId);
+    this.changed();
+    return true;
+  }
+
   /** This agent's first result was stopped because the others stopped waiting for it. */
   private wasCut(agentId: string, job: Job, beside: boolean): boolean {
     return !beside && job === 'propose' && this.cuts.get(agentId)?.signal.aborted === true;
@@ -1188,9 +1286,19 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     this.changed();
   }
 
+  /** Undo what a read-only turn changed. In the user's own project there is nothing to undo: such a turn could not write there. */
+  private putBack(dir: string): Promise<boolean> {
+    return dir === this.state.workspace ? Promise.resolve(false) : discardChanges(dir);
+  }
+
+  /** What waits for what in a folder. One that several agents share is worked in by all at once: only an agent's own turns wait for each other. */
+  private laneOf(dir: string, agentId: string): string {
+    return dir === this.common || dir === this.state.workspace ? `${dir}\n${agentId}` : dir;
+  }
+
   /** One agent turn, with retries. Never throws for an agent failure; throws only when the run was stopped. */
-  private turn(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean): Promise<TurnResult> {
-    return alone(cwd, async () => {
+  private turn(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean | 'eyes'): Promise<TurnResult> {
+    return alone(this.laneOf(cwd, agentId), async () => {
       if (job !== 'propose') return this.turnNow(agentId, job, what, prompt, cwd, readOnly);
       // Its own result is in the making: with `watch` on, this is when the others look at it.
       this.building.set(agentId, Date.now());
@@ -1210,7 +1318,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
    * the lane of the agent that looks, it carries on no session and starts none, it is tried once,
    * and it ends when `look.signal` does.
    */
-  private async turnNow(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean, beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
+  private async turnNow(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean | 'eyes', beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
     // A tool that took the seat over during the run reads the handover first, until it has done a step there.
     const handed = look ? undefined : this.handoff.get(agentId);
     const r = await this.turnOnce(agentId, job, what, handed ? `${this.handover(agentId, handed)}\n\n${prompt}` : prompt, cwd, readOnly, beside, look);
@@ -1221,7 +1329,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     return r;
   }
 
-  private async turnOnce(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean, beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
+  private async turnOnce(agentId: string, job: Job, what: string, prompt: string, cwd: string, readOnly: boolean | 'eyes', beside = false, look?: { signal: AbortSignal; timeoutMs: number }): Promise<TurnResult> {
     this.check();
     const agent = this.agents.get(agentId)!;
     // A seat on auto takes the model this kind of step calls for; any other seat keeps its own.
@@ -1285,7 +1393,9 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
         r = await agent.run({
           prompt: text,
           cwd,
-          readOnly,
+          readOnly: readOnly !== false,
+          // In the user's real project nobody writes or runs anything, except the one who was asked to do something there.
+          eyesOnly: readOnly === 'eyes' || (cwd === this.state.workspace && this.acting !== agentId) || undefined,
           resume,
           before: resume ? this.totals.get(resume) : undefined,
           model: pick?.choice.model,
@@ -1300,10 +1410,17 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           },
           talk: look ? undefined : this.talkFor(agentId),
           // A step of the run can be handed a message while it goes on; an answer beside the run is one already.
+          onRefused: look ? undefined : (tool, why) => this.refusedBy(agentId, tool, why),
           live: beside
             ? undefined
-            : (put) => {
-              this.live.set(agentId, put);
+            : (put, control) => {
+              this.live.set(agentId, (text, quietly) => {
+                const took = put(text);
+                if (took && !quietly) nudge(this.chatDir, agentId);
+                return took;
+              });
+              if (control) this.controls.set(agentId, control);
+              else this.controls.delete(agentId);
               // What another agent said while it could not be reached is in front of it now.
               for (const r of this.state.watch ?? []) if (r.to === agentId && r.status === 'waiting') this.offer(r);
             },
@@ -1313,6 +1430,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       }
       if (!beside) {
         this.live.delete(agentId);
+        this.controls.delete(agentId);
         this.unhand(agentId);
         this.unoffer(agentId);
       }
@@ -1645,7 +1763,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     return {
       // Inside VS Code this is its own runtime, which runs as plain Node with this set.
       command: process.execPath,
-      args: [path.join(__dirname, 'talkserver.js'), this.chatDir, agentId, JSON.stringify(team)],
+      args: [path.join(__dirname, 'talkserver.js'), this.chatDir, agentId, JSON.stringify(team), ...(this.together ? ['board'] : [])],
       env: { ELECTRON_RUN_AS_NODE: '1' },
     };
   }
@@ -1664,23 +1782,30 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
    * turn cannot (or that is between turns) hears it when it next listens.
    */
   private readChat(): void {
-    const fresh = readChat(this.chatDir).filter((m) => !this.chatSeen.has(m.id));
+    const all = readChat(this.chatDir);
+    const fresh = all.filter((m) => !this.chatSeen.has(m.id));
     if (!fresh.length) return;
+    if (fresh.some((m) => m.card)) this.state.cards = cardsOf(all);
     const name = (id: string): string => (id === 'all' ? 'everyone' : (this.ctx.labels[id] ?? id));
     for (const m of fresh) {
       this.chatSeen.add(m.id);
       (this.state.chat ??= []).push(m);
-      this.stream(m.from, 'info', `To ${name(m.to)}: ${m.text}`);
+      const said = spoken(m, all);
+      if (this.agents.has(m.from)) this.stream(m.from, 'info', `To ${name(m.to)}: ${said}`);
+      // Who is on which card is seen on the board; nobody is interrupted for it.
+      if (m.card?.op === 'take' || m.card?.op === 'free') continue;
       const to = m.to === 'all' ? this.team.map((a) => a.id).filter((id) => id !== m.from) : [m.to];
+      if (this.quiet.has(m.id)) continue;
       for (const id of to) {
         // Not working in this run: the message brings it in to talk.
         if (this.leftOut().includes(id)) {
-          this.callIn(id);
+          if (!m.card) this.callIn(id);
           continue;
         }
         const put = this.live.get(id);
         if (!put) continue;
-        const text = `[${name(m.from)} says${m.to === 'all' ? ' to everyone' : ' to you'}, while you both work]\n\n${m.text}\n\n(If it needs an answer, answer with the arena \`say\` tool, then go on with your work.)`;
+        const answer = m.card?.op === 'put' ? 'Say what you think of it with `weigh`, or `pick` it if it suits you best. No need to stop what you are on for it.' : m.card ? 'Take it into account; answer only if you see it differently.' : 'If it needs an answer, give it with the arena `say` tool before you go on.';
+        const text = `[${m.from === 'user' ? 'The user' : name(m.from)}, to ${m.to === 'all' ? 'everyone' : 'you'}, just now]\n\n${said}\n\n(${answer})`;
         if (put(text)) markSeen(this.chatDir, id, [m.id]);
       }
     }
@@ -1747,7 +1872,21 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
   private async work(): Promise<void> {
     const followUp = this.state.parent !== undefined && !this.talking;
     const pick = followUp ? this.contestants.find((a) => a.id === this.to) : undefined;
-    if (followUp && (pick || this.to === 'all')) {
+    if (this.act) {
+      // Asked for by the user already, as part of the run before: nobody decides how to handle it.
+      this.state.route = { handle: 'do', agent: (pick ?? this.contestants[0]).id, why: '', by: 'user' };
+      return this.doIt();
+    }
+    // First it is understood what is asked: the judge reads it in the project as it is, before any folder or branch is made.
+    const eyes = this.canReadHere();
+    const everyone = (): string[] => [...this.contestants.map((a) => a.id), ...(this.judge && !this.sandboxes.has(this.judge.id) ? [this.judge.id] : [])];
+    if (followUp && pick && this.judge) {
+      // The user named who it is for. The judge only says whether it is something to build or something to do.
+      if (!eyes) await this.setup([this.judge.id], 0, false);
+      await this.route(false, pick.id);
+      if (this.state.route?.handle === 'do') return this.doIt();
+      await this.setup(everyone(), 1, true);
+    } else if (followUp && (pick || this.to === 'all')) {
       // The user named who works on it: nobody is asked to decide, and nobody else gets a copy.
       if (pick) {
         for (const a of this.contestants) if (a.id !== pick.id) this.agentState(a.id).skipped = true;
@@ -1758,19 +1897,32 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       await this.setup([...this.contestants.map((a) => a.id), ...(this.judge ? [this.judge.id] : [])], 0, true);
     } else if (followUp && this.judge) {
       // A follow-up goes to the judge first, alone: it may be answered without anyone else.
-      await this.setup([this.judge.id], 0, false);
+      if (!eyes) await this.setup([this.judge.id], 0, false);
       await this.route(this.to === this.judge.id);
       if (this.state.reply) {
         return;
       }
-      await this.setup(this.contestants.map((a) => a.id), 1, true);
+      if (this.state.route?.handle === 'do') return this.doIt();
+      await this.setup(everyone(), 1, true);
+    } else if (eyes && !this.talking) {
+      await this.intake(true);
+      if (this.state.reply) return;
+      if (this.state.route?.handle === 'do') return this.doIt();
+      await this.setup(everyone(), 0, true);
     } else {
-      await this.setup([...this.contestants.map((a) => a.id), ...(this.judge ? [this.judge.id] : [])], 0, true);
+      await this.setup(everyone(), 0, true);
       if (!this.talking) await this.intake();
+      if (this.state.route?.handle === 'do') return this.doIt();
     }
     if (this.talking) {
       // A discussion: the agents talk, the judge sums it up, nothing is built.
       await this.openTalk();
+      return;
+    }
+    if (this.together) {
+      await this.workTogether();
+      await this.writeup();
+      await this.branch();
       return;
     }
     await this.propose();
@@ -1817,6 +1969,10 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     if (this.chatTimer) clearInterval(this.chatTimer);
     this.readChat();
     while (this.answering.size) await Promise.allSettled([...this.answering]);
+    // Nothing came of it that belongs on the branch made at the start: it is taken away again.
+    if (this.state.start && this.state.branch?.name !== this.state.start.name) {
+      await dropBranch(this.state.workspace, this.state.start).then((gone) => { if (gone) this.state.start!.gone = true; }, () => undefined);
+    }
     // Stopped: the agents still running were told to stop; their sessions come back as they end.
     if (status === 'stopped' && this.inflight.size) await Promise.race([Promise.allSettled([...this.inflight]), new Promise((r) => setTimeout(r, 10_000).unref())]);
     this.state.status = status;
@@ -1836,10 +1992,30 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       const before = new Set(this.sandboxes.values());
       await Promise.all(
         ids.map(async (id) => {
+          const had = this.talking || this.carryOn ? this.carry.copies[id] : undefined;
+          const kept = had !== undefined && sandboxExists(had) && (path.basename(had) === ASIDE) === (this.state.away === true);
+          const isJudge = id === this.judge?.id;
+          // Where the project cannot be shared, a folder is a copy of it: a team, and a discussion, get one between them.
+          const one = this.together || this.talking ? !(await (this.sharing ??= this.decideSharing())) : false;
+          if (isJudge && one && !kept && this.canReadHere()) {
+            // It only reads, so it reads in the project itself.
+            this.sandboxes.set(id, this.state.workspace);
+            return;
+          }
+          if (!isJudge && ((this.together && !this.talking) || (one && !kept))) {
+            this.setAgent(id, 'working', 'opening the project');
+            try {
+              this.sandboxes.set(id, await (this.making ??= this.makeCommon()));
+              this.setAgent(id, 'idle', '');
+            } catch (e) {
+              this.setAgent(id, 'failed', `could not open the project: ${(e as Error).message}`);
+              this.stream(id, 'error', `Could not prepare the team's folder: ${(e as Error).message}`);
+            }
+            return;
+          }
           // A discussion carries on where the agent was: in the copy an earlier run of this conversation left.
           // So does every agent after a run that was stopped before its result: its work is in that copy.
-          const had = this.talking || this.carryOn ? this.carry.copies[id] : undefined;
-          if (had && sandboxExists(had)) {
+          if (had && kept) {
             this.sandboxes.set(id, had);
             this.borrowed.add(id);
             if (isShared(had)) this.state.shared = this.ctx.shared = true;
@@ -1848,9 +2024,9 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           const dir = path.join(this.state.sandboxRoot, id);
           try {
             const shared = await (this.sharing ??= this.decideSharing());
-            this.setAgent(id, 'working', shared ? 'opening the project' : 'getting its own copy of the project');
-            await createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link, shared });
-            if (this.config.sandbox.setup) {
+            this.setAgent(id, 'working', shared ? 'opening the project' : this.state.away ? 'getting an empty folder' : 'getting its own copy of the project');
+            await this.makeFolder(dir, shared);
+            if (this.config.sandbox.setup && !this.state.away) {
               this.setAgent(id, 'working', 'running the setup command');
               const r = await runIn(dir, this.config.sandbox.setup, [], {
                 shell: true,
@@ -1876,6 +2052,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
         }),
       );
       this.check();
+      if (last) await this.startBranch();
       if (last && !this.contestants.some((a) => this.sandboxes.has(a.id))) {
         const why = this.state.agents.map((a) => a.activity).filter(Boolean)[0] ?? '';
         throw new Error(`Could not prepare a copy of the project for any agent. ${why}`);
@@ -1891,9 +2068,68 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       if (!from) return;
       for (const dir of this.sandboxes.values()) {
         // A shared sandbox reads the attachments where the run keeps them.
-        if (!before.has(dir) && !isShared(dir)) await fs.promises.cp(from, path.join(dir, '.arena', 'attachments'), { recursive: true });
+        if (!before.has(dir) && !isShared(dir) && dir !== this.state.workspace) await fs.promises.cp(from, path.join(dir, '.arena', 'attachments'), { recursive: true });
       }
     });
+  }
+
+  /** The one folder a team works in. After a run that was stopped before its result: the one it worked in then. */
+  private async makeCommon(): Promise<string> {
+    const had = this.carryOn ? this.team.map((a) => this.carry.copies[a.id]).find((d) => d && sandboxExists(d) && (path.basename(d) === ASIDE) === (this.state.away === true)) : undefined;
+    if (had) {
+      if (isShared(had)) this.state.shared = this.ctx.shared = true;
+      return (this.common = had);
+    }
+    const dir = path.join(this.state.sandboxRoot, this.state.away ? ASIDE : 'team');
+    let shared = await (this.sharing ??= this.decideSharing());
+    if (shared && !(await sharedViewWorks(this.state.sandboxRoot))) {
+      shared = false;
+      this.log('info', 'This system cannot show one layered folder to several agents at once, so the team works in a copy of the project.');
+    }
+    await this.makeFolder(dir, shared);
+    this.ctx.shared = shared;
+    if (this.config.sandbox.setup && !this.state.away) {
+      const r = await runIn(dir, this.config.sandbox.setup, [], {
+        shell: true, env: { ...process.env, ...this.harnessEnv(dir, 'team') }, timeoutMs: this.config.sandbox.setupTimeoutSec * 1000, signal: this.aborter.signal,
+      });
+      if (r.code !== 0) throw new Error(`setup command failed (exit ${r.code}): ${tail(r.stderr || r.stdout, 500).trim()}`);
+      await markBase(dir);
+    }
+    return (this.common = dir);
+  }
+
+  /** A folder to work in: from the project, or an empty one when what was asked has nothing to do with it. */
+  private async makeFolder(dir: string, shared: boolean): Promise<void> {
+    if (!this.state.away) return createSandbox({ workspace: this.state.workspace, dir, base: this.config.sandbox.base, link: this.config.sandbox.link, shared });
+    const empty = path.join(this.state.sandboxRoot, 'empty');
+    await fs.promises.mkdir(empty, { recursive: true });
+    return createSandbox({ workspace: empty, dir, base: 'working', link: [], shared: false });
+  }
+
+  /**
+   * The project as it is now, what is not committed included, on a branch of its own: made once it is
+   * known that the work is about the project, before anyone starts. What comes of the work goes on it.
+   * Nothing is checked out, and the user's files and current branch stay as they are.
+   */
+  private async startBranch(): Promise<void> {
+    if (this.state.start || !this.solving || !this.config.branch || this.talking || this.state.away) return;
+    const dir = this.contestants.map((a) => this.sandboxes.get(a.id)).find((d) => d && d !== this.state.workspace);
+    if (!dir) return;
+    const asked = this.state.title || this.state.prompt.trim().split('\n')[0];
+    try {
+      const made = await startBranch({ workspace: this.state.workspace, sandbox: dir, name: 'arena/' + branchSlug(asked, this.state.id) });
+      if (!made) return;
+      this.state.start = made;
+      this.log('info', `The project as it is now${made.withUncommitted ? ', with what is not committed yet,' : ''} is on the new branch ${made.name}. The work starts from it, and the result goes on it. Your files and your current branch are not touched.`);
+      this.changed();
+    } catch (e) {
+      this.log('info', `No branch was made before the work (${(e as Error).message}). The result can still be applied from here.`);
+    }
+  }
+
+  /** The judge can read in the user's own project without being able to change it. A command of the user's own cannot be held to that. */
+  private canReadHere(): boolean {
+    return this.judge !== null && this.agents.get(this.judge.id)?.config.type !== 'custom';
   }
 
   /**
@@ -1901,17 +2137,18 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
    * or get a copy each. Decided once, by trying it on the project.
    */
   private async decideSharing(): Promise<boolean> {
+    if (this.state.away) return false;
     const mode = this.config.sandbox.mode;
     if (mode === 'copy') return false;
     const why = await shareable(this.state.workspace, this.state.sandboxRoot, this.config.sandbox.base);
     if (why && mode === 'shared') throw new Error(`The project folder cannot be shared: ${why}. Set "sandbox.mode" to "auto" or "copy".`);
     if (why) {
-      this.log('info', `Every agent gets a copy of the project: ${why}.`);
+      this.log('info', `${this.together || this.talking ? 'The team works in one copy' : 'Every agent gets a copy'} of the project: ${why}.`);
       return false;
     }
     this.state.shared = true;
     this.ctx.shared = true;
-    this.log('info', 'The agents work in the project folder itself. Nothing is copied: each one\'s changes are kept apart, and your files stay as they are.');
+    this.log('info', `The agents work in the project folder itself. Nothing is copied: ${this.together ? 'their' : 'each one\'s'} changes are kept apart, and your files stay as they are.`);
     this.changed();
     return true;
   }
@@ -1922,25 +2159,45 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
    * It also asks the user what must be asked, as at the start of any run.
    */
   /** `direct`: the user sent the follow-up to the judge itself. */
-  private async route(direct = false): Promise<void> {
+  private async route(direct = false, given?: string): Promise<void> {
     const judge = this.judge!;
-    const dir = this.sandboxes.get(judge.id);
+    const eyes = !this.sandboxes.has(judge.id) && this.canReadHere();
+    const dir = eyes ? this.state.workspace : this.sandboxes.get(judge.id);
     if (!dir) return;
     await this.phase('ask', 0, async (p) => {
       const canAsk = this.interactive && this.config.ask !== 'never';
-      const result = await this.turn(judge.id, 'ask', 'reading your follow-up', routePrompt(this.ctx, this.contestants.map((a) => a.id), canAsk, direct), dir, true);
-      await discardChanges(dir);
+      const result = await this.turn(judge.id, 'ask', 'reading your follow-up', routePrompt(this.unplaced(eyes), this.contestants.map((a) => a.id), canAsk, direct, given, eyes), dir, eyes ? 'eyes' : true);
+      await this.putBack(dir);
       if (!result.ok) {
         p.note = `the judge could not be asked: ${result.error ?? ''}`;
-        this.log('warn', `The judge could not read the follow-up (${result.error ?? 'no reply'}); every agent works on it.`);
+        this.log('warn', `The judge could not read the follow-up (${result.error ?? 'no reply'}); ${given ? `${this.ctx.labels[given] ?? given} works on it` : 'every agent works on it'}.`);
         this.setAgent(judge.id, 'idle', '');
+        if (given) this.only(given);
         return;
       }
       const j = extractJson(result.text) ?? {};
       const why = typeof j.why === 'string' ? j.why.trim() : '';
+      this.understood(j, eyes && j.handle !== 'do' && j.handle !== 'answer');
       const others = (keep?: string): void => {
         for (const a of this.contestants) if (a.id !== keep) this.agentState(a.id).skipped = true;
       };
+      if (j.handle === 'do') {
+        const who = this.contestants.find((a) => a.id === (given ?? j.agent)) ?? this.contestants[0];
+        this.only(who.id);
+        this.state.route = { handle: 'do', agent: who.id, why };
+        p.note = `${this.ctx.labels[who.id] ?? who.id} does it in the project`;
+        this.changed();
+        return;
+      }
+      if (given) {
+        // The user named who works on it; the judge only said what kind of request it is.
+        this.only(given);
+        this.state.route = { handle: 'one', agent: given, why: '', by: 'user' };
+        this.changed();
+        const ask = canAsk ? parseQuestions(j.questions) : [];
+        if (ask.length) await this.askUser('start', ask);
+        return;
+      }
       if (j.handle === 'answer') {
         const text = withoutJson(result.text).trim() || (typeof j.answer === 'string' ? j.answer.trim() : '');
         if (text) {
@@ -1977,6 +2234,34 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     });
   }
 
+  /** This run is one agent's: the others can still be called in. */
+  private only(id: string): void {
+    for (const a of this.contestants) if (a.id !== id) this.agentState(a.id).skipped = true;
+    this.contestants = this.contestants.filter((a) => a.id === id);
+  }
+
+  /**
+   * Something to be done, not built: an agent does it in the user's real project, with the user's own
+   * request as its permission. Nothing is recorded, compared or put back there.
+   */
+  private async doIt(): Promise<void> {
+    const id = this.state.route?.agent ?? this.contestants[0].id;
+    this.only(id);
+    this.state.route ??= { handle: 'do', agent: id, why: '' };
+    await this.phase('act', 0, async (p) => {
+      this.acting = id;
+      try {
+        const r = await this.turn(id, 'propose', 'doing it in your project', actPrompt(this.ctx, id, { pending: this.pending }), this.state.workspace, false);
+        if (!r.ok) throw new Error(`${this.ctx.labels[id] ?? id} could not do it: ${r.error ?? 'no reply'}`);
+        if (this.pending && asBool(extractJson(r.text)?.applied) === true) this.state.broughtIn = true;
+        this.state.reply = { by: id, text: withoutJson(r.text).trim() || r.text.trim() };
+        p.note = 'done in the real project';
+      } finally {
+        this.acting = undefined;
+      }
+    });
+  }
+
   /**
    * Put what the user attached where every agent can read it, and name it in the task. A file of
    * the project that the copies already hold is named by its path; anything else is copied into
@@ -1997,7 +2282,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
 
   /** Copy attachments to where every agent can read them, and word them for a prompt. */
   private async place(list: Attachment[]): Promise<{ placed: Attached[]; files: string[]; texts: string[] }> {
-    const dirs = [...this.sandboxes.values()];
+    const dirs = [...new Set(this.sandboxes.values())];
     const files: string[] = [];
     const texts: string[] = [];
     const placed: Attached[] = [];
@@ -2103,7 +2388,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
         const list = snap.big.slice(0, 8).map((b) => `${b.rel} (${gb(b.size)}) at ${b.at}`).join('; ');
         this.log('info', `${this.ctx.labels[c.author] ?? c.author} wrote ${snap.big.length} large file${snap.big.length === 1 ? '' : 's'} that ${snap.big.length === 1 ? 'is' : 'are'} not part of its result, so ${snap.big.length === 1 ? 'it is' : 'they are'} not stored again: ${list}${snap.big.length > 8 ? `, and ${snap.big.length - 8} more` : ''}. Copy what you want to keep before deleting the run.`);
       }
-    } else if (await discardChanges(c.sandbox)) {
+    } else if (await this.putBack(c.sandbox)) {
       this.stream(c.author, 'info', 'Files changed during a read-only turn were restored.');
     }
     c.status = 'ready';
@@ -2151,22 +2436,65 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     return this.interactive && this.judge !== null && this.sandboxes.has(this.judge.id);
   }
 
-  /** Before any work: the judge decides whether the user must be asked anything. */
-  private async intake(): Promise<void> {
-    if (!this.judgeAsks) return;
+  /** What the judge made of the request beside how to handle it: what it is called, and whether it is about the open project at all. */
+  private understood(j: Record<string, unknown>, mayLeave: boolean): void {
+    if (typeof j.name === 'string' && j.name.trim()) this.state.title = j.name.replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (mayLeave && asBool(j.project) === false) {
+      this.state.away = this.ctx.away = true;
+      // The project's own tests say nothing about something that is not about the project.
+      this.config.test.command = this.ctx.testCommand = this.state.testCommand = '';
+      this.log('info', 'This is not about the open project, so the project is left alone: nothing is copied and no branch is made.');
+    }
+    this.changed();
+  }
+
+  /** For the judge's first reading, before any folder is there: attachments are named by where they are now. */
+  private unplaced(eyes: boolean): PromptContext {
+    if (!eyes || !this.attachments.length) return this.ctx;
+    const list = this.attachments.map((a) => (a.text !== undefined ? `Text${a.from ? ` from ${a.from}` : ` (${a.name})`}:\n\n~~~~\n${a.text.slice(0, 20_000)}\n~~~~` : `- ${a.path}`));
+    return { ...this.ctx, task: `${this.ctx.task.trim()}\n\n# Attached by the user\n\n${list.join('\n\n')}` };
+  }
+
+  /**
+   * Before any work: the judge reads the task and decides whether the user must be asked anything.
+   * `first`: nothing is set up yet. It reads in the project as it is, and also says what kind of
+   * request it is, so that only what is needed gets made.
+   */
+  private async intake(first = false): Promise<void> {
+    if (!first && !this.judgeAsks) return;
     // With questions off the judge still reads the task once, when it could be a request for a discussion.
-    const asks = this.config.ask !== 'never';
-    if (!asks && this.contestants.filter((a) => this.sandboxes.has(a.id)).length < 2) return;
+    const asks = this.interactive && this.config.ask !== 'never';
+    if (!first && !asks && this.contestants.filter((a) => this.sandboxes.has(a.id)).length < 2 && !this.together) return;
     const judge = this.judge!;
     await this.phase('ask', 0, async (p) => {
-      const dir = this.sandboxes.get(judge.id)!;
-      const active = this.contestants.filter((a) => this.sandboxes.has(a.id)).map((a) => a.id);
+      const dir = first ? this.state.workspace : this.sandboxes.get(judge.id)!;
+      const active = this.contestants.filter((a) => first || this.sandboxes.has(a.id)).map((a) => a.id);
       const mayTalk = active.length > 1;
-      const result = await this.turn(judge.id, 'ask', 'reading the task', intakePrompt(this.ctx, active, mayTalk), dir, true);
-      await discardChanges(dir);
+      const result = await this.turn(judge.id, 'ask', 'reading the task', intakePrompt(this.unplaced(first), active, mayTalk, first, asks), dir, first ? 'eyes' : true);
+      await this.putBack(dir);
       const read = result.ok ? extractJson(result.text) : undefined;
       const questions = result.ok && asks ? parseQuestions(read?.questions) : [];
+      const said = result.ok ? withoutJson(result.text).trim() : '';
+      if (first && read) {
+        if (asBool(read.answer_now) === true && said) {
+          this.state.route = { handle: 'answer', why: '' };
+          this.state.reply = { by: judge.id, text: said };
+          this.understood(read, false);
+          for (const a of this.contestants) this.agentState(a.id).skipped = true;
+          p.note = 'the judge answered it';
+          this.changed();
+          return;
+        }
+        this.understood(read, asBool(read.just_do) !== true);
+        this.state.brief = said || undefined;
+      }
       // `discussion` is what earlier versions asked for: a reply that still uses it means the same.
+      if (asBool(read?.just_do) === true) {
+        this.state.route = { handle: 'do', agent: active[0], why: '' };
+        this.changed();
+        p.note = `${this.ctx.labels[active[0]] ?? active[0]} does it in the project`;
+        return;
+      }
       if (mayTalk && asBool(read?.only_talk ?? read?.discussion) === true) {
         // Asked to talk it over: the agents do that from the start, instead of each building alone first.
         this.talking = true;
@@ -2195,7 +2523,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     await this.phase('ask', 1, async (p) => {
       const dir = this.sandboxes.get(judge.id)!;
       const result = await this.turn(judge.id, 'ask', 'sorting the agents\' questions', triagePrompt(this.ctx, this.raised, this.ready('proposal')), dir, true);
-      await discardChanges(dir);
+      await this.putBack(dir);
       if (!result.ok) {
         p.note = `the judge could not sort the questions: ${result.error ?? ''}`;
         this.setAgent(judge.id, 'idle', '');
@@ -2215,6 +2543,303 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       }
       await this.askUser('merge', questions);
     });
+  }
+
+  // ------------------------------------------------------- working together
+
+  /**
+   * The agents make one result, at the same time, in one folder. They settle between them who does
+   * what, work, look at each other's work and close it together. Then the tests run and the judge
+   * looks at it as the user would; what is missing goes back to the same people, a few times at most.
+   */
+  private async workTogether(): Promise<void> {
+    const dir = this.common;
+    const ids = this.contestants.map((a) => a.id).filter((id) => this.sandboxes.has(id));
+    if (!dir || !ids.length) throw new Error('The project could not be opened for the agents.');
+    const result: Candidate = {
+      id: 'team', author: ids.includes(this.config.lead) ? this.config.lead : ids[0], by: [...ids], kind: 'proposal', round: 0, status: 'building', sandbox: dir,
+      summary: '', changedFiles: [], insertions: 0, deletions: 0,
+    };
+    this.state.candidates.push(result);
+    const crew = (this.crew = { ids: [...ids], lead: result.author, result, reports: new Map<string, string>(), busy: new Set<string>(), out: new Set<string>(), tasks: [] as Promise<void>[], open: false, round: 0, error: undefined as unknown });
+    this.changed();
+    let points: string[] = [];
+    let from = '';
+    for (let round = 0; ; round++) {
+      const left = this.config.maxRounds - round;
+      crew.round = round;
+      await this.phase('propose', round, async (p) => {
+        await this.atOneDesk((id) => (round === 0 ? togetherPrompt(this.ctx, id, crew) : againPrompt(this.ctx, id, crew, points, from)));
+        const said = (this.state.chat ?? []).filter((m) => m.t >= p.startedAt).length;
+        if (said) p.note = `${said} message${said === 1 ? '' : 's'} between them`;
+      });
+      const report = crew.reports.get(crew.lead) ?? [...crew.reports.values()].at(-1);
+      if (report === undefined) {
+        if (round === 0) throw new Error(`No agent could finish its work. ${ids.map((id) => this.agentState(id).activity).filter(Boolean).join(' ')}`);
+        this.log('warn', 'The agents could not take the result up again, so it stands as it was.');
+      }
+      try {
+        await this.capture(result, { ok: true, text: report ?? result.summary }, `the team's result${round ? `, round ${round + 1}` : ''}`);
+      } catch (e) {
+        result.status = 'failed';
+        result.error = (e as Error).message;
+        throw e;
+      }
+      this.changed();
+      if (this.solving && this.config.test.command) {
+        await this.testAll([result], round);
+        const t = result.test;
+        const failed = t ? t.cases.filter((c) => !c.pass).map((c) => c.id) : [];
+        if (t && t.passed < t.total && left > 0 && report !== undefined) {
+          points = [`\`${this.config.test.command}\` passes ${t.passed} of ${t.total}. Failing: ${failed.slice(0, 20).join(', ') || 'see the output'}. The whole output is in ${t.logFile}. A case that failed before your change too is not yours: say so in the report.`];
+          from = 'The tests do not all pass.';
+          (this.state.checks ??= []).push({ t: Date.now(), round, by: 'tests', accept: false, points });
+          this.putUp('tests', [`Make the tests pass: ${t.passed} of ${t.total} do`]);
+          this.changed();
+          continue;
+        }
+      }
+      // Picking by hand: the user looks at it, not the judge.
+      if (this.solving && this.config.apply === 'manual') {
+        this.skip('judge', 0, 'you look at the result yourself');
+        return;
+      }
+      const back = await this.accept(result, round, report === undefined ? 0 : left, points);
+      if (!back.length) return;
+      points = back;
+      this.putUp(this.judge!.id, back);
+      from = `${this.ctx.labels[this.judge!.id] ?? 'The judge'} looked at it for the user and is not content yet.`;
+    }
+  }
+
+  /** The judge looks at the team's result where it was made. What it sends back; nothing when the result stands (and the verdict is in). */
+  private async accept(c: Candidate, round: number, left: number, before: string[]): Promise<string[]> {
+    const judge = this.judge;
+    const plain = (reasons: string): Verdict => ({ winner: c.id, decidedBy: 'only-candidate', consensus: true, reasons, risks: [], followups: [] });
+    if (!judge || !this.sandboxes.has(judge.id)) {
+      this.skip('judge', round, 'no judge: the agents checked it themselves');
+      this.state.verdict = plain('');
+      this.changed();
+      return [];
+    }
+    return this.phase('judge', round, async (p) => {
+      const r = await this.turn(judge.id, 'judge', 'checking the result', acceptPrompt(this.ctx, c, { left, before: before.length ? before : undefined }), c.sandbox, true);
+      await this.putBack(c.sandbox).catch(() => false);
+      const j = r.ok ? extractJson(r.text) : undefined;
+      const accept = asBool(j?.accept);
+      if (!j || accept === undefined) {
+        p.note = r.ok ? 'the judge gave no clear answer; the result stands' : `the judge could not be asked: ${r.error ?? ''}`;
+        this.setAgent(judge.id, 'idle', '');
+        this.state.verdict = plain('');
+        return [];
+      }
+      const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+      const points = asStringList(j.fix).filter((x) => x.trim());
+      (this.state.checks ??= []).push({ t: Date.now(), round, by: judge.id, accept, points: accept ? [] : points, reasons: str(j.reasons) || undefined });
+      if (!accept && points.length && left > 0) {
+        p.note = `sent back: ${points.length} point${points.length === 1 ? '' : 's'}`;
+        this.stream(judge.id, 'info', `Sent it back: ${points.join(' / ')}`);
+        this.changed();
+        return points;
+      }
+      const confidence = typeof j.confidence === 'number' && j.confidence >= 0 && j.confidence <= 1 ? j.confidence : undefined;
+      this.state.verdict = {
+        winner: c.id, decidedBy: 'judge', consensus: true, confidence, reasons: str(j.reasons) || withoutJson(r.text).trim(),
+        risks: [...(accept ? [] : points), ...asStringList(j.risks)], followups: asStringList(j.followups),
+      };
+      this.state.after = str(j.after) || undefined;
+      p.note = accept ? 'accepted' : 'taken as it is, with what is still open named';
+      return [];
+    });
+  }
+
+  /** What came back is on the board too, for whoever takes it. The agents read it in their next prompt, so nobody is told twice. */
+  private putUp(by: string, points: string[]): void {
+    if (!this.together) return;
+    for (const point of points) {
+      const short = /^(.{12,110}?)[.;:](?:\s|$)/.exec(point)?.[1] ?? (point.length > 110 ? `${point.slice(0, 107).replace(/\s+\S*$/, '')}…` : point);
+      const m = post(this.chatDir, { from: by, to: 'all', text: short === point ? '' : point, card: { op: 'put', title: short } });
+      for (const a of this.team) markSeen(this.chatDir, a.id, [m.id]);
+      this.quiet.add(m.id);
+    }
+    this.readChat();
+  }
+
+  /** The user puts up a card themselves: whoever suits it best picks it up. */
+  putCard(title: string): boolean {
+    const text = title.replace(/\s+/g, ' ').trim();
+    if (!text || !this.crew?.open || this.state.status !== 'running') return false;
+    post(this.chatDir, { from: 'user', to: 'all', text: '', card: { op: 'put', title: text.slice(0, 300) } });
+    this.readChat();
+    return true;
+  }
+
+  /** Everyone at work in the one folder, until nobody is busy and nobody has anything left to answer. */
+  private async atOneDesk(opening: (id: string) => string): Promise<void> {
+    const crew = this.crew!;
+    const dir = this.common!;
+    await openTogether(dir);
+    crew.open = true;
+    const apart = this.shareMinds();
+    crew.tasks = this.contestants.filter((a) => crew.ids.includes(a.id) && !crew.out.has(a.id)).map((a) => this.member(a, () => opening(a.id)));
+    try {
+      // Whoever is called in meanwhile adds a task of its own.
+      for (let n = 0; n < crew.tasks.length; n++) await crew.tasks[n];
+    } finally {
+      crew.open = false;
+      apart();
+      for (const id of crew.ids) this.standby.delete(id);
+      await closeTogether(dir);
+    }
+    if (crew.error) throw crew.error;
+  }
+
+  /**
+   * While they work, what goes through one agent's mind reaches the others as it happens, so that
+   * one who sees it go wrong, or knows what it is looking for, can step in (`guide`) before it is
+   * done rather than after. Only between two that are both in the middle of a step, only when there
+   * is something new, and at most about once a minute each.
+   */
+  private shareMinds(): () => void {
+    const crew = this.crew!;
+    const upTo = new Map<string, number>();
+    const last = new Map<string, number>();
+    const began = Date.now();
+    const timer = setInterval(() => {
+      if (!this.config.minds || this.aborter.signal.aborted) return;
+      for (const to of crew.ids) {
+        const put = this.live.get(to);
+        if (!put || !crew.busy.has(to) || Date.now() - (last.get(to) ?? began) < Arena.mindEveryMs) continue;
+        const minds: { from: string; text: string; t: number }[] = [];
+        for (const from of crew.ids) {
+          if (from === to || !crew.busy.has(from)) continue;
+          const since = upTo.get(`${to}\n${from}`) ?? 0;
+          const fresh = (this.recent.get(from) ?? []).filter((i) => i.t > since && (i.kind === 'thinking' || i.kind === 'text'));
+          const text = fresh.slice(-4).map((i) => withoutJson(i.text).replace(/[*#]+/g, '').replace(/\s+/g, ' ').trim()).filter((x) => x.length > 30).join('\n');
+          // The end of a thought is where it has got to.
+          if (text) minds.push({ from, text: text.length > 900 ? `…${text.slice(-900).replace(/^\S*\s/, '')}` : text, t: fresh[fresh.length - 1].t });
+        }
+        if (!minds.length || !put(mindPrompt(this.ctx, minds), true)) continue;
+        last.set(to, Date.now());
+        for (const m of minds) {
+          upTo.set(`${to}\n${m.from}`, m.t);
+          this.push(to, { t: Date.now(), kind: 'mind', text: m.text, from: m.from });
+        }
+      }
+    }, Math.min(2000, Math.max(50, Arena.mindEveryMs / 4)));
+    timer.unref();
+    return () => clearInterval(timer);
+  }
+
+  /** What was said to someone who is being called in, and what it finds on the desk. */
+  private async joining(id: string): Promise<string> {
+    const heard = unheard(this.chatDir, id);
+    markSeen(this.chatDir, id, heard.map((m) => m.id));
+    const files = (await peek(this.common!).catch(() => ({ files: [], more: 0 }))).files.map((f) => f.rel);
+    return joinPrompt(this.ctx, id, this.crew!, this.heardLines(heard) || '(You were asked to join in.)', files);
+  }
+
+  private heardLines(heard: ChatMessage[]): string {
+    const name = (m: string): string => (m === 'user' ? 'The user' : (this.ctx.labels[m] ?? m));
+    const all = readChat(this.chatDir);
+    return heard.map((m) => `${name(m.from)}${m.to === 'all' ? ' (to everyone)' : ''}: ${spoken(m, all)}`).join('\n\n');
+  }
+
+  /** One agent at the desk: its own long turn, then a short one each time a teammate or the user needs it again. */
+  private async member(a: AgentConfig, opening: () => string | Promise<string>): Promise<void> {
+    const crew = this.crew!;
+    const dir = this.common!;
+    const id = a.id;
+    const edits = !this.solving;
+    crew.busy.add(id);
+    try {
+      const prompt = await opening();
+      let r = await this.turn(id, 'propose', crew.round ? 'taking it up again' : 'working on it with the others', prompt, dir, edits);
+      for (let notes = await this.untilUsable(a, crew.busy); notes; notes = await this.untilUsable(a, crew.busy)) {
+        r = await this.turn(id, 'propose', 'carrying on after its limit', afterLimitPrompt(prompt, notes.length ? Arena.noteLines(notes) : '', this.solving), dir, edits);
+        if (r.ok) break;
+      }
+      if (!r.ok) return this.leaves(id, r.error ?? 'unknown error');
+      this.alive.add(id);
+      crew.reports.set(id, r.text);
+      crew.busy.delete(id);
+      this.restsNow(id, r.text);
+      const said: UserNote[] = [];
+      this.standby.set(id, said);
+      const answers = (n: UserNote): boolean => n.waiting?.includes(id) === true || n.replies?.some((x) => x.by === id) === true;
+      let wakes = 0;
+      for (;;) {
+        this.check();
+        const notes = [...said.splice(0), ...this.notesFor(id, true).filter((n) => !answers(n))];
+        const heard = notes.length || this.callsFor(id) ? this.unheardBy(id, notes.length ? 0 : Arena.wakeAfterMs) : [];
+        if ((notes.length || heard.length) && wakes++ < Arena.wakeLimit) {
+          crew.busy.add(id);
+          for (const n of notes) if (!n.seenBy.includes(id)) n.seenBy.push(id);
+          const back = await this.turn(id, 'propose', notes.length ? 'taking in your message' : 'back at it', wakePrompt(this.ctx, id, crew, this.heardLines(heard), notes.length ? Arena.noteLines(notes) : ''), dir, edits);
+          if (back.ok) {
+            const stands = /^\s*[`*]*@stands\b/i.test(back.text);
+            if (!stands) crew.reports.set(id, back.text);
+            crew.busy.delete(id);
+            this.restsNow(id, stands ? '' : back.text);
+          } else {
+            this.setAgent(id, 'idle', '');
+            this.stream(id, 'error', `Could not take that in (${back.error ?? 'no reply'}); its work stands as it was.`);
+          }
+          crew.busy.delete(id);
+          continue;
+        }
+        const judge = this.judge?.id;
+        const open = this.state.notes.some((n) => !n.inTalk && n.waiting?.some((x) => x === judge || (!n.ask && this.standby.has(x))));
+        // Something just said to someone at the desk: it is about to be called back, and may need the others.
+        const spoken = wakes < Arena.wakeLimit && crew.ids.some((x) => !crew.out.has(x) && this.callsFor(x));
+        if (!crew.busy.size && !open && !spoken) break;
+        await new Promise((next) => setTimeout(next, 100));
+      }
+    } catch (e) {
+      crew.error ??= e;
+    } finally {
+      crew.busy.delete(id);
+      this.standby.delete(id);
+    }
+  }
+
+  /** An agent has nothing more to do for now: whoever is still at work, or waiting for it, hears so with its last words. */
+  private restsNow(id: string, text: string): void {
+    const crew = this.crew!;
+    const last = text.trim();
+    for (const to of crew.ids) {
+      if (to === id || !crew.busy.has(to)) continue;
+      this.live.get(to)?.(`[${this.ctx.labels[id] ?? id} has nothing more to do for now${last ? ' and closed with this' : ''}]${last ? `\n\n${last.length > 1500 ? last.slice(0, 1500) + ' …' : last}` : ''}\n\n(It is called back when you say something to it.)`);
+    }
+  }
+
+  /**
+   * Whether something said to an agent that has finished is worth calling it back for. What came of
+   * a card, or a yes to one, can wait until it is called for something else; whoever closes the work hears it.
+   */
+  private callsFor(id: string): boolean {
+    return unheard(this.chatDir, id).some((m) => !m.card || (m.card.op !== 'for' && (m.card.op !== 'done' && m.card.op !== 'drop' || this.crew?.lead === id)));
+  }
+
+  /** An agent cannot go on: the others hear it at once and take over its part. */
+  private leaves(id: string, why: string): void {
+    const crew = this.crew!;
+    crew.out.add(id);
+    this.alive.delete(id);
+    const rest = crew.ids.filter((x) => !crew.out.has(x));
+    const name = this.ctx.labels[id] ?? id;
+    this.stream(id, 'error', `Had to stop: ${why}`);
+    this.log('warn', `${name} had to stop (${why.trim()}).${rest.length ? ' The others take over its part.' : ''}`);
+    for (const c of cardsOf(readChat(this.chatDir))) if (c.status === 'taken' && c.who === id) post(this.chatDir, { from: id, to: 'all', text: '', card: { op: 'free', n: c.n } });
+    if (!rest.length) return;
+    if (crew.lead === id) {
+      crew.lead = rest[0];
+      crew.result.author = rest[0];
+    }
+    for (const to of rest) {
+      post(this.chatDir, { from: id, to, text: `(${name} had to stop: ${why.trim()}. Its files are in the folder. Take over what it was on.${crew.lead === to ? ' You write the report to the user.' : ''})` });
+    }
+    this.readChat();
   }
 
   private async propose(): Promise<void> {
@@ -2345,10 +2970,10 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
   }
 
   /** Messages on the agents' line that `id` has not heard, once the newest is a few seconds old; they count as heard from here. */
-  private unheardBy(id: string): ChatMessage[] {
+  private unheardBy(id: string, after = Arena.hearAfterMs): ChatMessage[] {
     if (!this.ctx.liveTalk) return [];
     const list = unheard(this.chatDir, id);
-    if (!list.length || Date.now() - list[list.length - 1].t < Arena.hearAfterMs) return [];
+    if (!list.length || Date.now() - list[list.length - 1].t < after) return [];
     markSeen(this.chatDir, id, list.map((m) => m.id));
     return list;
   }
@@ -2391,7 +3016,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     const result = await this.turn(id, 'propose', 'reworking its result for your message', reworkPrompt(prompt, heard ?? Arena.noteLines(notes), this.solving), c.sandbox, !this.solving);
     if (!result.ok) {
       // What a failed turn left in the folder is not part of the result that stands.
-      if (this.solving) await discardChanges(c.sandbox).catch(() => false);
+      if (this.solving) await this.putBack(c.sandbox).catch(() => false);
       this.setAgent(id, 'idle', '');
       return stands(result.error ?? 'no reply');
     }
@@ -2436,7 +3061,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       signal: this.aborter.signal,
     });
     // Whatever the tests wrote into the copy is not part of anyone's solution.
-    await discardChanges(c.sandbox);
+    await this.putBack(c.sandbox);
     const failed = c.test.cases.filter((k) => !k.pass).map((k) => k.id);
     this.stream(
       c.author,
@@ -2457,7 +3082,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           const others = all.filter((c) => c.author !== id);
           const dir = this.sandboxes.get(id)!;
           const result = await this.turn(id, 'review', 'reviewing the others', reviewPrompt(this.ctx, id, own, others, all), dir, true);
-          if (await discardChanges(dir)) this.stream(id, 'info', 'Files changed during the review were restored.');
+          if (await this.putBack(dir)) this.stream(id, 'info', 'Files changed during the review were restored.');
           if (!result.ok) return;
           const j = extractJson(result.text);
           const best = j?.best;
@@ -2518,7 +3143,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       const how = { settled: 'nobody had more to add', limit: 'it reached the number of messages allowed', user: 'the user closed it', judge: 'you closed it' }[this.state.talkEnd?.how ?? 'settled'];
       const clean = !this.borrowed.has(judge.id) || !(await hasChanges(dir));
       const result = await this.turn(judge.id, 'plan', 'summing up the discussion', outcomePrompt(this.ctx, { speakers, thread: said, how }), dir, true);
-      if (clean) await discardChanges(dir);
+      if (clean) await this.putBack(dir);
       if (!result.ok) {
         p.note = `the judge could not sum it up: ${result.error ?? ''}`;
         this.log('warn', `The judge could not sum up the discussion (${result.error ?? 'no reply'}). The conversation itself is complete.`);
@@ -2599,7 +3224,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
         const clean = !this.borrowed.has(id) || !(await hasChanges(dir));
         const prompt = talkPrompt(this.ctx, id, { speakers: here, thread: talk.slice(0, shown), seen, left: o.limit - said() - 1, reviews, onTopic: o.onTopic });
         const result = await this.turn(id, 'review', 'talking with the others', prompt, dir, true);
-        if (clean && (await discardChanges(dir))) this.stream(id, 'info', 'Files changed during the discussion were restored.');
+        if (clean && (await this.putBack(dir))) this.stream(id, 'info', 'Files changed during the discussion were restored.');
         heard.set(id, shown);
         if (!result.ok) {
           here.splice(here.indexOf(id), 1);
@@ -2666,7 +3291,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     if (!judge || !dir) return undefined;
     const clean = !this.borrowed.has(judge.id) || !(await hasChanges(dir));
     const result = await this.turn(judge.id, 'ask', 'following the discussion', moderatePrompt(this.ctx, { speakers: here, thread: this.state.talk!, left, onTopic }), dir, true);
-    if (clean) await discardChanges(dir);
+    if (clean) await this.putBack(dir);
     if (!result.ok) {
       // A judge that cannot be asked must not end the conversation: it goes on by the usual order.
       this.setAgent(judge.id, 'idle', '');
@@ -2747,7 +3372,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       const decided = await this.phase('plan', 0, async (p) => {
         const dir = this.sandboxes.get(judge.id)!;
         const result = await this.turn(judge.id, 'plan', 'deciding whether to merge, and who does it', planPrompt(this.ctx, proposals, this.state.reviews, [...this.alive]), dir, true);
-        await discardChanges(dir);
+        await this.putBack(dir);
         const j = result.ok ? extractJson(result.text) : undefined;
         const merge = asBool(j?.merge);
         if (!j || merge === undefined) {
@@ -2810,7 +3435,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
         if (merged.status !== 'ready') {
           p.status = 'failed';
           p.note = merged.error;
-          if (this.solving) await discardChanges(leadDir);
+          if (this.solving) await this.putBack(leadDir);
         }
         this.changed();
         return merged.status === 'ready';
@@ -2829,7 +3454,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           voters.map(async (id) => {
             const dir = this.sandboxes.get(id)!;
             const result = await this.turn(id, 'vote', `voting on ${merged.id}`, votePrompt(this.ctx, id, merged, this.ready(), lost), dir, true);
-            await discardChanges(dir);
+            await this.putBack(dir);
             if (!result.ok) return;
             const j = extractJson(result.text) ?? {};
             const blocking = asStringList(j.blocking);
@@ -2873,7 +3498,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     if (!dir) return;
     await this.phase('writeup', 0, async (p) => {
       const result = await this.turn(writer, 'writeup', 'writing the commit message and PR text', writeupPrompt(this.ctx, winner, this.state.verdict!), dir, true);
-      await discardChanges(dir);
+      await this.putBack(dir);
       const j = result.ok ? extractJson(result.text) : undefined;
       const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
       if (!j || !text(j.commit_message) || !text(j.pr_title)) {
@@ -2886,7 +3511,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       }
       this.state.writeup = {
         by: writer, model: this.agentState(writer).using ?? this.agentState(writer).model, candidateId: winner.id,
-        commit: text(j.commit_message), title: text(j.pr_title), body: text(j.pr_body),
+        commit: withoutCredit(text(j.commit_message)), title: text(j.pr_title), body: withoutCredit(text(j.pr_body)),
       };
       fs.writeFileSync(path.join(this.state.runDir, 'writeup.md'), `# Commit message\n\n${this.state.writeup.commit}\n\n# Pull request title\n\n${this.state.writeup.title}\n\n# Pull request text\n\n${this.state.writeup.body}\n`);
     });
@@ -2904,7 +3529,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     try {
       const made = await resultBranch({
         workspace: this.state.workspace, sandbox: winner.sandbox, patchFile: winner.patchFile, message,
-        name: 'arena/' + branchSlug(message.split('\n')[0], this.state.id),
+        name: this.state.start?.name ?? 'arena/' + branchSlug(message.split('\n')[0], this.state.id), start: this.state.start,
       });
       if ('skipped' in made) {
         this.log('info', `The result was not put on a branch: ${made.skipped}.`);
@@ -2940,7 +3565,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       await Promise.all(voters.map(async (id) => {
         const dir = this.sandboxes.get(id)!;
         const result = await this.turn(id, 'vote', 'ranking every result', rankPrompt(this.ctx, id, candidates), dir, true);
-        if (await discardChanges(dir)) this.stream(id, 'info', 'Files changed while ranking were restored.');
+        if (await this.putBack(dir)) this.stream(id, 'info', 'Files changed while ranking were restored.');
         if (!result.ok) return;
         const j = extractJson(result.text);
         const order = [...new Set(asStringList(j?.ranking).filter((x) => ids.has(x)))];
@@ -3002,7 +3627,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       const own = [...candidates].reverse().find((c) => c.kind === 'merged' && c.author === judge.id)?.id;
       const prompt = judgePrompt(this.ctx, { candidates, reviews: this.state.reviews, votes: this.state.votes, consensus: this.consensus, own, rankings: this.state.rankings, peerPick: this.state.peerPick });
       const result = await this.turn(judge.id, 'judge', 'judging', prompt, judgeDir, true);
-      await discardChanges(judgeDir);
+      await this.putBack(judgeDir);
       const j = result.ok ? extractJson(result.text) : undefined;
       const winner = typeof j?.winner === 'string' ? candidates.find((c) => c.id === j.winner) : undefined;
       if (!j || !winner) {
@@ -3027,6 +3652,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
         risks: asStringList(j.risks),
         followups: asStringList(j.followups),
       };
+      this.state.after = typeof j.after === 'string' && j.after.trim() ? j.after.trim() : undefined;
     });
   }
 }

@@ -10,6 +10,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   judge: undefined,
   ask: 'always',
   mode: 'solve',
+  style: 'together',
   maxRounds: 2,
   discussion: 'unlimited',
   talkLimit: 0,
@@ -18,6 +19,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   grace: 0,
   peerVote: true,
   liveTalk: true,
+  minds: true,
   subagents: true,
   lead: 'auto',
   routing: { ...DEFAULT_ROUTING },
@@ -34,6 +36,8 @@ export const SAMPLE_CONFIG = {
   '//': 'Every key is optional. Leave "agents" out to use every agent tool found on this machine; the panel lets you pick models per run.',
   ask: 'always',
   mode: 'solve',
+  '// style': 'together (default): the agents work on one result at the same time, in one folder, sharing the work and talking as they go; the judge checks it. compete: each builds its own, they review each other, and the best wins or is combined. discussion, watch, grace, peerVote and lead matter only when they compete.',
+  style: 'together',
   maxRounds: 2,
   '// discussion': 'After the reviews the agents talk to each other, one at a time. "unlimited": for as long as they have something to settle. A number: at most that many messages each. 0 turns it off.',
   discussion: 'unlimited',
@@ -48,6 +52,8 @@ export const SAMPLE_CONFIG = {
   '// peerVote': 'At the end each agent ranks every finished result, its own included. Without a judge their ranking picks the winner; with one, the judge must say why if it picks another.',
   peerVote: true,
   liveTalk: true,
+  '// minds': 'Working together, each agent hears what goes through its teammates\' minds while they think, about once a minute, and can step in and guide them. A few lines each time.',
+  minds: true,
   '// subagents': 'true (default): an agent may start subagents of its own, as it can when you run it yourself; several at once can use up a plan\'s limit in minutes. false: each seat is one agent.',
   subagents: true,
   '// lead': 'Who writes the common solution: auto (the judge decides whether and who), best, judge, or an agent id.',
@@ -128,6 +134,8 @@ export function resolveConfig(raw: unknown): ArenaConfig {
 
   const mode = r.mode ?? d.mode;
   if (mode !== 'solve' && mode !== 'discuss') throw new Error('"mode" must be "solve" or "discuss"');
+  const style = r.style ?? d.style;
+  if (style !== 'together' && style !== 'compete') throw new Error('"style" must be "together" or "compete"');
   const maxRounds = r.maxRounds ?? d.maxRounds;
   if (typeof maxRounds !== 'number' || !Number.isInteger(maxRounds) || maxRounds < 0 || maxRounds > 10) {
     throw new Error('"maxRounds" must be a whole number from 0 to 10');
@@ -192,13 +200,15 @@ export function resolveConfig(raw: unknown): ArenaConfig {
   if (typeof watchEverySec !== 'number' || !(watchEverySec > 0) || watchEverySec > 86400) throw new Error('"watchEverySec" must be a number of seconds above 0');
   const peerVote = r.peerVote ?? d.peerVote;
   if (typeof peerVote !== 'boolean') throw new Error('"peerVote" must be true or false');
+  const minds = r.minds ?? d.minds;
+  if (typeof minds !== 'boolean') throw new Error('"minds" must be true or false');
   const liveTalk = r.liveTalk ?? d.liveTalk;
   if (typeof liveTalk !== 'boolean') throw new Error('"liveTalk" must be true or false');
   const grace = r.grace ?? d.grace;
   if (typeof grace !== 'number' || !(grace >= 0) || grace > 100) throw new Error('"grace" must be 0 (wait for every agent) or a number up to 100: how many times as long as the first passing result took');
   const subagents = r.subagents ?? d.subagents;
   if (typeof subagents !== 'boolean') throw new Error('"subagents" must be true or false');
-  return { agents: checked, judge, ask, mode, maxRounds, discussion, talkLimit, watch, watchEverySec, grace, peerVote, liveTalk, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
+  return { agents: checked, judge, ask, mode, style, maxRounds, discussion, talkLimit, watch, watchEverySec, grace, peerVote, liveTalk, minds, subagents, lead, routing, writeup, branch, apply, test, sandbox, limits };
 }
 
 /** Read `<workspace>/.arena.json`; a missing file means defaults. */

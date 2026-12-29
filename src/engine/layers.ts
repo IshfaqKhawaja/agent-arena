@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { run, tail, type RunOpts, type RunResult } from './proc';
@@ -127,8 +128,73 @@ function view(dir: string, s: Shared, kind: 'work' | 'base', harness = false, ke
   return { args, done };
 }
 
+/** Views kept open for several agents at once: by sandbox folder, how a command gets into it. */
+const held = new Map<string, { enter: string[]; close: () => Promise<void> }>();
+
+/** How a process enters the view that `pid` is in, landing in `at` as that view shows it. */
+const entering = (pid: number, at: string): string[] =>
+  // --wdns and not --wd: the folder is looked up once inside. Looked up outside it would be the real project.
+  ['-t', String(pid), '-U', '-m', '--preserve-credentials', `--wdns=${at}`, 'setpriv', '--pdeathsig', 'KILL', '--'];
+
+/** Start a process that keeps a view open, and wait until the view is there. It ends when its input does. */
+function keeper(args: string[], cwd: string): Promise<{ pid: number; close: () => Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const at = args.indexOf('--dev-bind');
+    const child = spawn('bwrap', [...args.slice(0, at), '--info-fd', '3', ...args.slice(at), '/bin/sh', '-c', 'echo in; exec cat >/dev/null'], {
+      cwd, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+    });
+    let info = '';
+    let ready = false;
+    let err = '';
+    const gone = new Promise<void>((done) => child.once('close', () => done()));
+    const settle = (): void => {
+      const pid = Number(/"child-pid":\s*(\d+)/.exec(info)?.[1]);
+      if (!ready || !pid) return;
+      clearTimeout(timer);
+      resolve({ pid, close: async () => { child.stdin?.end(); await gone; } });
+    };
+    const fail = (why: string): void => {
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      reject(new Error(why));
+    };
+    const timer = setTimeout(() => fail('the shared view did not open in time'), 20_000);
+    child.once('error', (e) => fail(e.message));
+    child.once('exit', () => fail(`the shared view could not be opened: ${err.trim() || 'it ended at once'}`));
+    child.stdin?.on('error', () => undefined);
+    child.stderr?.on('data', (d: Buffer) => { err = (err + d).slice(-500); });
+    child.stdout?.on('data', () => { ready = true; settle(); });
+    (child.stdio[3] as NodeJS.ReadableStream).on('data', (d: Buffer) => { info += d; settle(); });
+  });
+}
+
+/**
+ * Keep one view of the sandbox open, so that every command started in it from now on, by whichever
+ * agent, is in the same view: a file one agent saves is there for the others at once. Two views
+ * opened on the same layers would each keep their own idea of what is in them.
+ */
+export async function holdView(dir: string, s: Shared): Promise<void> {
+  if (held.has(dir)) return;
+  const k = await keeper(view(dir, s, 'work', false, true).args, dir);
+  held.set(dir, { enter: entering(k.pid, s.workspace), close: k.close });
+}
+
+/** The agents are done in it: what is recorded next is what the layers hold. Jobs they left running keep the view for themselves. */
+export async function releaseView(dir: string): Promise<void> {
+  const h = held.get(dir);
+  held.delete(dir);
+  await h?.close();
+}
+
 /** Run a command in the agent's view of the project. The command sees the project's own path. */
 export async function runInView(dir: string, s: Shared, cmd: string, args: string[], opts: RunOpts = {}): Promise<RunResult> {
+  const open = held.get(dir);
+  if (open) {
+    const what = opts.shell ? ['/bin/sh', '-c', cmd] : [cmd, ...args];
+    const r = await run('nsenter', [...open.enter, ...what], { ...opts, shell: false, cwd: dir });
+    if (!opts.shell && r.code === 127 && /^setpriv: failed to execute/m.test(r.stderr)) return { ...r, code: null, error: tail(r.stderr, 300).trim() };
+    return r;
+  }
   const v = view(dir, s, 'work', false, opts.keepJobs === true);
   const inner = opts.shell ? ['/bin/sh', '-c', cmd] : [cmd, ...args];
   const r = await run('bwrap', [...v.args, ...inner], { ...opts, shell: false, cwd: dir });
@@ -208,6 +274,30 @@ export async function layersWork(workspace: string, root: string): Promise<strin
   } catch (e) {
     return (e as Error).message;
   } finally {
+    await wipe(probe).catch(() => undefined);
+  }
+}
+
+/**
+ * Whether several agents can work in one view at the same time, tried on folders made for the trial:
+ * a second process must see what the first wrote, and nothing may reach what lies underneath.
+ */
+export async function sharedViewWorks(root: string): Promise<boolean> {
+  if (process.platform !== 'linux') return false;
+  const probe = path.join(root, `.probe-team-${process.pid}-${Date.now().toString(36)}`);
+  const [low, up, work] = ['low', 'up', 'work'].map((n) => path.join(probe, n));
+  let k: Awaited<ReturnType<typeof keeper>> | undefined;
+  try {
+    for (const d of [low, up, work]) fs.mkdirSync(d, { recursive: true });
+    k = await keeper(['--dev-bind', '/', '/', '--overlay-src', low, '--overlay', up, work, low, '--chdir', low, '--die-with-parent', '--'], probe);
+    const inside = (script: string): Promise<RunResult> => run('nsenter', [...entering(k!.pid, low), '/bin/sh', '-c', script], { cwd: probe, timeoutMs: 10_000 });
+    const wrote = await inside('echo one > a && echo ok');
+    const read = await inside('cat a');
+    return wrote.code === 0 && read.stdout.trim() === 'one' && !fs.existsSync(path.join(low, 'a')) && fs.existsSync(path.join(up, 'a'));
+  } catch {
+    return false;
+  } finally {
+    await k?.close().catch(() => undefined);
     await wipe(probe).catch(() => undefined);
   }
 }

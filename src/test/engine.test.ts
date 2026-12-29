@@ -8,15 +8,19 @@ import {
   Arena, agentFor, applyToWorkspace, autoRoster, fileAt, forgetCodexProjects, isShared, removeSandboxes, resolveConfig, resultBranch, shareable,
   type Agent, type AgentConfig, type ArenaEvent, type Provider, type RunState, type TurnRequest, type TurnResult,
 } from '../engine';
-import { createSandbox, discardChanges, folderOf, hasChanges, markBase, runIn, snapshot } from '../engine/sandbox';
+import { closeTogether, createSandbox, discardChanges, folderOf, hasChanges, markBase, openTogether, runIn, snapshot } from '../engine/sandbox';
 import { createAgent } from '../engine/agents';
+import { withoutCredit } from '../engine/arena';
+import { refusal } from '../engine/agents/claude';
+import { readClaudeOffers } from '../engine/detect';
+import { sharedViewWorks } from '../engine/layers';
 import { extractJson } from '../engine/json';
 import { allRunRoots, carryOnCopies, moveRuns, projectRuns } from '../engine/store';
-import { limitReached, modelLimit, modelRefused } from '../engine/routing';
+import { CLAUDE_NAMES, DEFAULT_ROUTING, chooseFor, limitReached, modelLimit, modelRefused, tiersFor } from '../engine/routing';
 import { knownLimits, rememberLimit, resetOf } from '../engine/limits';
 import { busyRoots, pruneCopies } from '../engine/prune';
 import { calledSkills, installedSkills, withSkills } from '../engine/skills';
-import { post, readChat, unheard } from '../engine/talkserver';
+import { cardsOf, glance, markSeen, nudge, post, readChat, unheard } from '../engine/talkserver';
 import { casesFromJson, casesFromJunit } from '../engine/tests';
 
 const CALC = `exports.add = (a, b) => a - b;\nexports.sub = (a, b) => a + b;\nexports.mul = (a, b) => a + b;\n`;
@@ -59,7 +63,7 @@ function phaseOf(prompt: string): Phase {
   if (prompt.startsWith('A change to this project is finished')) return 'writeup';
   if (prompt.includes('The user has sent a follow-up')) return 'route';
   if (prompt.includes('Decide whether a common')) return 'plan';
-  if (prompt.includes('decide whether the user must be asked anything')) return 'intake';
+  if (/decide whether the user must be asked anything|First understand what is being asked\. Then say how you read it|Before they start, say how you read it/.test(prompt)) return 'intake';
   if (prompt.includes('You decide what the user is actually asked')) return 'triage';
   if (prompt.includes('you are moderating a conversation')) return 'moderate';
   if (prompt.includes('Sum it up for the user')) return 'summary';
@@ -109,6 +113,8 @@ function runsDir(): string {
 const base = {
   agents: [{ id: 'a', type: 'custom', command: 'x' }, { id: 'b', type: 'custom', command: 'x' }],
   judge: { id: 'judge', type: 'custom', command: 'x' },
+  // Each builds its own and they compare: the tests of working together say so themselves.
+  style: 'compete',
   test: { command: 'node check.js' },
   limits: { retries: 0 },
   lead: 'best',
@@ -615,7 +621,8 @@ test('an agent with no session to resume gets the whole task again along with th
 function fakeCli(lines: unknown[]): string {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-cli-')), 'tool');
   const out = lines.map((l) => JSON.stringify(l)).join('\n');
-  fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.once('data', () => { process.stdout.write(${JSON.stringify(out + '\n')}); });\n`);
+  // As a Codex from before it had an app server: it does not know the command and ends.
+  fs.writeFileSync(file, `#!/usr/bin/env node\nif (process.argv[2] === 'app-server') process.exit(2);\nprocess.stdin.resume();\nprocess.stdin.once('data', () => { process.stdout.write(${JSON.stringify(out + '\n')}); });\n`);
   fs.chmodSync(file, 0o755);
   return file;
 }
@@ -1128,7 +1135,7 @@ test('a step\'s model and effort reach the command line of each tool', async () 
     const reply = shape === 'claude'
       ? `JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: process.argv.slice(2).join(' '), session_id: 's' })`
       : `JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: process.argv.slice(2).join(' ') } })`;
-    fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.once('data', () => { process.stdout.write(${reply} + '\\n'); });\n`);
+    fs.writeFileSync(file, `#!/usr/bin/env node\nif (process.argv[2] === 'app-server') process.exit(2);\nprocess.stdin.resume();\nprocess.stdin.once('data', () => { process.stdout.write(${reply} + '\\n'); });\n`);
     fs.chmodSync(file, 0o755);
     return file;
   };
@@ -1183,7 +1190,7 @@ test('the winner is put on a new branch by itself; the project\'s files and curr
       assert.equal(sh(req.cwd, 'git', 'rev-parse', 'arena-origin').trim(), head);
       assert.match(sh(req.cwd, 'git', 'log', '--format=%s'), /^arena base\ninit\n$/);
       assert.equal(sh(req.cwd, 'git', 'remote').trim(), '');
-      assert.equal(sh(req.cwd, 'git', 'count-objects', '-v').match(/^count: (\d+)/m)?.[1], '3', 'only the new commit, its tree and notes.txt are stored in the copy');
+      assert.equal(sh(req.cwd, 'git', 'count-objects', '-v').match(/^count: (\d+)/m)?.[1], '4', 'only the new commit, its tree, notes.txt and the commit the start branch holds are stored in the copy');
     })),
   });
   const state = await arena.run();
@@ -1324,7 +1331,7 @@ test('a follow-up the judge gives to one agent is done by that one, with the att
   await removeSandboxes(all.state.sandboxRoot);
 });
 
-test('a follow-up the user sends to one agent, to everyone or to the judge goes there without the judge deciding', async () => {
+test('a follow-up the user sends to one agent, to everyone or to the judge goes there', async () => {
   const run = async (to: string) => {
     const seen: { id: string; phase: Phase; readOnly: boolean }[] = [];
     const prompts: string[] = [];
@@ -1353,7 +1360,7 @@ test('a follow-up the user sends to one agent, to everyone or to the judge goes 
   const one = await run('b');
   assert.equal(one.state.status, 'done', one.state.error);
   assert.deepEqual(one.state.route, { handle: 'one', agent: 'b', why: '', by: 'user' });
-  assert.deepEqual(one.seen.map((s) => `${s.id}:${s.phase}`), ['b:propose', 'judge:judge'], 'the judge is not asked who takes it');
+  assert.deepEqual(one.seen.map((s) => `${s.id}:${s.phase}`), ['judge:route', 'b:propose', 'judge:judge'], 'the judge only says whether it is something to build or something to do');
   assert.deepEqual(fs.readdirSync(one.state.sandboxRoot).sort(), ['b', 'judge'], 'the agent left out got no copy');
   assert.deepEqual(one.state.agents.filter((a) => a.skipped).map((a) => a.id), ['a']);
   await removeSandboxes(one.state.sandboxRoot);
@@ -1642,7 +1649,7 @@ test('a follow-up the judge reads as something to discuss becomes a discussion; 
   assert.deepEqual(order, ['b', 'a'], 'the agent the judge named opens');
   assert.deepEqual(state.talkEnd, { how: 'settled' });
   assert.deepEqual([state.outcome!.text, state.outcome!.act], ['Both say no.', '']);
-  assert.ok(fs.existsSync(path.join(state.sandboxRoot, 'a')), 'with nothing to carry on in, the agents get fresh copies');
+  assert.ok(fs.existsSync(path.join(state.sandboxRoot, 'team')), 'with nothing to carry on in, they read in one copy of the project');
   await removeSandboxes(state.sandboxRoot);
 
   // No judge: nobody moderates and nobody sums up. It stops at the limit.
@@ -2021,7 +2028,7 @@ test('a whole run in the shared folder: two agents, tests, reviews, one common s
   const seat = (id: string): Record<string, unknown> => ({ id, type: 'custom', command: process.execPath, args: [program, id], env: { SEEN: seenFile } });
   const arena = new Arena({
     workspace: ws, runDir, prompt: 'Fix the calculator.',
-    config: resolveConfig({ agents: [seat('a'), seat('b')], judge: null, test: { command: 'node check.js' }, limits: { retries: 0 }, lead: 'best', writeup: false, discussion: 0, maxRounds: 1 }),
+    config: resolveConfig({ style: 'compete', agents: [seat('a'), seat('b')], judge: null, test: { command: 'node check.js' }, limits: { retries: 0 }, lead: 'best', writeup: false, discussion: 0, maxRounds: 1 }),
   });
   const state = await arena.run();
   assert.equal(state.status, 'done', state.error ?? state.agents.map((a) => a.activity).join(' | '));
@@ -2463,7 +2470,7 @@ process.stdin.once('data', () => {
     const lanes: string[] = [];
     const arena = new Arena({
       workspace: makeRepo(), runDir: runsDir(), prompt: 'How many sheep?',
-      config: resolveConfig({ mode: 'discuss', agents: [{ id: 'one', type: 'claude', command: tool }, { id: 'two', type: 'claude', command: tool }], judge: { id: 'judge', type: 'claude', command: tool }, limits: { retries: 0 }, discussion: 0, sandbox: { mode: 'copy' } }),
+      config: resolveConfig({ style: 'compete', mode: 'discuss', agents: [{ id: 'one', type: 'claude', command: tool }, { id: 'two', type: 'claude', command: tool }], judge: { id: 'judge', type: 'claude', command: tool }, limits: { retries: 0 }, discussion: 0, sandbox: { mode: 'copy' } }),
     });
     arena.on('event', (e: ArenaEvent) => {
       if (e.type === 'stream' && /ANTHROPIC_API_KEY/.test(e.item.text)) lanes.push(e.agentId);
@@ -2918,14 +2925,16 @@ test('a plan\'s usage limit is a failed step, not a reply: said once, not tried 
         if (phase === 'propose') fix(req.cwd, 'mul');
         return ok(phase === 'propose' ? 'b first' : json({ best: 'a', approve: true }));
       },
-      judge: () => {
+      judge: (phase) => {
+        // It reads the task at the start, also when nobody is there to answer a question.
+        if (phase === 'intake') return ok('Fix it.\n\n```json\n{"questions": []}\n```');
         throw new Error('the judge runs on the account that is out, so it is not called');
       },
     }, seen),
   });
   const state = await arena.run();
   assert.equal(state.status, 'done', state.error);
-  assert.deepEqual(seen.filter((x) => x.id !== 'b').map((x) => [x.id, x.phase]), [['a', 'propose'], ['a', 'review']], 'one failed call: no second try, and no later step is started on that account');
+  assert.deepEqual(seen.filter((x) => x.id !== 'b').map((x) => [x.id, x.phase]), [['judge', 'intake'], ['a', 'propose'], ['a', 'review']], 'one failed call: no second try, and no later step is started on that account');
   assert.deepEqual(state.log.filter((l) => /used up what the plan allows/.test(l.text)).map((l) => [l.level, l.text]), [
     ['warn', 'a and judge have used up what the plan allows for now (You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)). Nothing more is asked of them until you log in with another account or write to them. The others carry on.'],
   ]);
@@ -3265,7 +3274,7 @@ test('the talk server: one agent says something, the other hears it once', async
     { method: 'tools/call', params: { name: 'say', arguments: { to: 'Codex', message: 'I take the parser; you take the writer?' } } },
     { method: 'tools/call', params: { name: 'say', arguments: { to: 'nobody', message: 'x' } } },
   ]);
-  assert.deepEqual(said[1].result?.tools?.map((t) => t.name), ['say', 'listen']);
+  assert.deepEqual(said[1].result?.tools?.map((t) => t.name), ['say', 'listen', 'look']);
   assert.match(said[2].result?.content?.[0].text ?? '', /^Said to Codex\./);
   assert.match(said[3].result?.content?.[0].text ?? '', /Nobody called "nobody"/);
   assert.deepEqual(readChat(dir).map((m) => [m.from, m.to, m.text]), [['claude', 'codex', 'I take the parser; you take the writer?']]);
@@ -3313,7 +3322,7 @@ test('talk while working: the agents get the line, and a message reaches a worki
   assert.equal(state.status, 'done', state.error);
   assert.deepEqual(talks, { a: 'a', b: 'b' }, 'each agent speaks as itself');
   assert.equal(heard.length, 1);
-  assert.match(heard[0], /\[a says to you, while you both work\]\n\nThe bug is in all three operators\./);
+  assert.match(heard[0], /\[a, to you, just now\]\n\nThe bug is in all three operators\./);
   assert.deepEqual(state.chat?.map((m) => [m.from, m.to]), [['a', 'b']]);
   assert.equal(unheard(chatDir, 'b').length, 0, 'what reached the turn is not heard again by listening');
 
@@ -3836,4 +3845,670 @@ test('a follow-up given to one agent: the user writes to the one left out, and t
   } finally {
     Arena.hearAfterMs = 8000;
   }
+});
+
+// ------------------------------------------------------------- working together
+
+const team = { ...base, style: 'together' };
+const soon = async (what: () => boolean, ms = 8000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!what()) {
+    if (Date.now() > end) throw new Error('waited in vain');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+const accept = (o: object = {}): TurnResult => ok(json({ accept: true, fix: [], reasons: 'The calculator adds, subtracts and multiplies correctly now.', risks: [], followups: [], ...o }));
+
+test('working together: the agents make one result at the same time in one folder, and the judge accepts it', async () => {
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  const prompts: Record<string, string> = {};
+  const folders = new Set<string>();
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig(team),
+    agentFactory: factory({
+      a: async (_p, req) => {
+        prompts.a = req.prompt;
+        folders.add(req.cwd);
+        fix(req.cwd, 'add');
+        fs.writeFileSync(path.join(req.cwd, 'from-a'), '');
+        // Each waits for what the other does meanwhile: neither would end if they took turns.
+        await soon(() => fs.existsSync(path.join(req.cwd, 'from-b')));
+        fs.rmSync(path.join(req.cwd, 'from-b'));
+        return ok('All three operators work now.');
+      },
+      b: async (_p, req) => {
+        prompts.b = req.prompt;
+        folders.add(req.cwd);
+        await soon(() => fs.existsSync(path.join(req.cwd, 'from-a')));
+        fs.rmSync(path.join(req.cwd, 'from-a'));
+        fix(req.cwd, 'sub', 'mul');
+        fs.writeFileSync(path.join(req.cwd, 'from-b'), '');
+        return ok('sub and mul are done.');
+      },
+      judge: (_p, req) => {
+        prompts.judge = req.prompt;
+        assert.match(fs.readFileSync(path.join(req.cwd, 'calc.js'), 'utf8'), /exports\.mul = \(a, b\) => a \* b/, 'the judge checks the result where it was made');
+        fs.writeFileSync(path.join(req.cwd, 'junk'), 'x');
+        return accept({ after: 'Commit it.' });
+      },
+    }, seen),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(state.style, 'together');
+  assert.equal(folders.size, 1, 'one folder for both');
+  assert.deepEqual(seen.map((s) => `${s.id}:${s.phase}`).sort(), ['a:propose', 'b:propose', 'judge:judge'], 'nobody builds a second version, reviews or merges');
+  assert.deepEqual(state.candidates.map((c) => [c.id, c.author, c.by, c.status]), [['team', 'a', ['a', 'b'], 'ready']]);
+  const [c] = state.candidates;
+  assert.equal(c.summary, 'All three operators work now.', 'the one who opened writes the report');
+  assert.deepEqual([c.test?.passed, c.test?.total], [3, 3]);
+  assert.deepEqual(c.changedFiles, ['calc.js']);
+  assert.ok(!fs.existsSync(path.join(c.sandbox, 'junk')), 'what the judge wrote is put back');
+  assert.deepEqual([state.verdict?.winner, state.verdict?.decidedBy], ['team', 'judge']);
+  assert.equal(state.after, 'Commit it.');
+  assert.match(prompts.a, /You and b \(`b`\) are doing this together/);
+  assert.match(prompts.a, /You open:/);
+  assert.match(prompts.b, /a opens with how to split the work/);
+  assert.doesNotMatch(prompts.a, /each on their own|Your result is still your own/);
+});
+
+test('working together: what the tests or the judge find goes back to the same agents', async () => {
+  const again: string[] = [];
+  let looks = 0;
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...team, maxRounds: 2 }),
+    agentFactory: factory({
+      a: (_p, req, n) => {
+        if (n > 1) again.push(req.prompt);
+        fix(req.cwd, ...(n === 1 ? ['add'] : ['sub', 'mul']));
+        if (n === 3) fs.writeFileSync(path.join(req.cwd, 'README.md'), 'How to use it.');
+        return ok(`Report ${n}.`);
+      },
+      b: () => ok('Looked at it.'),
+      judge: () => (++looks === 1 ? ok(json({ accept: false, fix: ['There is no README, which was asked for.'], reasons: 'Not complete.' })) : accept()),
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(again.length, 2);
+  assert.match(again[0], /The tests do not all pass\.[\s\S]*passes 1 of 3\. Failing: sub, mul/);
+  assert.match(again[1], /is not content yet\.[\s\S]*- There is no README/);
+  assert.equal(looks, 2, 'the judge is not asked about a result whose tests fail while it can still go back');
+  assert.deepEqual(state.checks?.map((c) => [c.by, c.accept]), [['tests', false], ['judge', false], ['judge', true]]);
+  assert.equal(state.candidates.length, 1);
+  assert.equal(state.candidates[0].summary, 'Report 3.');
+  assert.deepEqual(state.candidates[0].changedFiles.sort(), ['README.md', 'calc.js']);
+});
+
+test('working together: an agent that had finished is called back when a teammate speaks to it', async () => {
+  let woken = '';
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig(team),
+    agentFactory: factory({
+      a: (_p, req, n) => {
+        if (n === 1) {
+          fix(req.cwd, 'add');
+          return ok('add works.');
+        }
+        woken = req.prompt;
+        fix(req.cwd, 'mul');
+        return ok('All of it works.');
+      },
+      b: async (_p, req) => {
+        fix(req.cwd, 'sub');
+        await new Promise((r) => setTimeout(r, 300));
+        post(req.talk!.args[1], { from: 'b', to: 'a', text: 'mul is still wrong, can you take it?' });
+        return ok('sub works.');
+      },
+      judge: () => accept(),
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.match(woken, /You had finished for the moment\.[\s\S]*b: mul is still wrong, can you take it\?/);
+  assert.equal(state.candidates[0].test?.passed, 3);
+  assert.equal(state.candidates[0].summary, 'All of it works.');
+});
+
+test('working together: a teammate left out of a small follow-up is brought in and builds in the same folder', async () => {
+  let joined = '';
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the rest.', parent: 'earlier-run', context: EARLIER, config: resolveConfig(team),
+    agentFactory: factory({
+      a: async (_p, req) => {
+        assert.match(req.prompt, /b \(`b`\) is free\./);
+        fix(req.cwd, 'add', 'sub');
+        post(req.talk!.args[1], { from: 'a', to: 'b', text: 'Take mul, please.' });
+        await soon(() => fs.readFileSync(path.join(req.cwd, 'calc.js'), 'utf8').includes('a * b'));
+        return ok('Done, both of us.');
+      },
+      b: (_p, req) => {
+        joined = req.prompt;
+        fix(req.cwd, 'mul');
+        return ok('mul is done.');
+      },
+      judge: (phase) => (phase === 'route' ? ok(json({ handle: 'one', agent: 'a', why: 'small' })) : accept()),
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.match(joined, /You are joining in the middle[\s\S]*a: Take mul, please\.[\s\S]*`calc\.js`/);
+  assert.deepEqual(state.candidates.map((c) => [c.id, c.by]), [['team', ['a', 'b']]]);
+  assert.equal(state.candidates[0].test?.passed, 3);
+});
+
+test('working together: when one agent cannot go on, the other hears it and finishes, with the report', async () => {
+  let told = '';
+  const state = await new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig(team),
+    agentFactory: factory({
+      a: () => ({ ok: false, text: '', error: 'crashed' }),
+      b: (_p, req, n) => {
+        if (n === 1) {
+          fix(req.cwd, 'sub', 'mul');
+          return ok('My part is done.');
+        }
+        told = req.prompt;
+        fix(req.cwd, 'add');
+        return ok('All three work.');
+      },
+      judge: () => accept(),
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.match(told, /had to stop: crashed\.[\s\S]*Take over what it was on\. You write the report/);
+  assert.deepEqual([state.candidates[0].author, state.candidates[0].summary, state.candidates[0].test?.passed], ['b', 'All three work.', 3]);
+});
+
+test('a follow-up that asks for something to be done is carried out in the real project, and nothing there is put back', async () => {
+  for (const style of ['together', 'compete']) {
+    const ws = makeRepo();
+    const where: string[] = [];
+    const patch = path.join(runsDir(), 'last.patch');
+    fs.writeFileSync(patch, 'x');
+    const state = await new Arena({
+      workspace: ws, runDir: runsDir(), prompt: 'Commit it.', parent: 'earlier-run', context: EARLIER, config: resolveConfig({ ...team, style }), pending: patch,
+      agentFactory: factory({
+        a: () => assert.fail('only one agent does it'),
+        b: (_p, req) => {
+          where.push(req.cwd);
+          assert.equal(req.readOnly, false);
+          assert.match(req.prompt, /in their real project/);
+          assert.match(req.prompt, /is your permission to do it/);
+          assert.ok(req.prompt.includes(`git apply --3way ${patch}`));
+          fs.writeFileSync(path.join(req.cwd, 'done.txt'), 'yes');
+          return ok('Committed as abc123.\n\n```json\n{"applied": true}\n```');
+        },
+        judge: (phase) => (phase === 'route' ? ok(json({ handle: 'do', agent: 'b', why: 'a commit' })) : assert.fail('nothing to judge')),
+      }),
+    }).run();
+    assert.equal(state.status, 'done', state.error);
+    assert.deepEqual(where, [ws]);
+    assert.equal(fs.readFileSync(path.join(ws, 'done.txt'), 'utf8'), 'yes');
+    assert.equal(fs.readFileSync(path.join(ws, 'notes.txt'), 'utf8'), 'untracked but not ignored\n');
+    assert.deepEqual([state.route?.handle, state.reply?.by, state.reply?.text, state.broughtIn, state.candidates.length], ['do', 'b', 'Committed as abc123.', true, 0]);
+  }
+  // What was asked for with the task before it: done at once, without asking anyone how.
+  const ws = makeRepo();
+  const seen: { id: string; phase: Phase; readOnly: boolean; resume?: string }[] = [];
+  await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Push it.', parent: 'earlier-run', context: EARLIER, config: resolveConfig(team), act: true, to: 'b',
+    agentFactory: factory({ a: () => ok(''), b: () => ok('Pushed.'), judge: () => ok('') }, seen),
+  }).run();
+  assert.deepEqual(seen.map((s) => s.id), ['b']);
+});
+
+test('a folder that is not a sandbox is never put back', async () => {
+  const ws = makeRepo();
+  await assert.rejects(discardChanges(ws), /is not a sandbox of Agent Arena/);
+  assert.ok(fs.existsSync(path.join(ws, 'notes.txt')));
+});
+
+test('several agents share one live view of the project, and the project itself stays as it is', async (t) => {
+  const root = runsDir();
+  if (!(await sharedViewWorks(root))) return t.skip('this system cannot share a view');
+  const ws = makeRepo();
+  const dir = path.join(root, 'team');
+  await createSandbox({ workspace: ws, dir, base: 'working', link: [], shared: true });
+  await openTogether(dir);
+  try {
+    const one = runIn(dir, 'sh', ['-c', 'echo one > one.txt; for i in $(seq 50); do [ -e two.txt ] && break; sleep 0.1; done; cat two.txt; pwd'], { keepJobs: true });
+    const two = runIn(dir, 'sh', ['-c', 'for i in $(seq 50); do [ -e one.txt ] && break; sleep 0.1; done; cat one.txt; echo two > two.txt; rm notes.txt'], { keepJobs: true });
+    const [a, b] = await Promise.all([one, two]);
+    assert.deepEqual([a.stdout, b.stdout], [`two\n${fs.realpathSync(ws)}\n`, 'one\n']);
+    assert.match((await runIn(dir, 'no-such-command', [])).error ?? '', /no-such-command/);
+  } finally {
+    await closeTogether(dir);
+  }
+  const s = await snapshot(dir, 'x');
+  assert.deepEqual(s.changedFiles.sort(), ['notes.txt', 'one.txt', 'two.txt']);
+  assert.ok(!fs.existsSync(path.join(ws, 'one.txt')) && fs.existsSync(path.join(ws, 'notes.txt')));
+});
+
+test('a command Claude\'s safety check refuses is shown to the user, who can let it run in the same step', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-refused-'));
+  const tool = path.join(dir, 'claude');
+  const denied = 'Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Destructive or Unwanted Actions]. If you have other tasks, continue.';
+  fs.writeFileSync(tool, `#!/usr/bin/env node
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+require('fs').writeFileSync(${JSON.stringify(path.join(dir, 'args'))}, process.argv.slice(2).join(' '));
+let mode = 'auto', rest = '';
+process.stdin.on('data', (d) => { rest += d; let at; while ((at = rest.indexOf('\\n')) >= 0) { const m = JSON.parse(rest.slice(0, at)); rest = rest.slice(at + 1);
+  if (m.type === 'control_request') { mode = m.request.mode; continue; }
+  if (/I allow this/.test(m.message.content)) { out({ type: 'result', subtype: 'success', result: 'ran in ' + mode, session_id: 's' }); continue; }
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'gh repo edit --enable-pages' } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: ${JSON.stringify(denied)} }] } });
+} });
+process.stdin.on('end', () => process.exit(0));
+`);
+  fs.chmodSync(tool, 0o755);
+  const arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Publish it.', interactive: false,
+    config: resolveConfig({ agents: [{ id: 'c', type: 'claude', command: tool }], judge: null, limits: { retries: 0 }, writeup: false, branch: false, sandbox: { mode: 'copy' } }),
+  });
+  const run = arena.run();
+  await soon(() => (arena.state.refusals?.length ?? 0) > 0);
+  assert.deepEqual(arena.state.refusals!.map((r) => [r.agentId, r.what, r.why, r.status]), [['c', 'gh repo edit --enable-pages', 'Claude\'s safety check stopped it: destructive or unwanted actions.', 'open']]);
+  assert.equal(arena.options().access, 'full', 'nothing changes until the user says so');
+  assert.ok(arena.allow(1, true));
+  const state = await run;
+  assert.equal(state.candidates[0].summary, 'ran in bypassPermissions');
+  assert.equal(state.refusals![0].status, 'allowed');
+  assert.equal(arena.options().access, 'unchecked');
+  assert.match(fs.readFileSync(path.join(dir, 'args'), 'utf8'), /--permission-mode auto/);
+  assert.equal(refusal('ENOENT: no such file, permission denied'), undefined);
+});
+
+test('Codex runs through its app server, and a message reaches it while it works', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-codex-'));
+  const tool = path.join(dir, 'codex');
+  fs.writeFileSync(tool, `#!/usr/bin/env node
+if (process.argv[2] !== 'app-server') process.exit(9);
+const log = (m) => require('fs').appendFileSync(${JSON.stringify(path.join(dir, 'log'))}, JSON.stringify(m) + '\\n');
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let rest = '', turns = 0;
+const end = (text) => { out({ method: 'item/completed', params: { threadId: 'th', item: { type: 'agentMessage', text } } });
+  out({ method: 'thread/tokenUsage/updated', params: { threadId: 'th', tokenUsage: { total: { inputTokens: 70, outputTokens: 7 } } } });
+  out({ method: 'turn/completed', params: { threadId: 'th', turn: { id: 'tu' + turns, status: 'completed' } } }); };
+process.stdin.on('data', (d) => { rest += d; let at; while ((at = rest.indexOf('\\n')) >= 0) { const m = JSON.parse(rest.slice(0, at)); rest = rest.slice(at + 1); log(m);
+  if (m.method === 'initialize') out({ id: m.id, result: {} });
+  else if (m.method === 'thread/start' || m.method === 'thread/resume') out({ id: m.id, result: { thread: { id: 'th' } } });
+  else if (m.method === 'turn/start') { turns++; out({ id: m.id, result: { turn: { id: 'tu' + turns } } });
+    if (turns > 1) end('took it in'); else out({ method: 'item/started', params: { threadId: 'th', item: { type: 'commandExecution', command: "/bin/bash -lc 'npm test'" } } });
+    out({ id: 77, method: 'item/tool/requestUserInput', params: {} }); }
+  else if (m.method === 'turn/steer') { const text = m.params.input[0].text;
+    if (text === 'too late') { out({ id: m.id, error: { message: 'no active turn' } }); end('the reply'); }
+    else out({ id: m.id, result: { turnId: 'tu1' } }); }
+} });
+process.stdin.on('end', () => process.exit(0));
+`);
+  fs.chmodSync(tool, 0o755);
+  const events: string[] = [];
+  let put: ((t: string) => boolean) | undefined;
+  const agent = createAgent({ id: 'x', type: 'codex', command: tool, effort: 'high' });
+  const r = await agent.run({
+    prompt: 'Go.', cwd: dir, readOnly: false, resume: 'th', before: { inputTokens: 50, outputTokens: 5 }, model: 'gpt-x', effort: 'low', timeoutMs: 10_000, signal: new AbortController().signal, workspace: dir, scratchDir: dir,
+    onEvent: (e) => events.push(`${e.kind} ${e.text}`),
+    live: (p) => {
+      put = p;
+      assert.equal(p('hello'), true);
+      assert.equal(p('too late'), true);
+    },
+  });
+  assert.deepEqual([r.ok, r.text, r.sessionId, r.usage?.inputTokens, r.totals?.outputTokens], [true, 'the reply', 'th', 20, 7]);
+  assert.equal(put!('after the end'), false);
+  assert.ok(events.includes('tool npm test'), events.join('\n'));
+  const log = fs.readFileSync(path.join(dir, 'log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(log.filter((m) => m.method === 'turn/steer').map((m) => [m.params.expectedTurnId, m.params.input[0].text]), [['tu1', 'hello'], ['tu1', 'too late']]);
+  const starts = log.filter((m) => m.method === 'turn/start');
+  assert.deepEqual(starts.map((m) => [m.params.input[0].text, m.params.effort]), [['Go.', 'low'], ['too late', 'low']], 'a message the turn did not take is not lost');
+  const open = log.find((m) => m.method === 'thread/resume');
+  assert.deepEqual([open.params.threadId, open.params.model, open.params.sandbox, open.params.approvalPolicy], ['th', 'gpt-x', 'danger-full-access', 'never']);
+  assert.ok(log.some((m) => m.id === 77 && m.error), 'a question to the editor is answered, so Codex does not wait for ever');
+});
+
+test('Claude\'s models are read from Claude Code itself: names, efforts, and older ones apart', () => {
+  const was = { ...CLAUDE_NAMES };
+  const list = readClaudeOffers([
+    { value: 'default', displayName: 'Default (recommended)', description: 'Opus 9.1 · For complex work' },
+    { value: 'opus', displayName: 'Opus', description: 'Opus 9.1 · For complex work', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+    { value: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: 'Fastest for quick answers', overflow: true, supportsEffort: false },
+  ], 'opus');
+  assert.deepEqual(list, [
+    { id: '', label: 'Default', note: 'your Claude Code setting, Opus 9.1', efforts: undefined },
+    { id: 'opus', label: 'Opus 9.1', note: 'for complex work', efforts: ['low', 'high'], older: undefined },
+    { id: 'claude-haiku-4-5', label: 'Haiku 4.5', note: undefined, efforts: [], older: true },
+  ]);
+  assert.equal(CLAUDE_NAMES.opus, 'Opus 9.1');
+  Object.assign(CLAUDE_NAMES, was);
+});
+
+test('a glance at a teammate shows the last things it did', () => {
+  const run = runsDir();
+  fs.mkdirSync(path.join(run, 'transcripts'));
+  const line = (kind: string, text: string): string => JSON.stringify({ t: Date.now() - 5000, kind, text }) + '\n';
+  fs.writeFileSync(path.join(run, 'transcripts', 'b.jsonl'), line('info', 'skip') + line('tool', 'npm test') + line('result', 'exit 1:  two\nfailed') + '{"cut');
+  assert.deepEqual(glance(path.join(run, 'chat'), 'b'), ['5 s ago, ran: npm test', '5 s ago, got: exit 1: two failed']);
+  assert.deepEqual(glance(path.join(run, 'chat'), 'nobody'), []);
+});
+
+// ------------------------------------------------------------- understood first, and the board
+
+/** A judge that is not a command of the user's own can be held to reading, so it reads the request first. */
+const reader = { ...team, judge: { id: 'judge', type: 'claude' } };
+const branches = (ws: string): string[] => sh(ws, 'git', 'for-each-ref', '--format=%(refname:short)', 'refs/heads/arena').trim().split('\n').filter(Boolean);
+
+test('the request is read first, in the project itself, before anything is set up: a quick question makes no copy and no branch', async () => {
+  const ws = makeRepo();
+  const looked: string[] = [];
+  const state = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'What is a closure?', interactive: true, config: resolveConfig(reader),
+    agentFactory: factory({
+      judge: (phase, req) => {
+        assert.equal(phase, 'intake');
+        looked.push(req.cwd);
+        assert.equal(req.eyesOnly, true, 'it can read there and nothing else');
+        assert.match(req.prompt, /the user's real project/);
+        return ok('A function that keeps the variables around it.\n\n```json\n{"name": "What a closure is", "answer_now": true, "project": false, "questions": []}\n```');
+      },
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual(looked, [ws]);
+  assert.deepEqual([state.reply?.by, state.reply?.text, state.title], ['judge', 'A function that keeps the variables around it.', 'What a closure is']);
+  assert.ok(!fs.existsSync(state.sandboxRoot), 'nothing was copied');
+  assert.deepEqual(branches(ws), []);
+  assert.equal(state.start, undefined);
+});
+
+test('a request that has nothing to do with the project gets an empty folder, and the project is left alone', async () => {
+  const ws = makeRepo();
+  const made: string[] = [];
+  const state = await new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Write a haiku generator.', interactive: true, config: resolveConfig(reader),
+    agentFactory: factory({
+      a: (_p, req) => {
+        made.push(...fs.readdirSync(req.cwd).filter((f) => !f.startsWith('.')));
+        assert.match(req.prompt, /has nothing to do with the project the user has open/);
+        fs.writeFileSync(path.join(req.cwd, 'haiku.js'), 'console.log("five seven five")\n');
+        return ok('It writes haiku.');
+      },
+      b: () => ok('Looks right.'),
+      judge: (phase) => (phase === 'intake' ? ok('You want a small script that writes haiku.\n\n```json\n{"name": "Haiku generator", "project": false, "questions": []}\n```') : accept()),
+    }),
+  }).run();
+  assert.equal(state.status, 'done', state.error);
+  assert.deepEqual([state.away, state.brief, state.title], [true, 'You want a small script that writes haiku.', 'Haiku generator']);
+  assert.deepEqual(made, [], 'none of the project is in there');
+  assert.deepEqual(state.candidates[0].changedFiles, ['haiku.js']);
+  assert.equal(state.candidates[0].test, undefined, 'the project\'s tests say nothing about it');
+  assert.deepEqual(branches(ws), []);
+});
+
+test('work on the project starts from a branch with its state as it is now, and the result goes on that branch', async () => {
+  const ws = makeRepo();
+  const mine = '// half-done\n' + CALC;
+  fs.writeFileSync(path.join(ws, 'calc.js'), mine);
+  let during = '';
+  const run = (last: () => TurnResult): Promise<RunState> => new Arena({
+    workspace: ws, runDir: runsDir(), prompt: 'Fix the calculator, please, all of it.', interactive: true, config: resolveConfig(reader),
+    agentFactory: factory({
+      a: (_p, req) => {
+        during = branches(ws).map((b) => sh(ws, 'git', 'show', `${b}:calc.js`)).join('');
+        assert.equal(fs.readFileSync(path.join(req.cwd, 'calc.js'), 'utf8'), mine);
+        const r = last();
+        if (r.ok) fix(req.cwd, 'add', 'sub', 'mul');
+        return r;
+      },
+      b: last,
+      judge: (phase) => (phase === 'intake' ? ok('The operators are mixed up.\n\n```json\n{"name": "Fix the operators", "questions": []}\n```') : accept()),
+    }),
+  }).run();
+  const state = await run(() => ok('Done.'));
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(during, mine, 'the branch holds what was not committed, before anyone changed anything');
+  assert.deepEqual([state.start?.name, state.start?.withUncommitted, state.branch?.name], ['arena/fix-the-operators', true, 'arena/fix-the-operators']);
+  assert.deepEqual(branches(ws), ['arena/fix-the-operators'], 'one branch, not two');
+  assert.match(sh(ws, 'git', 'show', 'arena/fix-the-operators:calc.js'), /half-done\n.*a \+ b;/);
+  assert.equal(fs.readFileSync(path.join(ws, 'calc.js'), 'utf8'), mine, 'the user\'s own files stay');
+  assert.deepEqual(fs.readdirSync(state.sandboxRoot).filter((f) => !f.startsWith('.')), ['team'], 'one folder for everyone, the judge too');
+
+  const lost = await run(() => ({ ok: false, text: '', error: 'no' }));
+  assert.equal(lost.status, 'failed');
+  assert.equal(lost.start?.gone, true);
+  assert.deepEqual(branches(ws), ['arena/fix-the-operators'], 'nothing came of it, so its branch is gone again');
+});
+
+/** One agent's session with the talk server: calls one after another, as an agent makes them. */
+function desk(dir: string, me: string, labels: Record<string, string>) {
+  const server = path.join(__dirname, '..', 'engine', 'talkserver.js');
+  const p = spawn(process.execPath, [server, dir, me, JSON.stringify(Object.entries(labels).map(([id, label]) => ({ id, label }))), 'board']);
+  const waiting = new Map<number, (text: string) => void>();
+  let rest = '', n = 0;
+  p.stdout.on('data', (c) => {
+    rest += c;
+    for (let at = rest.indexOf('\n'); at >= 0; at = rest.indexOf('\n')) {
+      const m = JSON.parse(rest.slice(0, at)) as { id: number; result?: { content: { text: string }[] } };
+      rest = rest.slice(at + 1);
+      waiting.get(m.id)?.(m.result?.content[0].text ?? '');
+    }
+  });
+  return {
+    use: (name: string, args: object = {}): Promise<string> => new Promise((r) => {
+      waiting.set(++n, r);
+      p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: n, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    }),
+    leave: (): void => void p.stdin.end(),
+  };
+}
+
+test('waiting for an answer ends the moment something is said, also when it was put in front of the agent directly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-listen-'));
+  const a = desk(dir, 'a', { a: 'Claude', b: 'Codex' });
+  const timed = async (args: object): Promise<[string, number]> => {
+    const t = Date.now();
+    return [await a.use('listen', args), Date.now() - t];
+  };
+  try {
+    // The engine hands a message over in the turn itself and notes it as heard: `listen` must not sit the wait out.
+    setTimeout(() => {
+      const m = post(dir, { from: 'b', to: 'a', text: 'Ready for review.' });
+      markSeen(dir, 'a', [m.id]);
+      nudge(dir, 'a');
+    }, 600);
+    const [said, took] = await timed({ wait_seconds: 20 });
+    assert.match(said, /^Something was just said to you/);
+    assert.ok(took < 4000, `it waited ${took} ms`);
+    // Once: the next wait is a wait again. A message from long before is not news either.
+    fs.writeFileSync(path.join(dir, 'nudge-a'), String(Date.now() - 60_000));
+    const [none, waited] = await timed({ wait_seconds: 1 });
+    assert.match(none, /^Nobody said anything/);
+    assert.ok(waited >= 900);
+    // Handed over while the call was on its way.
+    nudge(dir, 'a');
+    assert.ok((await timed({ wait_seconds: 20 }))[1] < 2000);
+  } finally {
+    a.leave();
+  }
+});
+
+test('the board: cards are put up, weighed, picked by one and closed, and the others hear it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-board-'));
+  const labels = { a: 'Claude', b: 'Codex' };
+  const [a, b] = [desk(dir, 'a', labels), desk(dir, 'b', labels)];
+  try {
+    assert.match(await a.use('suggest', { title: 'Cache the config', why: 'It is parsed on every call.' }), /^Card 1 is up\.\n\nThe board:\n {2}1\. \[open, from you\] Cache the config/);
+    assert.match(await b.use('suggest', { title: 'cache the config' }), /^That card is up already: number 1/);
+    assert.match(await b.use('weigh', { card: 1, view: 'against', why: 'The file changes while it runs; see watch.ts.' }), /Meanwhile they said:\n\nClaude \(to everyone\): \(puts up card 1\) Cache the config: It is parsed on every call\./);
+    assert.match(await a.use('listen'), /^Codex \(to everyone\): \(is against card 1, "Cache the config"\) The file changes/);
+    // Both reach for it: one has it, the other is told so.
+    const picked = await Promise.all([a.use('pick', { card: 1 }), b.use('pick', { card: 1 })]);
+    assert.equal(picked.filter((x) => x.startsWith('You are on card 1')).length, 1);
+    assert.equal(picked.filter((x) => / is on card 1 already/.test(x)).length, 1);
+    const [on, off] = picked[0].startsWith('You are') ? [a, b] : [b, a];
+    if (on === a) assert.match(picked[0], /Not everyone agrees[^]*Codex: The file changes/, 'a doubt is put in front of whoever takes it');
+    assert.match(await on.use('close', { card: 1, result: 'Cached by modification time: 40 ms down to 2.' }), /^Card 1 is closed/);
+    assert.match(await off.use('listen'), /\(closes card 1, "Cache the config"\) Cached by modification time/);
+    assert.match(await off.use('pick', { card: 1 }), /closed already/);
+    assert.match(await off.use('pick', { card: 7 }), /There is no card 7/);
+    const cards = cardsOf(readChat(dir));
+    assert.deepEqual(cards.map((c) => [c.n, c.by, c.status, c.views.map((v) => `${v.by} ${v.stance}`), c.result]), [[1, 'a', 'done', ['b against'], 'Cached by modification time: 40 ms down to 2.']]);
+    // One steps into what the other is thinking.
+    assert.match(await b.use('guide', { to: 'Claude', thought: 'The race must be in the parser.', advice: 'It is in the writer: line 40 flushes before the lock.' }), /^Claude has it in front of them/);
+    assert.match(await a.use('listen'), /Codex: \(on what you were thinking, "The race must be in the parser\."\) It is in the writer/);
+  } finally {
+    a.leave();
+    b.leave();
+  }
+});
+
+test('what the judge sends back goes up as cards, the user can put one up too, and whoever leaves frees theirs', async () => {
+  let chat = '';
+  let arena!: Arena;
+  arena = new Arena({
+    workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig(team),
+    agentFactory: factory({
+      a: async (_p, req, n) => {
+        chat = req.talk!.args[1];
+        assert.equal(req.talk!.args[4], 'board');
+        if (n === 1) {
+          fix(req.cwd, 'add', 'sub');
+          assert.ok(arena.putCard('Say what changed in the README'));
+          await soon(() => (arena.state.cards?.length ?? 0) === 1);
+          post(chat, { from: 'a', to: 'all', text: '', card: { op: 'take', n: 1 } });
+          post(chat, { from: 'a', to: 'all', text: 'It says so now.', card: { op: 'done', n: 1 } });
+          return ok('Two of three work.');
+        }
+        assert.match(req.prompt, /Each point is a new card on the board/);
+        fix(req.cwd, 'mul');
+        const card = arena.state.cards!.find((c) => c.status === 'open')!;
+        post(chat, { from: 'a', to: 'all', text: '', card: { op: 'take', n: card.n } });
+        post(chat, { from: 'a', to: 'all', text: 'mul multiplies.', card: { op: 'done', n: card.n } });
+        return ok('All three work.');
+      },
+      b: () => ok('Checked.'),
+      judge: (_p, _req, n) => (n === 1 ? ok(json({ accept: false, fix: ['Multiplication still adds: mul(2, 3) gives 5, and it should give 6.'], reasons: 'Not yet.', risks: [], followups: [] })) : accept()),
+    }),
+  });
+  const state = await arena.run();
+  assert.equal(state.status, 'done', state.error);
+  assert.equal(arena.putCard('Too late'), false);
+  const cards = state.cards!;
+  assert.deepEqual(cards[0] && [cards[0].by, cards[0].title, cards[0].who, cards[0].status], ['user', 'Say what changed in the README', 'a', 'done']);
+  assert.ok(cards.some((c) => (c.by === 'judge' || c.by === 'tests') && c.status === 'done' && /mul/i.test(`${c.title} ${c.why}`)), JSON.stringify(cards));
+});
+
+test('while they work, each hears what goes through the other\'s mind, once, and only in the middle of its own step', async () => {
+  const was = Arena.mindEveryMs;
+  Arena.mindEveryMs = 100;
+  try {
+    const got: string[] = [];
+    const thinks = (minds: boolean): Promise<RunState> => new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', config: resolveConfig({ ...team, minds }),
+      agentFactory: factory({
+        a: async (_p, req) => {
+          req.onEvent({ t: Date.now(), kind: 'thinking', text: 'The operators look swapped; I bet the tests were written against the wrong file.' });
+          await new Promise((r) => setTimeout(r, 900));
+          fix(req.cwd, 'add', 'sub', 'mul');
+          return ok('Done.');
+        },
+        b: async (_p, req) => {
+          req.live?.((text) => { got.push(text); return true; });
+          await new Promise((r) => setTimeout(r, 800));
+          return ok('Fine.');
+        },
+        judge: () => accept(),
+      }),
+    }).run();
+    const state = await thinks(true);
+    assert.equal(state.status, 'done', state.error);
+    assert.equal(got.length, 1, 'the same thought is passed on once');
+    assert.match(got[0], /^\[What a is thinking right now\]\n\nThe operators look swapped[^]*needs no reply[^]*`guide`/);
+    got.length = 0;
+    assert.equal((await thinks(false)).status, 'done');
+    assert.deepEqual(got, []);
+  } finally {
+    Arena.mindEveryMs = was;
+  }
+});
+
+test('reading in the user\'s own project: Claude gets only tools that read, Codex a read-only sandbox', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-eyes-'));
+  const claude = path.join(dir, 'claude');
+  fs.writeFileSync(claude, `#!/usr/bin/env node
+require('fs').writeFileSync(${JSON.stringify(path.join(dir, 'args'))}, JSON.stringify(process.argv.slice(2)));
+process.stdin.on('data', () => {}); process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result: 'read', session_id: 's' }) + '\\n');
+process.stdin.on('end', () => process.exit(0));
+`);
+  fs.chmodSync(claude, 0o755);
+  const req = { prompt: 'Read.', cwd: dir, readOnly: true, eyesOnly: true, timeoutMs: 10_000, signal: new AbortController().signal, workspace: dir, scratchDir: dir, onEvent: () => {}, talk: { command: 'node', args: ['x'] } };
+  const r = await createAgent({ id: 'c', type: 'claude', command: claude, access: 'unchecked' } as AgentConfig).run(req as unknown as TurnRequest);
+  assert.equal(r.text, 'read', r.error);
+  const args = JSON.parse(fs.readFileSync(path.join(dir, 'args'), 'utf8')) as string[];
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'default', 'also when the agents run without checks');
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep');
+  assert.match(args[args.indexOf('--disallowedTools') + 1], /Bash/);
+  assert.ok(args.includes('--strict-mcp-config') && !args.includes('--mcp-config'));
+});
+
+test('a long command does not keep Claude from hearing the others, and its turn stays open until the command is through', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-long-'));
+  const claude = path.join(dir, 'claude');
+  // Ends its turn while the command it was moved off is still running, then goes on with what came of it.
+  fs.writeFileSync(claude, `#!/usr/bin/env node
+const out = (o) => process.stdout.write(JSON.stringify({ session_id: 's', ...o }) + '\\n');
+const quick = process.argv.includes('quick');
+let said = 0;
+require('readline').createInterface({ input: process.stdin }).on('line', () => {
+  if (said++) return out({ type: 'assistant', message: { content: [{ type: 'text', text: 'heard it' }] } });
+  out({ type: 'system', subtype: 'task_started', task_id: 't1' });
+  out({ type: 'system', subtype: 'task_updated', task_id: 't1', patch: quick ? { status: 'completed' } : { is_backgrounded: true } });
+  out({ type: 'result', subtype: 'success', result: quick ? 'limit ' + process.env.BASH_MAX_TIMEOUT_MS : 'The sweep is still running.', usage: { output_tokens: 5 } });
+  if (quick) return;
+  setTimeout(() => {
+    out({ type: 'system', subtype: 'task_updated', task_id: 't1', patch: { status: 'completed' } });
+    out({ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' });
+    out({ type: 'result', subtype: 'success', result: 'The best of the sweep is 12 units.', usage: { output_tokens: 7 } });
+  }, 300);
+}).on('close', () => process.exit(0));
+`);
+  fs.chmodSync(claude, 0o755);
+  const turn = (args: string[], talk: boolean, heard: string[] = []): Promise<TurnResult> => createAgent({ id: 'c', type: 'claude', command: claude, args } as AgentConfig).run({
+    prompt: 'Go.', cwd: dir, readOnly: false, timeoutMs: 10_000, signal: new AbortController().signal, workspace: dir, scratchDir: dir,
+    onEvent: (e: { text: string }) => heard.push(e.text), ...(talk ? { talk: { command: 'node', args: ['x'] } } : {}),
+    live: (say: (text: string) => boolean) => { setTimeout(() => say('Are you there?'), 100); },
+  } as unknown as TurnRequest);
+  const heard: string[] = [];
+  const r = await turn([], true, heard);
+  assert.equal(r.text, 'The best of the sweep is 12 units.', r.error);
+  assert.equal(r.usage?.outputTokens, 12, 'both parts of the turn are counted');
+  assert.ok(heard.includes('heard it'), 'it can be spoken to while it waits');
+  assert.match((await turn(['quick'], true)).text, /^limit \d+$/);
+  assert.equal((await turn(['quick'], false)).text, 'limit ' + process.env.BASH_MAX_TIMEOUT_MS, 'on its own, commands take as long as they take');
+});
+
+test('a new Claude model or family is used by itself: Auto takes its strengths from what Claude Code offers now', () => {
+  const offer = (value: string, description: string, overflow = false): Record<string, unknown> => ({ value, displayName: value, description, overflow, supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] });
+  const names = { ...CLAUDE_NAMES };
+  try {
+    // A newer model of a family: the family name stays, what it is called follows.
+    const next = readClaudeOffers([offer('default', 'Opus 6 · For complex work'), offer('opus', 'Opus 6 · For complex work'), offer('fable', 'Fable 5.2 · For your toughest challenges'), offer('sonnet', 'Sonnet 5.6 · Most efficient'), offer('haiku', 'Haiku 5.5 · Fastest')]);
+    assert.equal(next.find((m) => m.id === 'opus')?.label, 'Opus 6');
+    assert.deepEqual(tiersFor('claude', '', [], undefined, next)?.strong, { model: 'fable', effort: 'high', label: 'Fable 5.2' });
+    // A family nobody had heard of, for the hardest work.
+    const saga = readClaudeOffers([offer('opus', 'Opus 6 · For complex work'), offer('saga', 'Saga 1 · For your toughest challenges'), offer('fable', 'Fable 5.2 · For long work'), offer('sonnet', 'Sonnet 5.6 · Most efficient'), offer('haiku', 'Haiku 5.5 · Fastest')]);
+    const tiers = tiersFor('claude', '', [], undefined, saga)!;
+    assert.deepEqual(tiers.strong, { model: 'saga', effort: 'high', label: 'Saga 1' });
+    const seat = { id: 'c', type: 'claude', model: 'auto', tiers } as AgentConfig;
+    assert.equal(chooseFor(seat, 'propose', DEFAULT_ROUTING)?.choice.model, 'saga');
+    assert.equal(chooseFor(seat, 'propose', DEFAULT_ROUTING, [tiers.strong!])?.choice.model, 'opus', 'at its limit, Opus stands in');
+    // An account without Fable or Haiku: the next model has the place from the start.
+    const few = tiersFor('claude', '', [], undefined, readClaudeOffers([offer('opus', 'Opus 6 · For complex work'), offer('sonnet', 'Sonnet 5.6 · Most efficient'), offer('claude-fable-5', 'Fable 5', true)]))!;
+    assert.deepEqual([few.strong?.model, few.balanced?.model, few.cheap?.model], ['opus', 'sonnet', 'sonnet']);
+    assert.equal(tiersFor('claude')?.strong?.model, 'fable', 'as long as Claude Code has not answered');
+  } finally {
+    Object.assign(CLAUDE_NAMES, names);
+  }
+});
+
+test('a commit message and PR text carry no line about the tool that wrote them', () => {
+  assert.equal(withoutCredit('Fix the median\n\nEven lists took the upper one.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude <noreply@anthropic.com>'), 'Fix the median\n\nEven lists took the upper one.');
+  const kept = 'Add the Claude adapter\n\nThe table is generated by codex-models.ts.\n\nCo-authored-by: Dana <dana@example.com>';
+  assert.equal(withoutCredit(kept), kept, 'a person, and a change that is about such a tool, stay');
 });

@@ -37,29 +37,52 @@ export const DEFAULT_ROUTING: Record<Job, Tier> = {
 export type Tiers = Partial<Record<Tier, ModelChoice>>;
 
 /**
- * Claude Code takes a family name and runs that family's newest model. These are the newest ones
- * when this was written; a newer release runs under the same family name without a change here.
+ * Claude Code takes a family name and runs that family's newest model. What each family name runs
+ * is asked of Claude Code itself (`detect`), which writes it here; these are only the names used
+ * until it has answered, or when it cannot.
  */
 export const CLAUDE_NAMES: Record<string, string> = {
   fable: 'Fable 5.2',
-  opus: 'Opus 5.5',
-  sonnet: 'Sonnet 5.5',
+  opus: 'Opus 5.6',
+  sonnet: 'Sonnet 5.6',
   haiku: 'Haiku 5.5',
 };
 
-const CLAUDE_TIERS: Tiers = {
-  strong: { model: 'fable', effort: 'high', label: CLAUDE_NAMES.fable },
-  balanced: { model: 'sonnet', effort: 'medium', label: CLAUDE_NAMES.sonnet },
-  cheap: { model: 'haiku', effort: 'low', label: CLAUDE_NAMES.haiku },
-};
+/** A model as its tool offers it. */
+export interface Offered {
+  id: string;
+  label: string;
+  note?: string;
+  efforts?: string[];
+  older?: boolean;
+}
+
+const familyOf = (m: Offered): string => (m.id in CLAUDE_NAMES ? m.id : m.label.split(' ')[0].toLowerCase());
+
+/**
+ * Claude's models by strength, from what Claude Code offers now. Family names follow the newest model
+ * of the family by themselves. A family that is new here takes the strong place when Claude Code says
+ * it is the one for the hardest work; one this account does not have gives its place to the next.
+ */
+function claudeTiers(offered: Offered[] = []): Tiers {
+  const now = offered.filter((m) => m.id && !m.older);
+  const has = (family: string): boolean => !now.length || now.some((m) => familyOf(m) === family);
+  const of = (family: string, effort: string): ModelChoice => ({ model: family, effort, label: CLAUDE_NAMES[family] });
+  const top = now.find((m) => !(familyOf(m) in CLAUDE_NAMES) && /tough|hardest|most (?:capable|powerful|intelligent|advanced)/i.test(m.note ?? ''));
+  return {
+    strong: top ? { model: top.id, effort: !top.efforts || top.efforts.includes('high') ? 'high' : undefined, label: top.label } : of(has('fable') ? 'fable' : 'opus', 'high'),
+    balanced: of(has('sonnet') ? 'sonnet' : 'opus', 'medium'),
+    cheap: of(has('haiku') ? 'haiku' : has('sonnet') ? 'sonnet' : 'opus', 'low'),
+  };
+}
 
 /**
  * A tool's model for each strength.
  * Claude Code: its three model families. Codex: one model at three reasoning efforts, because its
  * catalog does not say which of several models is the stronger or the cheaper one.
  */
-export function tiersFor(type: AgentType, model = '', efforts: string[] = [], label?: string): Tiers | undefined {
-  if (type === 'claude') return CLAUDE_TIERS;
+export function tiersFor(type: AgentType, model = '', efforts: string[] = [], label?: string, offered?: Offered[]): Tiers | undefined {
+  if (type === 'claude') return claudeTiers(offered);
   if (type === 'codex') {
     const has = (e: string): boolean => !efforts.length || efforts.includes(e);
     if (!has('high') || !has('low')) return undefined;
@@ -109,9 +132,8 @@ export function fallbackFor(a: AgentConfig, job: Job, routing: Record<Job, Tier>
  * The model that stands in for one the account refuses, before a weaker strength is taken: a seat
  * whose strong model is Fable gets Opus while Fable is at its limit, not Sonnet.
  */
-const STAND_INS: Record<string, ModelChoice> = {
-  fable: { model: 'opus', label: CLAUDE_NAMES.opus },
-};
+const standIn = (model: string, tier: Tier): ModelChoice | undefined =>
+  (tier === 'strong' && !['opus', 'sonnet', 'haiku'].includes(model) ? { model: 'opus', label: CLAUDE_NAMES.opus } : undefined);
 
 function nearest(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: ModelChoice[]): { tier: Tier; choice: ModelChoice } | undefined {
   const want = TIERS.indexOf(routing[job] ?? DEFAULT_ROUTING[job]);
@@ -121,7 +143,7 @@ function nearest(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: 
     const choice = a.tiers![tier];
     if (!choice) continue;
     if (free(choice)) return { tier, choice };
-    const stand = STAND_INS[choice.model];
+    const stand = standIn(choice.model, tier);
     if (a.type === 'claude' && stand && free(stand)) return { tier, choice: { ...stand, effort: choice.effort } };
   }
   return undefined;

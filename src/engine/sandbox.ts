@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  BASE_TAG, BIG_FILE, GIT_ID, ORIGIN_TAG, createShared, gitDirOf, layersWork, recordShared, runInView, sharedAt, sharedDiscard, sharedGit,
+  BASE_TAG, BIG_FILE, GIT_ID, ORIGIN_TAG, createShared, gitDirOf, holdView, layersWork, recordShared, releaseView, runInView, sharedAt, sharedDiscard, sharedGit,
   sharedHasChanges, sharedPath, sharedTouched, sharedPlace, wipe,
   type BigFile,
 } from './layers';
@@ -57,6 +57,19 @@ export function folderOf(dir: string): string {
 export function runIn(dir: string, cmd: string, args: string[], opts: RunOpts = {}): Promise<RunResult> {
   const s = sharedAt(dir);
   return s ? runInView(dir, s, cmd, args, opts) : run(cmd, args, { ...opts, cwd: dir });
+}
+
+export { sharedViewWorks } from './layers';
+
+/** Several agents are about to work in this sandbox at once: open one view for all of them. A plain copy needs none. */
+export async function openTogether(dir: string): Promise<void> {
+  const s = sharedAt(dir);
+  if (s) await holdView(dir, s);
+}
+
+/** They are done: the sandbox can be recorded, tested or put back again. */
+export async function closeTogether(dir: string): Promise<void> {
+  await releaseView(dir);
 }
 
 /** Where a file of the sandbox is on disk, for reading it from outside. Nothing when a shared sandbox's agent deleted it. */
@@ -475,6 +488,9 @@ export async function peek(dir: string, max = 30): Promise<{ files: { rel: strin
 export async function discardChanges(dir: string): Promise<boolean> {
   const s = sharedAt(dir);
   if (s) return sharedDiscard(dir, s);
+  // Never in a folder that is not a sandbox of the arena: this throws work away.
+  const ours = await git(dir, ['rev-parse', '-q', '--verify', `refs/tags/${BASE_TAG}`]);
+  if (ours.code !== 0) throw new Error(`${dir} is not a sandbox of Agent Arena, so nothing in it is put back`);
   const status = await git(dir, ['status', '--porcelain']);
   const dirty = status.code === 0 && status.stdout.trim().length > 0;
   if (dirty) {
@@ -552,6 +568,8 @@ export async function resultBranch(o: {
   message: string;
   /** Wanted name; a number is added when it is taken. */
   name: string;
+  /** The branch made when the work began: the result goes on it, unless someone moved it since. */
+  start?: { name: string; commit: string; gone?: boolean };
 }): Promise<ResultBranch | { skipped: string }> {
   const origin = (await git(o.sandbox, ['rev-parse', '--verify', '-q', `${ORIGIN_TAG}^{commit}`])).stdout.trim();
   if (!origin) return { skipped: 'this project is not a git repository the result could be put on a branch of' };
@@ -598,6 +616,15 @@ export async function resultBranch(o: {
   // `arena/x` cannot exist next to a branch called `arena`; then the name is flattened.
   const taken = async (n: string): Promise<boolean> => (await git(o.workspace, ['show-ref', '--verify', '-q', `refs/heads/${n}`])).code === 0;
   let lastError = '';
+  if (o.start && !o.start.gone && (await git(o.workspace, ['rev-parse', '-q', '--verify', `refs/heads/${o.start.name}`])).stdout.trim() === o.start.commit) {
+    const moved = await git(o.workspace, [
+      '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
+      'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+      isShared(o.sandbox) ? repo : o.sandbox, `+refs/arena/result:refs/heads/${o.start.name}`,
+    ]);
+    // Refused when it is checked out somewhere: then the result gets a branch of its own.
+    if (moved.code === 0) return { name: o.start.name, commit, from: origin, withUncommitted };
+  }
   for (const wanted of [o.name, o.name.replace(/\//g, '-')]) {
     let branch = wanted;
     for (let n = 2; await taken(branch); n++) branch = `${wanted}-${n}`;
@@ -610,6 +637,50 @@ export async function resultBranch(o: {
     lastError = tail(fetched.stderr || fetched.error || '', 400).trim();
   }
   throw new Error(`Creating the branch failed: ${lastError}`);
+}
+
+/**
+ * A branch of the project that holds it as it is right now, what is not committed included, made
+ * from the folder the agents are about to work in. Nothing is checked out. undefined: the project
+ * is not a git repository a branch could be made in.
+ */
+export async function startBranch(o: { workspace: string; sandbox: string; name: string }): Promise<{ name: string; commit: string; withUncommitted: boolean } | undefined> {
+  const rev = async (what: string): Promise<string> => (await git(o.sandbox, ['rev-parse', '--verify', '-q', what])).stdout.trim();
+  const origin = await rev(`${ORIGIN_TAG}^{commit}`);
+  if (!origin) return undefined;
+  const tree = await rev(`${BASE_TAG}^{tree}`);
+  let commit = origin;
+  const withUncommitted = tree !== '' && tree !== (await rev(`${origin}^{tree}`));
+  if (withUncommitted) {
+    const own = async (key: string): Promise<string> => (await run('git', ['-C', o.workspace, 'config', '--get', key])).stdout.trim();
+    const [name, email] = [await own('user.name'), await own('user.email')];
+    const who = name && email ? ['-c', `user.name=${name}`, '-c', `user.email=${email}`] : [];
+    commit = (await gitOk(o.sandbox, [...who, 'commit-tree', tree, '-p', origin, '-m', 'Work in progress when the agents started\n\nWhat was in the project and not yet committed when the run began.'], 'Making the branch')).trim();
+  }
+  await gitOk(o.sandbox, ['update-ref', 'refs/arena/start', commit], 'Making the branch');
+  const taken = async (n: string): Promise<boolean> => (await git(o.workspace, ['show-ref', '--verify', '-q', `refs/heads/${n}`])).code === 0;
+  let lastError = '';
+  // `arena/x` cannot exist next to a branch called `arena`; then the name is flattened.
+  for (const wanted of [o.name, o.name.replace(/\//g, '-')]) {
+    let branch = wanted;
+    for (let n = 2; await taken(branch); n++) branch = `${wanted}-${n}`;
+    const made = await git(o.workspace, [
+      '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
+      'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+      isShared(o.sandbox) ? gitDirOf(o.sandbox) : o.sandbox, `refs/arena/start:refs/heads/${branch}`,
+    ]);
+    if (made.code === 0) return { name: branch, commit, withUncommitted };
+    lastError = tail(made.stderr || made.error || '', 400).trim();
+  }
+  throw new Error(lastError || 'git would not make it');
+}
+
+/** Take a branch made by `startBranch` away again, only when it still is where it was put and nobody has it checked out. */
+export async function dropBranch(workspace: string, b: { name: string; commit: string }): Promise<boolean> {
+  const ref = `refs/heads/${b.name}`;
+  const used = await git(workspace, ['worktree', 'list', '--porcelain']);
+  if (used.code === 0 && used.stdout.split('\n').includes(`branch ${ref}`)) return false;
+  return (await git(workspace, ['update-ref', '-d', ref, b.commit])).code === 0;
 }
 
 /**
