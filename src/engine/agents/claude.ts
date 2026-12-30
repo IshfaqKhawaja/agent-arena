@@ -14,8 +14,8 @@ const NESTED = [
 const WRITE_TOOLS = 'Bash,Read,Edit,Write,NotebookEdit,Glob,Grep,WebFetch,WebSearch';
 const READ_TOOLS = 'Bash,Read,Glob,Grep,WebFetch,WebSearch';
 const TALK_TOOLS = ',mcp__arena__say,mcp__arena__listen,mcp__arena__look,mcp__arena__guide,mcp__arena__suggest,mcp__arena__weigh,mcp__arena__pick,mcp__arena__close';
-/** For a turn in the user's real project: it reads, and has nothing it could change something with. */
-const EYES = 'Read,Glob,Grep';
+/** For a turn in the user's real project: it reads, there and on the web, and has nothing it could change something with. */
+const EYES = 'Read,Glob,Grep,WebFetch,WebSearch';
 const HANDS = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 /** The tools Claude Code starts helpers of its own with. `Agent` is listed under `Task` by some versions. */
 const SUBAGENT_TOOLS = ['Agent', 'Task', 'Workflow'];
@@ -208,6 +208,11 @@ export class ClaudeAgent implements Agent {
         if (ev.subtype === 'task_updated' && patch.is_backgrounded) moved.add(ev.task_id);
         else if (ev.subtype === 'task_notification' || (ev.subtype === 'task_updated' && patch.status && patch.status !== 'running')) moved.delete(ev.task_id);
       }
+      // It would not take the checks off in this step after all: only a step started without them can.
+      if (ev.type === 'control_response') {
+        const answer = (ev.response ?? {}) as { subtype?: string; request_id?: string };
+        if (answer.subtype === 'error' && answer.request_id?.startsWith('mode-bypassPermissions')) turnedDown.switch.add(this.command);
+      }
       const message = ev.message as { content?: unknown } | undefined;
       const blocks = Array.isArray(message?.content) ? (message.content as Record<string, unknown>[]) : [];
       if (ev.type === 'assistant') {
@@ -275,9 +280,9 @@ export class ClaudeAgent implements Agent {
         else {
           req.live?.((text) => open && x.write(said(text)), {
             access: (to) => {
-              if (!open || !this.full || (to === 'unchecked' && (turnedDown.switch.has(this.command) || turnedDown.bypass.has(this.command)))) return false;
+              if (!open || !this.full || req.eyesOnly || (to === 'unchecked' && (turnedDown.switch.has(this.command) || turnedDown.bypass.has(this.command)))) return false;
               const mode = to === 'unchecked' ? 'bypassPermissions' : to === 'full' ? 'auto' : undefined;
-              return !!mode && x.write(JSON.stringify({ type: 'control_request', request_id: `mode-${Date.now()}`, request: { subtype: 'set_permission_mode', mode } }) + '\n');
+              return !!mode && x.write(JSON.stringify({ type: 'control_request', request_id: `mode-${mode}-${Date.now()}`, request: { subtype: 'set_permission_mode', mode } }) + '\n');
             },
           });
         }

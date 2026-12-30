@@ -199,6 +199,7 @@ type FromView =
   | { type: 'wrapUp' }
   | { type: 'card'; text: string }
   | { type: 'allow'; run: string; id: number; yes: boolean }
+  | { type: 'retry'; run: string; agent: string }
   | { type: 'applyThen'; candidateId: string }
   | { type: 'finish'; id: string }
   | { type: 'options'; id: string; options: LiveOptions }
@@ -827,6 +828,9 @@ class Controller {
         return;
       case 'allow':
         this.hub.running().find((a) => a.state.id === m.run)?.allow(m.id, m.yes);
+        return;
+      case 'retry':
+        if (!this.hub.running().find((a) => a.state.id === m.run)?.retry(m.agent)) this.notice('info', 'It is not stopped any more, so there is nothing to try again.');
         return;
       case 'applyThen': {
         const run = this.shown;

@@ -26,7 +26,7 @@ import type {
   Attached,
   Attachment,
   Agent, AgentConfig, LiveOptions, Ranking, AgentFactory, AgentState, ArenaConfig, ArenaEvent, Candidate, Job, ModelChoice, PhaseName, PhaseState,
-  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnControl, TurnRequest, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote,
+  NoteReply, PeerRemark, RunState, SessionTotals, StepUsage, StreamItem, TalkMessage, TurnControl, TurnRequest, TurnResult, Usage, UserNote, UserQuestion, Verdict, Vote, Refusal,
 } from './types';
 
 export interface ArenaOptions {
@@ -223,6 +223,8 @@ export class Arena extends EventEmitter {
   /** The same for agents who work together: a colleague turns round at once. */
   /** How often, at most, an agent hears what goes through its teammates' minds. */
   static mindEveryMs = 60_000;
+  /** A command refused this soon after the checks came off was on its way before that. */
+  static settleMs = 1500;
   static wakeAfterMs = 1_500;
   /** How often an agent is called back within one round of joint work: a conversation that goes in circles ends here. */
   static wakeLimit = 25;
@@ -337,6 +339,10 @@ export class Arena extends EventEmitter {
   private readonly pending: string | undefined;
   /** For an agent inside a step: how to change what it may use without waiting for its next one. */
   private readonly controls = new Map<string, TurnControl>();
+  /** When the checks came off in the middle of this run. */
+  private freedAt = 0;
+  /** Refused commands that wait for their agent's next step, by the refusal's id. */
+  private readonly nextStep = new Set<number>();
 
   constructor(opts: ArenaOptions) {
     super();
@@ -622,26 +628,58 @@ export class Arena extends EventEmitter {
    * writes to it. Then what the user wrote meanwhile; undefined when the step closes without it.
    */
   private async untilUsable(a: AgentConfig, busy: Set<string>): Promise<UserNote[] | undefined> {
-    const account = accountOf(a);
-    if (!this.spent.has(account)) return undefined;
+    // Read each time: the user may put another tool in the seat while it waits.
+    const now = (): AgentConfig => this.agents.get(a.id)?.config ?? a;
+    const why = this.spent.get(accountOf(now()));
+    if (why === undefined) return undefined;
     const notes: UserNote[] = [];
     this.paused.set(a.id, notes);
     const alone = !this.contestants.some((o) => o.id !== a.id && this.sandboxes.has(o.id));
     const until = alone && this.interactive ? Date.now() + Arena.limitWaitMs : 0;
     const name = this.ctx.labels[a.id] ?? a.id;
+    this.agentState(a.id).stopped = why.trim();
     this.setAgent(a.id, 'idle', 'stopped at its plan\'s limit');
-    this.stream(a.id, 'info', `Stopped at its plan's limit. Log in with another account, or write to ${name}, and it carries on from here${until ? ` (the run waits ${minutes(Arena.limitWaitMs)} for that)` : ' while the others still work'}.`);
+    this.stream(a.id, 'info', `Stopped at its plan's limit. Log in with another account, pick another model for it, or write to ${name}, and it carries on from here${until ? ` (the run waits ${minutes(Arena.limitWaitMs)} for that)` : ' while the others still work'}.`);
     try {
       for (;;) {
         if (this.aborter.signal.aborted || this.closing) return undefined;
-        if (!this.stillOut(a)) return notes;
+        if (!this.stillOut(now())) return notes;
         const others = [...busy].some((id) => id !== a.id);
         if (!others && Date.now() >= until) return undefined;
         await new Promise((r) => setTimeout(r, 1000));
       }
     } finally {
       this.paused.delete(a.id);
+      delete this.agentState(a.id).stopped;
     }
+  }
+
+  /**
+   * An agent that stopped is asked again: it waits at its plan's limit, or had left the others. Where
+   * they are still at work it sits down with them at once; between two rounds it is in the next one.
+   * `how`: what the user did, for the notes. Returns false when it is not one that stopped.
+   */
+  private comeBack(id: string, how: string): boolean {
+    const seat = this.agents.get(id)?.config;
+    if (!seat || this.closing || this.state.status !== 'running') return false;
+    this.usableAgain(accountOf(seat), how);
+    if (this.paused.has(id)) return true;
+    const crew = this.crew;
+    if (!crew?.out.delete(id)) return false;
+    delete this.agentState(id).stopped;
+    this.setAgent(id, 'idle', '');
+    if (!crew.open || !this.common) return true;
+    const name = this.ctx.labels[id] ?? id;
+    this.log('info', `${name} is back at work with the others, as ${how}.`);
+    for (const to of crew.ids) if (to !== id && !crew.out.has(to)) post(this.chatDir, { from: id, to, text: `(${name} is back at work here. Tell it where things stand and what it could take over.)` });
+    this.readChat();
+    crew.tasks.push(this.member(this.contestants.find((a) => a.id === id) ?? seat, () => this.joining(id, true)));
+    return true;
+  }
+
+  /** The user wants a stopped agent to try again. */
+  retry(id: string): boolean {
+    return this.comeBack(id, 'you asked for it');
   }
 
   /** A session to resume: kept last in the map, so the newest key of a seat's folder is its latest conversation. */
@@ -689,7 +727,7 @@ export class Arena extends EventEmitter {
     const now = label ?? describeChoice({ model: model === 'auto' ? 'Auto' : model, effort: st.effort });
     this.log('info', `You moved ${was} to ${now}. ${st.status === 'working' ? 'The step it is on finishes on the model it started with; from its next step it' : 'From its next step it'} uses the new one, in the same conversation.`);
     this.stream(agentId, 'info', `Model changed by you: ${now}, from its next step.`);
-    this.changed();
+    this.afterSwitch(agentId);
     return undefined;
   }
 
@@ -722,8 +760,15 @@ export class Arena extends EventEmitter {
     const busy = st.status === 'working';
     this.log('info', `You put ${now} in place of ${was}. ${busy ? 'The step it is on finishes with the old tool; from the next step' : 'From its next step'} the new one works in the same folder, with a handover of where it stood.`);
     this.stream(agentId, 'info', `Taken over by ${now}, from its next step.`);
-    this.changed();
+    this.afterSwitch(agentId);
     return undefined;
+  }
+
+  /** What stopped the seat, or went wrong in it, was the model or tool it had: the new one starts clean, and at once where it can. */
+  private afterSwitch(id: string): void {
+    const st = this.agentState(id);
+    if (!this.comeBack(id, `you gave it another model`) && st.status === 'failed') this.setAgent(id, 'idle', '');
+    this.changed();
   }
 
   /** What a tool that took a seat over reads first: who had it, its last reply, and where its whole transcript is. */
@@ -754,6 +799,14 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       (note.replies ??= []).push({ t: Date.now(), by: id, text: 'its step had stopped at its plan\'s limit: it is tried again, and carries on with your message.', auto: true });
     }
     ids = ids.filter((x) => !this.paused.has(x));
+    // One that had left the others is back at work with the message, instead of only answering it.
+    if (!note.via && !note.ask) {
+      for (const id of ids.filter((x) => this.crew?.open && this.crew.out.has(x))) {
+        if (!this.comeBack(id, 'you wrote to it')) continue;
+        (note.replies ??= []).push({ t: Date.now(), by: id, text: 'had stopped: it is back at work with the others, and starts with your message.', auto: true });
+        ids = ids.filter((x) => x !== id);
+      }
+    }
     if (!ids.length) return this.changed();
     note.waiting = [...ids];
     for (const id of ids) {
@@ -1145,6 +1198,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     const a = this.agentState(id);
     a.status = status;
     a.activity = activity;
+    if (status === 'working') delete a.stopped;
     this.changed();
   }
 
@@ -1215,6 +1269,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       said.push(o.minds ? 'the agents follow each other\'s thinking' : 'the agents do not follow each other\'s thinking');
     }
     if ((o.access === 'full' || o.access === 'unchecked' || o.access === 'restricted') && o.access !== this.options().access) {
+      if (o.access === 'unchecked') this.freedAt = Date.now();
       for (const [id, a] of this.agents) {
         if (a.config.type === 'custom') continue;
         a.config.access = o.access;
@@ -1244,18 +1299,43 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     return said;
   }
 
-  /** An agent's tool would not run something: shown to the user, who can let it run. */
-  private refusedBy(agentId: string, what: string, why: string): void {
+  /**
+   * An agent's tool would not run something: shown to the user, who can let it run. Asked once. What
+   * was answered is never asked again, and with the checks off there is nothing left to ask.
+   * `started`: when the step it happened in began. `beside`: an answer next to the agent's own step.
+   */
+  private refusedBy(agentId: string, what: string, why: string, started: number, beside: boolean): void {
     const list = (this.state.refusals ??= []);
-    // Asked again and refused again: one entry is enough.
-    if (list.some((r) => r.agentId === agentId && r.what === what && r.status === 'open')) return;
-    list.push({ id: list.length + 1, t: Date.now(), agentId, what, why, status: 'open' });
-    this.changed();
+    const before = list.filter((r) => r.agentId === agentId && r.what === what).pop();
+    if (before && before.status !== 'allowed') return;
+    const add = (status: Refusal['status']): void => {
+      if (before) before.status = status;
+      else list.push({ id: list.length + 1, t: Date.now(), agentId, what, why, status });
+      this.changed();
+    };
+    if (this.agents.get(agentId)?.config.access !== 'unchecked') {
+      // Also when it was allowed earlier: the checks have been put back since, so that is a new question.
+      list.push({ id: list.length + 1, t: Date.now(), agentId, what, why, status: 'open' });
+      return this.changed();
+    }
+    if (started < this.freedAt) {
+      // The step began with the checks on, and its tool does not take them off halfway: it is for the next one.
+      if (beside || this.controls.get(agentId)?.access('unchecked') !== true) {
+        if (before && this.nextStep.has(before.id)) return;
+        add('allowed');
+        return this.forNextStep(agentId, [what], 'No command is checked for the rest of this run any more, so this can run now, if you still need it:');
+      }
+      // It was on its way when the checks came off.
+      if (Date.now() - this.freedAt < Arena.settleMs) return;
+    }
+    add('blocked');
+    this.log('warn', `${this.agentState(agentId).label} may run everything, and its tool still refuses this: ${what.replace(/\s+/g, ' ').slice(0, 200)}. A setting of the tool on this computer or a protection built into it stops it, so you are not asked about it again.`);
   }
 
   /**
    * The user's answer to a command that was refused. Allowed: from now on nothing is refused in this
-   * run, and the agent is told to go on with it. Returns false when there is nothing to answer.
+   * run, and every agent that was refused something is told to go on with it. Returns false when
+   * there is nothing to answer.
    */
   allow(id: number, yes: boolean): boolean {
     const r = this.state.refusals?.find((x) => x.id === id && x.status === 'open');
@@ -1265,14 +1345,28 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       this.changed();
       return true;
     }
-    for (const x of this.state.refusals!) if (x.status === 'open') x.status = 'allowed';
+    const open = this.state.refusals!.filter((x) => x.status === 'open');
+    for (const x of open) x.status = 'allowed';
     this.setOptions({ access: 'unchecked' });
-    // Straight into the step it is on; only an agent that is not in one gets it as a message.
-    const told = this.live.get(r.agentId)?.(`The user has seen the command you were refused and says: I allow this, go ahead and run it now.\n\n${r.what}`);
-    if (told) this.stream(r.agentId, 'user', `Allowed: ${r.what}`);
-    else this.say(`I allow this, go ahead and run it: ${r.what}`, r.agentId);
+    for (const agentId of new Set(open.map((x) => x.agentId))) {
+      const whats = open.filter((x) => x.agentId === agentId).map((x) => x.what);
+      const live = this.live.get(agentId);
+      // Straight into the step it is on; only an agent that is not in one gets it as a message.
+      const text = 'I allow this, go ahead and run it now. No command is checked for the rest of this run.';
+      const all = `${text}\n\n${whats.map((x) => `- ${x}`).join('\n')}`;
+      if (!live) this.say(all, agentId);
+      else if (this.controls.get(agentId)?.access('unchecked') && live(`The user has seen that you were refused something and says: ${all}`)) this.stream(agentId, 'user', `Allowed: ${whats.join('\n')}`);
+      else this.forNextStep(agentId, whats, text);
+    }
     this.changed();
     return true;
+  }
+
+  /** What was refused can only run in this agent's next step: it finds this there. */
+  private forNextStep(agentId: string, whats: string[], text: string): void {
+    for (const r of this.state.refusals ?? []) if (r.agentId === agentId && whats.includes(r.what)) this.nextStep.add(r.id);
+    this.state.notes.push({ id: this.state.notes.length + 1, t: Date.now(), text: `${text}\n\n${whats.map((x) => `- ${x}`).join('\n')}`, to: agentId, seenBy: [] });
+    this.changed();
   }
 
   /** This agent's first result was stopped because the others stopped waiting for it. */
@@ -1388,6 +1482,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
       let r: TurnResult;
       const resume = look ? undefined : this.sessions.get(key);
       const started = Date.now();
+      const eyesOnly = readOnly === 'eyes' || (cwd === this.state.workspace && this.acting !== agentId);
       const cut = !look && !beside && job === 'propose' ? this.cuts.get(agentId) : undefined;
       try {
         r = await agent.run({
@@ -1395,7 +1490,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           cwd,
           readOnly: readOnly !== false,
           // In the user's real project nobody writes or runs anything, except the one who was asked to do something there.
-          eyesOnly: readOnly === 'eyes' || (cwd === this.state.workspace && this.acting !== agentId) || undefined,
+          eyesOnly: eyesOnly || undefined,
           resume,
           before: resume ? this.totals.get(resume) : undefined,
           model: pick?.choice.model,
@@ -1410,7 +1505,8 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
           },
           talk: look ? undefined : this.talkFor(agentId),
           // A step of the run can be handed a message while it goes on; an answer beside the run is one already.
-          onRefused: look ? undefined : (tool, why) => this.refusedBy(agentId, tool, why),
+          // Nor a step that only reads: it has all it is meant to have, and nothing the user says could give it more.
+          onRefused: look || eyesOnly ? undefined : (tool, why) => this.refusedBy(agentId, tool, why, started, beside),
           live: beside
             ? undefined
             : (put, control) => {
@@ -1855,7 +1951,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     this.spentLogin.set(account, loginOf(of));
     const seats = [...this.agents.values()].filter((a) => accountOf(a.config) === account).map((a) => this.ctx.labels[a.config.id] ?? a.config.id);
     const rest = this.agents.size > seats.length ? ' The others carry on.' : '';
-    this.log('warn', `${seats.join(' and ')} ${seats.length === 1 ? 'has' : 'have'} used up what the plan allows for now (${said.trim()}). Nothing more is asked of ${seats.length === 1 ? 'it' : 'them'} until you log in with another account or write to ${seats.length === 1 ? 'it' : 'them'}.${rest}`);
+    this.log('warn', `${seats.join(' and ')} ${seats.length === 1 ? 'has' : 'have'} used up what the plan allows for now (${said.trim()}). Nothing more is asked of ${seats.length === 1 ? 'it' : 'them'} until you log in with another account, pick another model or write to ${seats.length === 1 ? 'it' : 'them'}.${rest}`);
   }
 
   private ready(kind?: Candidate['kind']): Candidate[] {
@@ -2732,11 +2828,11 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
   }
 
   /** What was said to someone who is being called in, and what it finds on the desk. */
-  private async joining(id: string): Promise<string> {
+  private async joining(id: string, again = false): Promise<string> {
     const heard = unheard(this.chatDir, id);
     markSeen(this.chatDir, id, heard.map((m) => m.id));
     const files = (await peek(this.common!).catch(() => ({ files: [], more: 0 }))).files.map((f) => f.rel);
-    return joinPrompt(this.ctx, id, this.crew!, this.heardLines(heard) || '(You were asked to join in.)', files);
+    return joinPrompt(this.ctx, id, this.crew!, [again ? '(You were at work here before and had to stop. You can go on now: what you did is still in this folder. The others may have taken over your part meanwhile, so first find out what is still open.)' : '', this.heardLines(heard)].filter(Boolean).join('\n\n') || '(You were asked to join in.)', files);
   }
 
   private heardLines(heard: ChatMessage[]): string {
@@ -2826,6 +2922,7 @@ Carry on from where it was. Do not start over, and do not undo its work unless i
     const crew = this.crew!;
     crew.out.add(id);
     this.alive.delete(id);
+    this.agentState(id).stopped = why.trim();
     const rest = crew.ids.filter((x) => !crew.out.has(x));
     const name = this.ctx.labels[id] ?? id;
     this.stream(id, 'error', `Had to stop: ${why}`);

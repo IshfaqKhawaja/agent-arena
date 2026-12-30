@@ -2,7 +2,7 @@
   "name": "agent-arena",
   "displayName": "Agent Arena",
   "description": "Claude Code, Codex and other coding agents work on one task together, as colleagues do: they put up ideas, weigh them, split the work, follow each other's thinking and step in. A judge reads your request first and checks the result before you apply it.",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "publisher": "IshfaqKhawaja",
   "license": "MIT",
   "repository": {

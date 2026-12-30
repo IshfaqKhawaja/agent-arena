@@ -151,11 +151,11 @@ function nearest(a: AgentConfig, job: Job, routing: Record<Job, Tier>, refused: 
 
 /**
  * A failure that means "the account has used up what its plan allows for now": Claude's "You've hit
- * your 5-hour limit", Codex's "You've hit your usage limit". Asking again gets the same answer until
- * the limit resets. A rate limit is not this: it passes in seconds.
+ * your 5-hour limit", Codex's "You've hit your usage limit" and "Your workspace is out of credits".
+ * Asking again gets the same answer until the limit resets or somebody pays. A rate limit is not this: it passes in seconds.
  */
 export function limitReached(error: string): boolean {
-  return /\b(?:hit|reached|exceeded) your (?:(?!rate\b|context\b|token\b)[\w-]+ ){0,2}limit\b|\busage limit (?:reached|exceeded)\b/i.test(error);
+  return /\b(?:hit|reached|exceeded) your (?:(?!rate\b|context\b|token\b)[\w-]+ ){0,2}limit\b|\busage limit (?:reached|exceeded)\b|\byour (?:workspace|account|organization|plan) is out of credits\b|^\W*you(?:'|’)?re out of credits\b|\b(?:hit|reached|exceeded) your spend cap\b/i.test(error);
 }
 
 /**

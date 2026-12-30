@@ -239,6 +239,7 @@ button.hist:hover { background: var(--soft); }
 .actor.waiting, .actor.done { background: var(--raise); border-color: var(--line); }
 .actor.waiting { opacity: .72; }
 .actor.failed { border-color: var(--bad); }
+.actor.failed .actor-now .what { white-space: normal; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; } .actor.failed .mind { display: none; } .halted { gap: 8px; margin-top: 4px; }
 .actor.slim { flex: 0 1 auto; min-width: 176px; align-items: center; padding: 8px 12px; border-radius: 14px; opacity: 1; }
 .actor.slim .orb { width: 28px; height: 28px; } .actor.slim .orb .face { width: 28px; height: 28px; font-size: 11px; border-radius: 9px; }
 .actor.slim .badge, .actor.slim .ring, .actor.slim .mind, .actor.slim .actor-extra { display: none; }
@@ -299,7 +300,8 @@ button.speech.back { flex-direction: row-reverse; animation-name: fromright; }
 .tile.full .why, .tile.full .view-text, .tile.full .out > span:last-child { display: block; -webkit-line-clamp: unset; }
 .idea.open .tile-in { background: var(--raise); border: 1px dashed color-mix(in srgb, var(--a) 60%, transparent); }
 .idea.taken .tile-in { background: color-mix(in srgb, var(--a) 17%, var(--bg)); }
-.idea.taken:not(.still) .tile-in::before { content: ''; position: absolute; inset: -1px; border-radius: 17px; padding: 2px; pointer-events: none; background: conic-gradient(from var(--turn), color-mix(in srgb, var(--a) 22%, transparent) 0 60%, var(--a) 85%, color-mix(in srgb, var(--a) 22%, transparent)); animation: turn 3.4s linear infinite; -webkit-mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
+/* Still: whether its holder is at work is on the holder's own tile, where the motion is. */
+.idea.taken:not(.still) .tile-in { border: 1px solid color-mix(in srgb, var(--a) 55%, transparent); }
 .idea.done h4 { font-size: 1em; }
 .idea.dropped .tile-in { background: none; border: 1px solid var(--line); opacity: .66; } .idea.dropped h4 { text-decoration: line-through; font-weight: 400; font-size: 1em; }
 .seal { display: inline-flex; width: 20px; height: 20px; border-radius: 7px; align-items: center; justify-content: center; background: var(--good); color: var(--bg); } .seal .ic { width: 13px; height: 13px; stroke-width: 2; }

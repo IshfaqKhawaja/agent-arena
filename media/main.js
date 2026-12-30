@@ -842,7 +842,7 @@
   /** What an agent is at, from the last thing it did: it gives its tile its look. */
   const MOODS = { thinking: ['think', 'thinking'], running: ['term', 'running'], editing: ['pencil', 'changing files'], reading: ['eye', 'reading'], talking: ['talk', 'talking'], waiting: ['pause', 'waiting'], done: ['check', 'finished'], failed: ['warn', 'ran into a problem'] };
   function moodOf(a) {
-    if (a.status === 'failed') return 'failed';
+    if (a.status === 'failed' || (a.stopped && a.status !== 'working')) return 'failed';
     if (a.status === 'done') return 'done';
     if (a.status !== 'working') return 'waiting';
     const items = transcripts[a.id] || [];
@@ -901,7 +901,7 @@
     const busy = mood === 'running' || mood === 'editing' || mood === 'reading';
     const now = small ? (state.status === 'running' ? 'Ask me anything' : '')
       : act ? (act.kind === 'run' ? act.text.replace(/^running /, '') : cap(act.text))
-        : a.status === 'working' ? cap(a.activity || 'starting') : cap(doing(a));
+        : a.status === 'working' ? cap(a.activity || 'starting') : a.stopped ? `Stopped. ${a.stopped}` : cap(doing(a));
     const nowSig = now + busy + (act && act.kind);
     if (m.sigs.now !== nowSig) {
       m.sigs.now = nowSig;
@@ -920,10 +920,13 @@
     const step = (state.chat || []).filter((x) => x.on && x.to === a.id && Date.now() - x.t < 45_000).pop();
     const guest = guests.get(a.id);
     const fresh = guest && Date.now() - guest.t < 20_000 ? guest : null;
-    const extraSig = step ? 'g' + step.id : fresh && a.status === 'working' ? 'm' + fresh.from + fresh.t : '';
+    const halted = !!a.stopped && a.status !== 'working' && state.status === 'running';
+    const extraSig = halted ? 'halted' : step ? 'g' + step.id : fresh && a.status === 'working' ? 'm' + fresh.from + fresh.t : '';
     if (m.sigs.extra !== extraSig) {
       m.sigs.extra = extraSig;
-      m.extra.replaceChildren(...(step
+      m.extra.replaceChildren(...(halted
+        ? [el('div', { class: 'row halted' }, el('button', { class: 'secondary', text: 'Try again', title: `${nick(a.id)} goes back to work with the others, on the model it has`, onclick: () => vscode.postMessage({ type: 'retry', run: state.id, agent: a.id }) }), el('span', { class: 'muted small', text: 'or pick another model above' }))]
+        : step
         ? [el('div', { class: 'stepin ' + colorOf(step.from) }, faceOf(step.from, true), el('div', {}, el('strong', { text: `${nick(step.from)} steps in: ` }), step.text.length > 240 ? step.text.slice(0, 240) + '…' : step.text))]
         : extraSig ? [el('div', { class: 'guest ' + colorOf(fresh.from), title: fresh.text }, faceOf(fresh.from, true), el('span', { text: `has ${nick(fresh.from)}'s thoughts in mind` }))] : []));
     }
@@ -1030,7 +1033,7 @@
       el('h4', {}, inline(el('span', {}), c.title)),
       c.why && state !== 'done' ? el('p', { class: 'why' }, inline(el('span', {}), c.why)) : null,
       state !== 'done' && c.views.length ? el('div', { class: 'views' }, c.views.map((v) => el('div', { class: `view ${v.stance} ${colorOf(v.by)}`, title: `${nick(v.by)} ${STANCE[v.stance][1]}` }, anyFace(v.by, true), icon(STANCE[v.stance][0]), inline(el('span', { class: 'view-text' }), v.text)))) : null,
-      state === 'taken' ? el('div', { class: 'holder' }, anyFace(c.who), el('span', {}, el('strong', { text: nick(c.who) }), live ? ' is on it' : ' was on it'), live ? el('span', { class: 'dots' }, el('i'), el('i'), el('i')) : null) : null,
+      state === 'taken' ? el('div', { class: 'holder' }, anyFace(c.who), el('span', {}, el('strong', { text: nick(c.who) }), live ? ' is on it' : ' was on it', live && c.takenAt ? el('span', { class: 'muted small', text: ` since ${clock(c.takenAt)}` }) : null)) : null,
       state === 'open' && live ? el('div', { class: 'holder free muted small' }, el('span', { class: 'slot' }), 'who takes it?') : null,
       c.result ? el('div', { class: 'out' }, state === 'done' && c.who ? anyFace(c.who, true) : null, inline(el('span', {}), c.result)) : null,
       c.status !== 'dropped' || c.result ? el('button', { class: 'link small more', text: open ? 'Less' : 'More', onclick: () => { open ? openKeys.delete('card' + c.n) : openKeys.add('card' + c.n); persist(); drawBoard(); } }) : null);
@@ -1538,7 +1541,7 @@
     });
 
     for (const r of state.refusals || []) {
-      const said = { allowed: 'You let it run.', left: 'Left as it is.', open: live ? 'Waiting for you, below.' : 'It was not run.' }[r.status];
+      const said = { allowed: 'You let it run.', left: 'Left as it is.', blocked: 'It is still refused with the checks off: a setting of the tool on this computer, or a protection built into it, stops it.', open: live ? 'Waiting for you, below.' : 'It was not run.' }[r.status];
       add(r.t, once('r' + r.id, r.status + live, () => el('div', { class: 'note ' + (r.status === 'open' ? 'warn' : '') }, icon('shield'), el('div', {}, el('div', {}, `${nick(r.agentId)}'s safety check stopped a command. ${said}`), el('code', { class: 'cmd', text: r.what })))));
     }
 

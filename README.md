@@ -432,7 +432,7 @@ They run what they need by themselves: nobody has to approve each command.
 
 When Claude's safety check stops a command, the panel shows the command above the message box, and a
 notification does too. **Let it run** switches the checks off for the rest of that run, and the agent
-carries on from there; **Leave it** leaves it. Your project itself stays protected either way: what
+carries on from there; **Leave it** leaves it. Each is asked once. Your project itself stays protected either way: what
 they change goes into it only when you apply the result. Where no-checks mode is not allowed (an
 organization policy, running as root), Claude stays on its safety check and the run's notes say so.
 In the config file the setting is `"access": "full" | "unchecked" | "restricted"` on an agent.
@@ -588,11 +588,12 @@ project: `state.json`, `patches/`, `tests/`, `transcripts/`, and every prompt an
   model aside until it resets, in this run and the next ones (Opus stands in for Fable): every seat that uses it, the judge included, moves to the
   seat's next model in the same step (a seat on Auto takes its next strength), and the run's notes say
   so once. A seat with a fixed model and nothing to move to stops; the rest carry on. A limit of the
-  whole account (5-hour, weekly) stops the step that met it, and nothing more is asked of the seats on
-  that account until you make room: log in with another account in that tool (Arena notices the new
-  login), or write to the agent. The stopped step then carries on where it was, in the same folder and
-  session, with what you wrote. It waits for that while the others still work, or 15 minutes when it
-  works alone. What was finished before still counts, and agents on other tools carry on. For the next message, **Change team or settings** under the box picks other models.
+  whole account (5-hour, weekly, out of credits) stops the step that met it, and nothing more is asked of
+  the seats on that account until you make room: log in with another account in that tool (Arena notices
+  the new login), pick another model or tool for the agent, write to it, or press **Try again** on it. The
+  stopped step then carries on where it was, in the same folder, with what you wrote. It waits for that
+  while the others still work, or 15 minutes when it works alone. An agent that stopped for another
+  reason while the team works together comes back the same way. What was finished before still counts, and agents on other tools carry on. For the next message, **Change team or settings** under the box picks other models.
 - **Wait for a slow agent stops on the visible tests.** In the benchmark it cost a task: Codex
   passed the tests the agents could see after 3 minutes, Claude was stopped 3 minutes later, and
   Codex's solution failed 5 of 55 hidden tests that the full arena passed. Use it only when your

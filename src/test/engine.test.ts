@@ -2892,10 +2892,10 @@ test('an agent that cannot take a look is no longer asked to, and the run goes o
 });
 
 test('a plan\'s usage limit is a failed step, not a reply: said once, not tried again, and nothing more is asked of that account in the run', async () => {
-  for (const said of ['You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)', 'You\'ve hit your weekly limit', 'Claude AI usage limit reached|1797500000', 'You\'ve hit your usage limit. Upgrade to Pro or try again in 3 hours.', 'You have reached your usage limit']) {
+  for (const said of ['You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)', 'You\'ve hit your weekly limit', 'Claude AI usage limit reached|1797500000', 'You\'ve hit your usage limit. Upgrade to Pro or try again in 3 hours.', 'You have reached your usage limit', 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.', 'You\'re out of credits. Add credits to continue using Codex.', 'You hit your spend cap set in your workspace.']) {
     assert.ok(limitReached(said), said);
   }
-  for (const said of ['429 rate limit exceeded, retry in 2s', 'You exceeded your rate limit', 'the output hit the token limit', 'model not found', 'timed out after 60 s']) assert.ok(!limitReached(said), said);
+  for (const said of ['429 rate limit exceeded, retry in 2s', 'You exceeded your rate limit', 'the output hit the token limit', 'model not found', 'timed out after 60 s', 'Codex stopped because its workspace is out of credits.']) assert.ok(!limitReached(said), said);
 
   // Claude Code ends a turn the limit cut off as a success whose reply is the notice.
   const scratch = runsDir();
@@ -2936,7 +2936,7 @@ test('a plan\'s usage limit is a failed step, not a reply: said once, not tried 
   assert.equal(state.status, 'done', state.error);
   assert.deepEqual(seen.filter((x) => x.id !== 'b').map((x) => [x.id, x.phase]), [['judge', 'intake'], ['a', 'propose'], ['a', 'review']], 'one failed call: no second try, and no later step is started on that account');
   assert.deepEqual(state.log.filter((l) => /used up what the plan allows/.test(l.text)).map((l) => [l.level, l.text]), [
-    ['warn', 'a and judge have used up what the plan allows for now (You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)). Nothing more is asked of them until you log in with another account or write to them. The others carry on.'],
+    ['warn', 'a and judge have used up what the plan allows for now (You\'ve hit your 5-hour limit · resets 4:40pm (Asia/Kolkata)). Nothing more is asked of them until you log in with another account, pick another model or write to them. The others carry on.'],
   ]);
   assert.deepEqual([state.verdict?.winner, state.verdict?.decidedBy], ['a', 'scoreboard'], 'what was finished before the limit still counts');
   await removeSandboxes(state.sandboxRoot);
@@ -4016,6 +4016,58 @@ test('working together: when one agent cannot go on, the other hears it and fini
   assert.deepEqual([state.candidates[0].author, state.candidates[0].summary, state.candidates[0].test?.passed], ['b', 'All three work.', 3]);
 });
 
+test('working together: an agent that stopped is back at work at once when it gets another model, a message, or is told to try again', async () => {
+  await Promise.all(([
+    ['Your workspace is out of credits. Ask your workspace owner to refill in order to continue.', 'model'], ['Your workspace is out of credits. Add credits to continue.', 'tool'],
+    ['Your workspace is out of credits. Add credits to continue.', 'retry'], ['crashed', 'model'], ['crashed', 'tool'], ['crashed', 'message'], ['crashed', 'retry'],
+  ] as const).map(async ([why, how]) => {
+    const credits = why !== 'crashed', name = `${why.slice(0, 26)} / ${how}`;
+    const prompts: string[] = [];
+    let arena!: Arena;
+    const a = (): RunState['agents'][number] => arena.state.agents.find((x) => x.id === 'a')!;
+    const works = (req: TurnRequest): TurnResult => {
+      prompts.push(req.prompt);
+      if (prompts.length === 1) return { ok: false, text: '', error: why };
+      fix(req.cwd, 'mul');
+      return ok('mul is done.');
+    };
+    arena = new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Fix the calculator.', interactive: true,
+      config: resolveConfig({ ...team, agents: [{ id: 'a', type: 'codex', model: 'gpt-old' }, { id: 'b', type: 'custom', command: 'x' }] }),
+      agentFactory: factory({
+        a: (_p, req) => works(req),
+        b: async (_p, req, n) => {
+          if (n > 1) return ok('@stands');
+          fix(req.cwd, 'add', 'sub');
+          await soon(() => a().stopped !== undefined);
+          assert.deepEqual([a().stopped, a().status], [why, credits ? 'idle' : 'failed'], name);
+          if (how === 'model') assert.equal(arena.setModel('a', 'gpt-new', '', 'Codex new'), undefined);
+          else if (how === 'tool') assert.equal(arena.setModel('a', 'opus', '', 'Claude opus', { id: 'x', type: 'claude', provider: 'claude', model: 'opus', label: 'Claude' } as AgentConfig), undefined);
+          else if (how === 'message') arena.say('Take mul.', 'a');
+          else assert.ok(arena.retry('a'));
+          assert.ok(!/credits|crashed/.test(a().activity), `${name}: what the old model ran into is gone`);
+          await soon(() => fs.readFileSync(path.join(req.cwd, 'calc.js'), 'utf8').includes('a * b'));
+          return ok('Done, both of us.');
+        },
+        judge: () => accept(),
+      }),
+    });
+    const state = await arena.run();
+    assert.equal(state.status, 'done', `${name}: ${state.error}`);
+    assert.equal(prompts.length, 2, name);
+    assert.match(prompts[1], credits ? /# Carry on where you stopped/ : /You were at work here before and had to stop\./, name);
+    if (how === 'message') {
+      assert.match(prompts[1], /Take mul\./);
+      assert.match(state.notes[0].replies?.[0]?.text ?? '', /back at work/);
+      assert.equal(state.notes[0].waiting, undefined);
+    }
+    if (how === 'tool') assert.match(prompts[1], /# You take over this seat/);
+    assert.equal(a().stopped, undefined, name);
+    assert.equal(state.candidates[0].test?.passed, 3, name);
+    assert.equal(arena.retry('a'), false, 'nothing to try again once the run is over');
+  }));
+});
+
 test('a follow-up that asks for something to be done is carried out in the real project, and nothing there is put back', async () => {
   for (const style of ['together', 'compete']) {
     const ws = makeRepo();
@@ -4113,6 +4165,72 @@ process.stdin.on('end', () => process.exit(0));
   assert.equal(arena.options().access, 'unchecked');
   assert.match(fs.readFileSync(path.join(dir, 'args'), 'utf8'), /--permission-mode auto/);
   assert.equal(refusal('ENOENT: no such file, permission denied'), undefined);
+});
+
+test('what the user has let run is never asked again: not while the judge reads, not when the tool still refuses it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arena-test-once-'));
+  const tool = path.join(dir, 'claude');
+  // Refuses two commands in one step. `stuck`: will not take the checks off in a step, and has a rule against the second one.
+  fs.writeFileSync(tool, `#!/usr/bin/env node
+const out = (o) => process.stdout.write(JSON.stringify({ session_id: 's', ...o }) + '\\n');
+const args = process.argv.slice(2), stuck = args.includes('stuck');
+let mode = args[args.indexOf('--permission-mode') + 1], n = 0;
+const refuse = (command) => { const id = 't' + ++n;
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: "Claude requested permissions to use Bash, but you haven't granted it yet." }] } }); };
+const work = () => { if (mode !== 'bypassPermissions') refuse('one'); if (stuck || mode !== 'bypassPermissions') refuse('two'); };
+require('readline').createInterface({ input: process.stdin }).on('line', (l) => { const m = JSON.parse(l);
+  if (m.type === 'control_request') {
+    if (stuck) return out({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'Cannot set permission mode' } });
+    mode = m.request.mode; return; }
+  require('fs').appendFileSync(${JSON.stringify(path.join(dir, 'heard'))}, JSON.stringify([mode, m.message.content]) + '\\n');
+  work();
+  if (/I allow this|bypass/.test(m.message.content + mode)) out({ type: 'result', subtype: 'success', result: 'ended in ' + mode });
+}).on('close', () => process.exit(0));
+`);
+  fs.chmodSync(tool, 0o755);
+  const was = Arena.settleMs;
+  Arena.settleMs = 0;
+  const go = async (args: string[], eyes = false): Promise<{ state: RunState; heard: [string, string][] }> => {
+    fs.rmSync(path.join(dir, 'heard'), { force: true });
+    const arena = new Arena({
+      workspace: makeRepo(), runDir: runsDir(), prompt: 'Look it up.', interactive: false,
+      config: resolveConfig({ agents: [{ id: 'c', type: 'claude', command: tool, args }], judge: null, limits: { retries: 0 }, writeup: false, branch: false, sandbox: { mode: 'copy' } }),
+    });
+    if (eyes) {
+      const step = (arena as unknown as { turn: (...a: unknown[]) => Promise<TurnResult> }).turn('c', 'ask', 'reading the task', 'I allow this', arena.state.workspace, 'eyes');
+      assert.equal((await step).text, 'ended in default');
+      return { state: arena.state, heard: [] };
+    }
+    const run = arena.run();
+    await soon(() => arena.state.refusals?.length === 2);
+    assert.deepEqual(arena.state.refusals!.map((r) => r.status), ['open', 'open']);
+    assert.ok(arena.allow(2, true));
+    const asked = new Set<number>();
+    const watch = setInterval(() => { for (const r of arena.state.refusals!) if (r.status === 'open') asked.add(r.id); }, 5);
+    const state = await run;
+    clearInterval(watch);
+    assert.deepEqual([[...asked], state.refusals!.length], [[], 2], 'asked once');
+    return { state, heard: fs.readFileSync(path.join(dir, 'heard'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as [string, string]) };
+  };
+  try {
+    const plain = await go([]);
+    assert.deepEqual(plain.state.refusals!.map((r) => r.status), ['allowed', 'allowed']);
+    assert.match(plain.heard[1][1], /I allow this[^]*- one\n- two/, 'one press covers all that was refused');
+    assert.equal(plain.state.candidates[0].summary, 'ended in bypassPermissions');
+
+    // The step cannot take the checks off: what was refused runs in the next one, and what is refused there too is over.
+    const stuck = await go(['stuck']);
+    assert.deepEqual(stuck.state.refusals!.map((r) => [r.what, r.status]), [['one', 'allowed'], ['two', 'blocked']]);
+    assert.equal(stuck.heard[stuck.heard.length - 1][0], 'bypassPermissions');
+    assert.equal(stuck.state.candidates[0].summary, 'ended in bypassPermissions');
+    assert.equal(stuck.state.log.filter((l) => /still refuses this: two/.test(l.text)).length, 1);
+
+    // A step that only reads the user's project: nobody could give it more, so nobody is asked.
+    assert.equal((await go([], true)).state.refusals, undefined);
+  } finally {
+    Arena.settleMs = was;
+  }
 });
 
 test('Codex runs through its app server, and a message reaches it while it works', async () => {
@@ -4442,7 +4560,7 @@ process.stdin.on('end', () => process.exit(0));
   assert.equal(r.text, 'read', r.error);
   const args = JSON.parse(fs.readFileSync(path.join(dir, 'args'), 'utf8')) as string[];
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'default', 'also when the agents run without checks');
-  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep');
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,WebFetch,WebSearch', 'the web is for reading too: nobody is asked for it');
   assert.match(args[args.indexOf('--disallowedTools') + 1], /Bash/);
   assert.ok(args.includes('--strict-mcp-config') && !args.includes('--mcp-config'));
 });

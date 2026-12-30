@@ -304,7 +304,8 @@ export interface Refusal {
   what: string;
   /** Why the tool refused, in its own words. */
   why: string;
-  status: 'open' | 'allowed' | 'left';
+  /** `blocked`: the user allowed it and the tool refuses it all the same, so nobody is asked again. */
+  status: 'open' | 'allowed' | 'left' | 'blocked';
 }
 
 /** What an adapter can do with a turn while it runs, beside handing it a message. */
@@ -564,6 +565,8 @@ export interface AgentState {
   models?: { model: string; jobs: Job[]; usage: Usage }[];
   /** Not called on in this run: the judge answered a follow-up itself, or gave it to one agent. */
   skipped?: boolean;
+  /** Why it stopped in the middle of its work, in its tool's words, while it can still be brought back. */
+  stopped?: string;
 }
 
 /** Text for the user to commit and open a pull request with. Nothing is committed or pushed by the run. */

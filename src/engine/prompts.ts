@@ -730,7 +730,7 @@ const QUESTION_SHAPE =
 
 /** Before the agents start: does the user need to be asked anything? */
 /** For the judge's first reading, in the user's own project, before anything is set up. */
-const EYES_ONLY = 'The current directory is the user\'s real project, as it is right now. You can read in it (files, search) and nothing else. Nothing has been set up, copied or branched for anyone yet: what gets set up depends on what you say here, so first be sure what is being asked.';
+const EYES_ONLY = 'The current directory is the user\'s real project, as it is right now. You can read in it (files, search) and look things up on the web, and nothing else: the agents get every tool later, so what you cannot do here is for them, and never a reason to ask the user for a permission. Nothing has been set up, copied or branched for anyone yet: what gets set up depends on what you say here, so first be sure what is being asked.';
 const NAME_RULE = '- `name`: what this is about in two to six words, as a colleague would call it ("Fix the login timeout", "Spiral classifier under 300 weights"). It becomes the title, and the name of the branch.';
 const PROJECT_RULE = '- `"project": false`, only when what is asked has nothing to do with the files here: a general question, a topic, something to look up or write that neither needs this project nor belongs in it. The project is then left alone and the agents get an empty folder. Leave the field out when in doubt.';
 
